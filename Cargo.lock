@@ -564,6 +564,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "turnnet-sim"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "bytes",
+ "prost",
+ "rand_chacha",
+ "rand_core",
+ "turnnet-core",
+]
+
+[[package]]
 name = "unarray"
 version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"

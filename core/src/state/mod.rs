@@ -24,3 +24,53 @@ impl RepresentationKind {
         })
     }
 }
+
+use crate::hash;
+use crate::ids::Hash32;
+
+/// The state a peer holds for the head commit, in the shape the policy
+/// delivered it (plan §4.4). Under trusted full replication `public_state` is
+/// the whole authoritative state.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct StateRepresentation {
+    pub kind: RepresentationKind,
+    pub public_state: Vec<u8>,
+    pub private_state: Option<Vec<u8>>,
+    pub recovery_material: Option<Vec<u8>>,
+    pub representation_hash: Hash32,
+}
+
+impl StateRepresentation {
+    /// Builds a representation and computes its hash.
+    pub fn new(
+        kind: RepresentationKind,
+        public_state: Vec<u8>,
+        private_state: Option<Vec<u8>>,
+        recovery_material: Option<Vec<u8>>,
+    ) -> Self {
+        let representation_hash = hash::representation_hash(
+            kind,
+            &public_state,
+            private_state.as_deref(),
+            recovery_material.as_deref(),
+        );
+        Self {
+            kind,
+            public_state,
+            private_state,
+            recovery_material,
+            representation_hash,
+        }
+    }
+
+    /// Whether `representation_hash` matches the contents.
+    pub fn hash_is_valid(&self) -> bool {
+        let expected = hash::representation_hash(
+            self.kind,
+            &self.public_state,
+            self.private_state.as_deref(),
+            self.recovery_material.as_deref(),
+        );
+        expected.ct_eq(&self.representation_hash)
+    }
+}

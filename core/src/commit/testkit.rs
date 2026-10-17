@@ -32,6 +32,7 @@ pub fn initial(host: PeerId) -> CommitMeta {
         logical_state_hash: Hash32::from_bytes([2; 32]),
         next_join_order: JoinOrder::new(1),
         migration_eligible_peers: vec![host],
+        policy_id: 1,
         migration_eligibility_digest: Hash32::from_bytes([3; 32]),
         policy_metadata_digest: None,
         committed_action_id: None,

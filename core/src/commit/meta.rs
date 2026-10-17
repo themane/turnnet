@@ -24,6 +24,8 @@ pub struct CommitMeta {
     pub next_join_order: JoinOrder,
     /// Sorted, de-duplicated migration-eligible peers (C-15).
     pub migration_eligible_peers: Vec<PeerId>,
+    /// Replication policy the eligibility digest was computed under.
+    pub policy_id: u32,
     pub migration_eligibility_digest: Hash32,
     pub policy_metadata_digest: Option<Hash32>,
     /// Set for `GameAction` commits only.
@@ -64,6 +66,12 @@ impl CommitMeta {
     pub fn sealed(mut self) -> Self {
         self.commit_hash = self.compute_hash();
         self
+    }
+
+    /// Whether `migration_eligibility_digest` matches the eligible peer list and policy.
+    pub fn eligibility_digest_is_valid(&self) -> bool {
+        hash::eligibility_digest(self.policy_id, &self.migration_eligible_peers)
+            .ct_eq(&self.migration_eligibility_digest)
     }
 
     pub fn hash_is_valid(&self) -> bool {

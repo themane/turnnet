@@ -64,12 +64,32 @@ frame = length:u32be || envelope_bytes[length]
 | 3 | Body present and known | `decode_envelope` |
 | 4 | Protocol major | `decode_envelope` |
 | — | Identifier field lengths; control-message size | `decode_envelope` |
-| 5 | Session id | session core (M3) |
-| 6 | Sender transport binding and authentication | session core (M3) |
+| 5 | Session id | session core |
+| 6 | Sender transport binding and authentication | session core |
 | 7 | Term semantics | session core |
 | 8 | Membership/commit context | session core |
 | 9 | Message-specific payload limits and enum validity | session core |
 | 10 | `message_id` dedupe | session core |
+
+### 3.2 Link handshake (M3)
+
+Every link starts with an exchange of `HELLO`. Nothing else is accepted before it.
+
+1. The dialer sends `HELLO`. The listener checks `hello.transport_identity` against the identity the transport observed for the link, then answers with its own `HELLO`.
+2. The dialer checks the listener's `HELLO` the same way, and only then sends its purpose message. This keeps secrets from going to a peer that is not who the route said.
+3. Purpose message, by why the link was opened:
+
+| Purpose | Dialer sends | Listener answers |
+|---|---|---|
+| Probe | `SESSION_PROBE` | `SESSION_ADVERTISEMENT`; the dialer then closes |
+| Join | `JOIN_REQUEST` (includes `app_id`) | `JOIN_ACCEPT` or `JOIN_REJECT`; the link is then bound to the host |
+| Mesh | `RECONNECT_HELLO{mesh=true}` with the reconnect secret | `RECONNECT_ACCEPT` or `RECONNECT_REJECT`; the link is then bound to the dialer's `peer_id` |
+
+A link is *bound* once it is authenticated to a `peer_id`. After that `sender_peer_id` must match the binding on every message. Unbound links are dropped after `join_timeout`.
+
+A mesh `RECONNECT_HELLO` from a `peer_id` that is not (yet) in the receiver's roster is held, not rejected: the commit that admits that peer may still be in flight. It is retried whenever the roster changes and dropped when the link times out.
+
+`JOIN_REJECT_REASON_APP_MISMATCH` is returned when `JoinRequest.app_id` differs from the session's `app_id`.
 
 Enum fields decode as `i32`. `0` (`*_UNSPECIFIED`) and unknown values are rejected wherever a value is required.
 

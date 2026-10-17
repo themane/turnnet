@@ -11,7 +11,7 @@ audience:
 
 How to build a 2–8 player turn-based multiplayer game on TurnNet.
 
-> **Status: preview.** TurnNet is in Phase 1. Only the protocol and identity foundations (milestone M1) are implemented. The session API in this guide is the **planned** API from [Phase1_Implementation_Plan.md](Phase1_Implementation_Plan.md) §4. Names and signatures may change before release. Code marked *planned* will not compile yet.
+> **Status: preview.** TurnNet is in Phase 1. Milestones M1 to M3 are implemented: identities, protocol, commit chain, and the session core up to create, discover, join, member mesh and heartbeats. Actions and commits (M4) and everything after are still **planned**. The session API in this guide follows from [Phase1_Implementation_Plan.md](Phase1_Implementation_Plan.md) §4. Names and signatures may change before release. Code marked *planned* will not compile yet.
 >
 > Sections 1–4 and the checklist (§16) describe how the library works and how to design your game. They don't depend on API details and are safe to follow now.
 
@@ -19,11 +19,12 @@ How to build a 2–8 player turn-based multiplayer game on TurnNet.
 |---|---|
 | Identity types, hashes, wire protocol, framing | ✅ M1 |
 | Commit chain, roster, `reconcile()` | ✅ M2 |
-| Session core (create/join/actions/commits) | Planned: M2–M4 |
+| Session core: create, discover, join, mesh, heartbeats | ✅ M3 |
+| Actions, commits, ACKs, leave/remove, invites | Planned: M4 |
 | Hidden-information policies | Planned: M5 |
 | Host migration, conflict fencing | Planned: M6 |
 | Reconnect and recovery blob | Planned: M7 |
-| In-process simulator for testing games | Planned: M3 |
+| In-process simulator for testing games (`turnnet-sim`) | ✅ M3 (actions and faults grow with M4+) |
 | Iroh transport (`LOCAL_LAN`, `INTERNET`) | Phases 2–4 |
 | Android (Kotlin) / iOS (Swift) SDKs | Phase 5 |
 | Same-room (Google Nearby, Wi-Fi Aware) | Phase 6 |
@@ -193,14 +194,14 @@ Represent "waiting for players" vs. "playing" inside **your** game state, for ex
 
 ---
 
-## 5. Integrating from Rust (planned API)
+## 5. Integrating from Rust
 
 The Rust core is **sans-IO**: it never opens sockets, spawns threads or reads clocks. A *driver* feeds it inputs (received bytes, timer ticks, your commands) and executes its outputs (send bytes, connect, raise events).
 
 - **Mobile games:** the Kotlin/Swift SDKs (Phase 5) will include the driver and transports. You will only see async methods and an event stream (§10).
 - **Rust games and tests:** the in-process simulator (`turnnet-sim`) is a ready-made driver.
 
-### 5.1 Implement `GameAdapter` *(planned)*
+### 5.1 Implement `GameAdapter`
 
 ```rust
 use turnnet_core::game::{ActionOutcome, GameAdapter};
@@ -244,7 +245,7 @@ impl GameAdapter for TicTacToe {
 }
 ```
 
-### 5.2 Host a session *(planned)*
+### 5.2 Host a session
 
 ```rust
 use turnnet_core::config::{CreateSessionOptions, JoinPolicy, PlayProfile};
@@ -252,9 +253,10 @@ use turnnet_core::session::{Command, Env, SessionCore};
 use turnnet_core::visibility::TrustedFullReplication;
 
 let env = Env {
-    rng: Box::new(rand::rngs::OsRng),                 // any RngCore
+    rng: Box::new(rand::rngs::OsRng),                 // any RngCore + Send
     policy: Box::new(TrustedFullReplication),
     config: Default::default(),                        // timers/limits, see §11
+    local_route,                                       // how other devices dial this one
 };
 let opts = CreateSessionOptions {
     play_profile: PlayProfile::LocalLan,
@@ -265,14 +267,14 @@ let opts = CreateSessionOptions {
     display_metadata: b"Alice".to_vec(),
     ..Default::default()
 };
-let (mut session, outputs) = SessionCore::create(opts, env);
+let (mut session, outputs) = SessionCore::create(opts, env, clock.now(), &mut game)?;
 driver.execute(outputs);           // starts advertising, etc.
 ```
 
-### 5.3 Discover and join *(planned)*
+### 5.3 Discover and join
 
 ```rust
-let mut session = SessionCore::new_idle(env);
+let mut session = SessionCore::new_idle(client_opts, env, clock.now())?;
 let out = session.handle(now, Input::Command(Command::StartDiscovery(filter)), &mut game);
 driver.execute(out);
 // ... later, SessionEvent::SessionDiscovered(d) arrives; show it in a list ...
@@ -292,7 +294,7 @@ let out = session.handle(now, Input::Command(Command::SubmitAction {
 
 The result arrives later, either as a commit (`on_state_committed`, where `committed_action_id` matches) or as `ActionRejected { action_id, reason }`.
 
-### 5.5 The driver loop *(planned)*
+### 5.5 The driver loop
 
 ```rust
 loop {
@@ -305,9 +307,10 @@ loop {
     for o in outputs {
         match o {
             Output::Send { link, frame }   => transport.send(link, frame),
-            Output::Connect { route, .. }  => transport.connect(route),
-            Output::Close { link, .. }     => transport.close(link),
+            Output::Connect(req)           => transport.connect(req.id, req.route),  // -> LinkUp or ConnectFailed
+            Output::Close { link, .. }     => transport.close_after_flush(link),
             Output::Advertise(ad)          => discovery.advertise(ad),
+            Output::Discover(filter)       => discovery.scan(filter),
             Output::Event(e)               => ui.post(e),
             Output::Diagnostic(d)          => diagnostics.record(d),
         }
@@ -315,7 +318,7 @@ loop {
 }
 ```
 
-All calls into one `SessionCore` must be serialized on one task or thread. Never call `handle` from inside `GameAdapter` callbacks.
+Bytes read from a link go in as `Input::Frame` in whatever chunks you read them; the core reassembles frames. `Close` must be carried out after the `Send`s that precede it (a rejection is sent, then the link is closed). All calls into one `SessionCore` must be serialized on one task or thread. Never call `handle` from inside `GameAdapter` callbacks.
 
 ### 5.6 Leave and end *(planned)*
 

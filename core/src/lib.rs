@@ -9,11 +9,16 @@
 //! `docs/protocol.md` for the normative wire and hash encodings.
 
 pub mod commit;
+pub mod config;
+pub mod game;
 pub mod hash;
 pub mod ids;
 pub mod membership;
 pub mod protocol;
+pub mod routes;
+pub mod session;
 pub mod state;
+pub mod visibility;
 
 /// Smallest supported session size.
 pub const MIN_PLAYERS: u32 = 2;

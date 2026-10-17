@@ -603,12 +603,30 @@ Extra tests:
 |---|---|---|
 | M1 ✅ | Workspace, ids, hash encoders + golden vectors, proto + codegen, frame codec | codec/hash unit tests |
 | M2 ✅ | CommitChain, roster, `reconcile()` (pure, unit-tested exhaustively) | chain/reconcile tests |
-| M3 | SessionCore skeleton, sim crate, create/discover/join, mesh, heartbeats | tests 1–2, every count from 2 to 8 |
+| M3 ✅ | SessionCore skeleton, sim crate, create/discover/join, mesh, heartbeats | tests 1–2, every count from 2 to 8 |
 | M4 | Actions, dedupe, commits, ACK, sync, leave/remove, joinable, invites | tests 4–6, 9–11, 31 |
 | M5 | Visibility policy, eligibility, hidden-state fixture | tests 28–30 |
 | M6 | Election, barrier, transfer, conflict fencing, orphan tail | tests 3, 7, 12–23, 32 |
 | M7 | Reconnect auth, route rebinding, recovery blob, lifecycle | tests 8, 24–27 |
 | M8 | Seed sweep, invariant checker, docs, Decisions update | definition of done |
+
+### M3 as built: deviations from this plan
+
+| Plan | As built | Why |
+|---|---|---|
+| `create(opts, env) -> (Self, Vec<Output>)` | `create(opts, env, now, game) -> Result<..., CreateError>` | The initial commit must reach the adapter, needs a start time, and options can be invalid. |
+| `new_idle(env)` | `new_idle(ClientOptions, env, now) -> Result` | A joiner needs its `app_id` and display metadata. |
+| `Env { rng, policy, config }` | adds `local_route` | The core needs to tell peers how to dial it. |
+| `LinkUp { link, observed_identity, inbound }` | adds `connect: Option<ConnectId>`; new `ConnectFailed` input | Correlates a dial with its purpose and reports dial failure. |
+| `Frame { link, bytes }` is one frame | Any chunking; the core reassembles | Matches how QUIC streams deliver bytes. |
+| `Output` has no discovery control | adds `Output::Discover(Option<DiscoveryFilter>)` | The platform must be told to start and stop scanning. |
+| `StateReplicationPolicy` as in §4.4 | adds `representation_kind()` and a default `build_representation()` | The representation kind and hash are derived in one place. |
+| `CommitMeta` without `policy_id` | adds `policy_id` | Needed to verify `migration_eligibility_digest`. |
+| `JoinRequest` without `app_id` | adds `app_id`, `JOIN_REJECT_REASON_APP_MISMATCH` | Host-side version gate. |
+| Tests in `core/tests/` | `sim/tests/` | `turnnet-sim` depends on the core; a dev-dependency cycle would give two copies of the core crate. |
+| Sim: loss, duplication, reorder, bandwidth | latency + jitter (links stay in order), partition, heal, kill, one-way blackhole, raw hostile endpoint | The rest lands with the milestones that need it (M4 for duplicates and loss). |
+
+Connectivity states in M3 are `Connected`, `Degraded` (silent for `peer_suspect_after`) and `Unreachable` (link down). `Reconnecting` and redialing arrive with M7.
 
 ---
 
@@ -618,4 +636,5 @@ Extra tests:
 - **Canonical encodings** (§6) must be frozen before the first cross-platform interop release. After that, changing them needs a protocol minor/major decision.
 - **Full chain retention (C-10)** grows linearly with the number of turns. This is fine for casual sessions (~250 B per commit). Revisit if a game exceeds ~10⁵ commits, and any compaction must satisfy ACT-004.
 - **Invites are host-local (C-16).** If apps need invites to survive migration, Phase 4 can replicate invite verifiers in policy metadata.
+- **Join retries use the same candidate `peer_id`.** If a `JOIN_ACCEPT` is lost after the host committed, the retry is refused with `PEER_ID_CONFLICT` and the host holds a member that never arrived. M7 reconnect (`RECONNECT_HELLO` with the secret) is the recovery path; until then the host would have to `remove_peer` it.
 - **Reconnect secret over the sim transport** is fine in Phase 1. Real transports must be encrypted (Iroh is; Nearby/Wi-Fi Aware must use secure modes, per §50.2).

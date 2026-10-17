@@ -59,6 +59,7 @@ enum JoinRejectReason {
   JOIN_REJECT_REASON_PEER_ID_CONFLICT = 6;
   JOIN_REJECT_REASON_NOT_AUTHORITY = 7;
   JOIN_REJECT_REASON_SESSION_ENDED = 8;
+  JOIN_REJECT_REASON_APP_MISMATCH = 9;
 }
 
 enum ReconnectRejectReason {
@@ -235,6 +236,8 @@ message JoinRequest {
   RouteDescriptor route = 3;
   bytes display_metadata = 4;
   Capabilities capabilities = 5;
+  // Must equal the session's app_id (version gate).
+  bytes app_id = 6;
 }
 
 message JoinAccept {
