@@ -605,7 +605,7 @@ Extra tests:
 | M2 ✅ | CommitChain, roster, `reconcile()` (pure, unit-tested exhaustively) | chain/reconcile tests |
 | M3 ✅ | SessionCore skeleton, sim crate, create/discover/join, mesh, heartbeats | tests 1–2, every count from 2 to 8 |
 | M4 ✅ | Actions, dedupe, commits, ACK, sync, leave/remove, joinable, invites | tests 4–6, 9–11, 31 |
-| M5 | Visibility policy, eligibility, hidden-state fixture | tests 28–30 |
+| M5 ✅ | Visibility policy, eligibility, hidden-state fixture | tests 28–30 |
 | M6 | Election, barrier, transfer, conflict fencing, orphan tail | tests 3, 7, 12–23, 32 |
 | M7 | Reconnect auth, route rebinding, recovery blob, lifecycle | tests 8, 24–27 |
 | M8 | Seed sweep, invariant checker, docs, Decisions update | definition of done |
@@ -644,9 +644,32 @@ Connectivity states in M3 are `Connected`, `Degraded` (silent for `peer_suspect_
 | Host `Leave` transfers authority | a host alone ends its session; a host with members is refused (`CommandError::Unsupported`) until M6 | Transfer belongs with election (M6). |
 | `Leave` | the client enters `Leaving`, sends `PEER_LEFT`, and ends on its `MEMBER_LEAVE` commit or after `action_response_timeout` | A lost answer must not leave the client stuck. |
 | `End(EndReason)` in M4's command set | not yet; M6 | `SESSION_END` and `SessionEnded` reasons other than `Left`/`Removed` come with lifecycle work. |
-| `ActionOutcome::Accepted.event` | not delivered yet | It needs a field on `StateCommit` and a decision on sync; revisit with M5. |
+| `ActionOutcome::Accepted.event` | not delivered yet | It needs a field on `StateCommit` and a decision on sync; revisited in M5 and deferred again (M5 D1). |
 | Sim faults: loss, duplication, reorder, bandwidth | per-direction frame loss and duplication (`Faults`), a delivery trace recorder, `Rules::{Counter, Alternating, RejectAll}` | Reordering is outside the `PeerLink` contract; bandwidth is not needed yet. |
 | Test 10 "client reconnects and syncs" | covered as a member that missed commits on a live link (blackhole, frame loss); redial after a lost link is M7 | Reconnect authentication and route rebinding are M7. |
+
+### M5 as built: decisions and deviations
+
+Decisions taken before M5:
+
+| ID | Topic | Decision |
+|---|---|---|
+| D1 | `ActionOutcome::Accepted.event` | **Deferred.** Not delivered. Under a hidden-information policy an event would need per-peer shaping like the state; designing that (and whether events are bound into the commit hash) waits until a game needs it. |
+| D2 | `POLICY_METADATA_CHANGE` commits, `policy_metadata_digest` | **Deferred.** The digest stays `None`. |
+| D3 | Test 30 before election exists | **Implemented** through the committed `migration_eligible_peers`, the heartbeat `migration_eligible` flag, and reconstruction from recovery material. "Election skips an ineligible peer" stays test 17 in M6. |
+| D4 | Encrypted recovery material | **Deferred** (Phase 1 scope). The fixture policy sends recovery material in plaintext to its backups. |
+
+| Plan | As built | Why |
+|---|---|---|
+| Followers check `logical_state_hash` | only when the policy can rebuild the state; otherwise it is accepted as metadata, unless the commit lists the follower as migration-eligible | STATE-004: hidden-information peers cannot recompute it. An eligible peer that cannot rebuild the state would be elected into a dead end. |
+| Representation checked by hash | also by `kind` against the follower's policy | A mismatched shape would otherwise pass until reconstruction. |
+| Host builds each recipient's representation while sending | `visibility::build_checked` builds every active member's representation **before** the commit, checks kind, eligible ⇒ rebuilds exactly the state, and `max_state_payload` over public + private + recovery bytes; failure is `HostCommitFailed` and nothing is committed | An inconsistent policy must not produce commits that eligible followers reject. |
+| `create` returns `CreateError::Overflow` on failure | adds `CreateError::Policy(PolicyError)` | Same check for the initial state. |
+| Host admission checks (§7.2 step 6) | adds the joiner's `Capabilities.policy_id` after `app_id`; new `JOIN_REJECT_REASON_POLICY_MISMATCH = 10`, `JoinRejectReason::PolicyMismatch` | Without it a mismatch only surfaced as the joiner refusing its first state. |
+| `HiddenCardGame` fixture | `Rules::HiddenCards` on `RecordingGame`; cards are app bytes so tests can search frames for them | One recording adapter for every rule set; byte markers make the delivery-boundary check exact. |
+| `PublicPrivatePolicy` grants recovery to "a configurable subset" | the first `backups` active members by join order; `overclaim` makes a deliberately broken policy | Deterministic from `CommitContext`; eligibility moves when a backup leaves. |
+| Trace recorder | `Delivered` also keeps the decoded `body` and the raw `frame`; `RecordingGame::representations` keeps every head representation; `SimWorld::set_default_policy(SimPolicy)` | Delivery-boundary assertions (test 28) and per-node policy choice. |
+| Tests 28–30 over the seed sweep | 4 seeds per player count (2, 4, 8; test 30 at 3, 4, 8) | The full sweep is M8. |
 
 ---
 

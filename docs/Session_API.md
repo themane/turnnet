@@ -14,13 +14,13 @@ source_of_truth: core/src/session/ (this file follows the code; Phase1_Implement
 
 Reference for the sans-IO `SessionCore`. The tutorial view is the [Game Integration Guide](Game_Integration_Guide.md) §5.
 
-> **Status: draft.** Everything marked *(M3)* or *(M4)* exists and is tested. Items marked *planned* do not exist yet. Pre-1.0: signatures may still change.
+> **Status: draft.** Everything marked *(M3)*, *(M4)* or *(M5)* exists and is tested. Items marked *planned* do not exist yet. Pre-1.0: signatures may still change.
 
 | Area | Milestone |
 |---|---|
 | `create`, `new_idle`, `Input`/`Output`, discovery, join, member mesh, heartbeats, `SetJoinable` | **M3, built** |
 | `SubmitAction`, commits for actions, ACKs, state sync, `Leave`/`RemovePeer`, invites | **M4, built** |
-| Non-trivial `StateReplicationPolicy`, eligibility rules | M5 |
+| Non-trivial `StateReplicationPolicy`, eligibility rules, policy check at join | **M5, built** |
 | Election, `HostChanged`, conflict fencing, `End` | M6 |
 | `restore`, `export_recovery_blob`, lifecycle inputs, reconnect | M7 |
 
@@ -170,7 +170,7 @@ pub enum SessionEvent {
 
 `ActionRejectReason`: `GameRules{code}` (your adapter's code; `0` means the core refused the adapter's result, such as a state above `max_state_payload`), `StaleContext`, `NotAuthority`, `NotAMember`, `PayloadTooLarge`, `SessionPaused`, `SessionEnded` (the device's session ended first).
 
-`JoinRejectReason`: `NotJoinable`, `SessionFull`, `CapabilityRequired`, `CapabilityInvalid`, `CapabilityExpired`, `PeerIdConflict`, `NotAuthority`, `SessionEnded`, `AppMismatch`, `ProtocolMismatch`, `Timeout`, `Unreachable`, `InvalidResponse`.
+`JoinRejectReason`: `NotJoinable`, `SessionFull`, `CapabilityRequired`, `CapabilityInvalid`, `CapabilityExpired`, `PeerIdConflict`, `NotAuthority`, `SessionEnded`, `AppMismatch`, `PolicyMismatch` (M5), `ProtocolMismatch`, `Timeout`, `Unreachable`, `InvalidResponse`.
 
 Contract:
 
@@ -202,7 +202,15 @@ pub trait GameAdapter {
 - `on_state_committed` and `on_session_event` run on every device and must not block or call into the core.
 - `NullGame` (accepts nothing) is provided for observers and tests.
 
-`StateReplicationPolicy` is in `visibility/`. M3 uses `TrustedFullReplication` (policy id 1). The trait adds `representation_kind()` and a default `build_representation()` to the plan's §4.4 shape.
+`StateReplicationPolicy` is in `visibility/`. The default is `TrustedFullReplication` (policy id 1). The trait adds `representation_kind()` and a default `build_representation()` to the plan's §4.4 shape.
+
+Hidden information (M5):
+
+- Every device must run the same policy. The joiner's `Capabilities.policy_id` is checked by the host; a mismatch gives `JoinRejected{PolicyMismatch}`.
+- `on_state_committed` receives this device's own representation: `public_state` for everyone, `private_state` and `recovery_material` as the policy gave them. Render from public plus private.
+- `migration_capability_for` decides the committed `migration_eligible_peers`. The host refuses a commit in which an eligible member cannot rebuild the state from its representation (`HostCommitFailed`). `visibility::build_checked` runs the same check, so a policy can be unit-tested against it.
+- `CreateError::Policy` reports an inconsistent policy for the initial state.
+- `turnnet-sim` ships `PublicPrivatePolicy` and `Rules::HiddenCards` as a worked example.
 
 ## 8. Queries and timing
 
@@ -233,19 +241,22 @@ Details: [protocol.md](protocol.md) §3.2.
 
 1. Dial → both sides exchange `HELLO`; each checks the claimed transport identity against what the transport observed.
 2. Probe: `SESSION_PROBE` → `SESSION_ADVERTISEMENT`, then the prober closes.
-3. Join: `JOIN_REQUEST` → host checks `app_id`, `joinable`, capacity, join policy, peer-id uniqueness (in that order) → commits `MEMBER_JOIN` → `JOIN_ACCEPT` to the joiner (full commit chain, roster, reconnect secret, head state, routes) and `STATE_COMMIT` + `PEER_ROUTE_UPDATE` to existing members, who answer with `STATE_ACK`.
+3. Join: `JOIN_REQUEST` → host checks `app_id`, policy id, `joinable`, capacity, join policy, peer-id uniqueness (in that order) → commits `MEMBER_JOIN` → `JOIN_ACCEPT` to the joiner (full commit chain, roster, reconnect secret, head state, routes) and `STATE_COMMIT` + `PEER_ROUTE_UPDATE` to existing members, who answer with `STATE_ACK`.
 4. Mesh: the joiner dials every earlier member and authenticates with `RECONNECT_HELLO{mesh}` carrying its reconnect secret; the receiver checks it against the committed verifier. A hello from a not-yet-known peer is held until the admitting commit arrives.
 5. Liveness: every `heartbeat_interval` each member sends `HEARTBEAT` on every authenticated link; any valid frame refreshes liveness.
 6. Actions: `ACTION_SUBMIT` (with `action_id`) → host checks membership, size, the committed `action_id` set, then context, then calls the game → `STATE_COMMIT` to everyone, or `ACTION_REJECT` to the submitter.
 7. Catch-up: a follower that sees a gap, or a host heartbeat ahead of it, sends `STATE_SYNC_REQUEST`; the host answers with the missing commits, the roster and the follower's head representation.
 8. Leaving: `PEER_LEFT` → host commits `MEMBER_LEAVE`; removal is a host-decided `MEMBER_REMOVE`. Both go to everyone, the departing member included.
 
-Followers verify everything a host sends: hash chain, roster hash, representation hash, logical state hash, eligibility digest, and that the host is the one they joined.
+Followers verify everything a host sends: hash chain, roster hash, representation kind and hash, eligibility digest, and that the host is the one they joined. The logical state hash is checked by every device that can rebuild the state; under a hidden-information policy the others take it as metadata ([protocol.md](protocol.md) §3.7).
 
-## 10. Known limits in M4
+## 10. Known limits in M5
 
 - A member whose link drops stays `Unreachable`: nothing redials until M7. While links stay up, missed commits are recovered by state sync.
 - A host loss is observed as `Unreachable` only. Election and migration are M6.
 - The host cannot leave while others are in the session (M6 host transfer); `End` is M6.
 - Invites are host-local and stop working after a host change (C-16).
 - A lost `JOIN_ACCEPT` can leave a ghost member (see Phase 1 plan §11).
+- `migration_eligible` is committed and sent in heartbeats, but nothing elects a host yet (M6).
+- `ActionOutcome::Accepted.event` is not delivered (D1).
+- Recovery material is whatever bytes the policy returns; the core does not encrypt it (D4).

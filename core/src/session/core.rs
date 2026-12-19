@@ -305,9 +305,15 @@ impl SessionCore {
             None,
         )
         .map_err(|_| CreateError::Overflow)?;
-        let head_rep = env
-            .policy
-            .build_representation(peer_id, &opts.initial_game_state, &ctx);
+        let head_rep = crate::visibility::build_checked(
+            &*env.policy,
+            &opts.initial_game_state,
+            &ctx,
+            &meta.migration_eligible_peers,
+        )?
+        .pop()
+        .map(|(_, rep)| rep)
+        .ok_or(CreateError::Overflow)?;
         let chain = CommitChain::new(meta).map_err(|_| CreateError::Overflow)?;
         let client = ClientOptions {
             play_profile: opts.play_profile,

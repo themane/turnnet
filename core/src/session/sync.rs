@@ -219,7 +219,8 @@ impl SessionCore {
             .as_ref()
             .ok_or("missing state")
             .and_then(|p| convert::rep_from_pb(p).map_err(|_| "bad state"))?;
-        self.verify_state(head, &roster, &rep)?;
+        let me = self.my_peer_id().ok_or("no identity")?;
+        self.verify_state(head, &roster, &rep, me)?;
         Ok(Some((chain, roster, rep)))
     }
 

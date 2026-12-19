@@ -2,21 +2,20 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::fixtures::{RecordingGame, Rules, SimPolicy};
+use crate::invariants::{self, Watermark};
 use bytes::Bytes;
 use rand_chacha::ChaCha8Rng;
 use rand_core::{RngCore, SeedableRng};
 use turnnet_core::config::{ClientOptions, CreateSessionOptions, SessionConfig};
 use turnnet_core::ids::Hash32;
+use turnnet_core::protocol::pb::{self, envelope::Body};
 use turnnet_core::protocol::{FRAME_HEADER_LEN, FrameLimits, MessageType, decode_envelope};
 use turnnet_core::routes::{RouteDescriptor, TransportIdentity, TransportKind};
 use turnnet_core::session::{
     Command, ConnectRequest, DiscoveryEvent, Env, Input, LinkDownReason, LinkId, Millis, Output,
     SessionAdvertisement, SessionCore,
 };
-use turnnet_core::visibility::TrustedFullReplication;
-
-use crate::fixtures::{RecordingGame, Rules};
-use crate::invariants::{self, Watermark};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct NodeId(pub u32);
@@ -52,13 +51,30 @@ impl Faults {
 }
 
 /// One envelope a node received, recorded by the trace recorder (plan §8).
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 pub struct Delivered {
     pub from: NodeId,
     pub at: Millis,
     pub kind: MessageType,
     pub message_id: Vec<u8>,
     pub action_id: Option<Vec<u8>>,
+    /// The decoded message, for delivery-boundary checks.
+    pub body: Body,
+    /// The whole frame as it arrived, header included.
+    pub frame: Vec<u8>,
+}
+
+impl Delivered {
+    /// The state representation this message carries, if any.
+    pub fn state(&self) -> Option<&pb::StateRepresentation> {
+        match &self.body {
+            Body::StateCommit(c) => c.state.as_ref(),
+            Body::JoinAccept(a) => a.head_state.as_ref(),
+            Body::StateSyncResponse(r) => r.head_state.as_ref(),
+            Body::ReconnectAccept(r) => r.head_state.as_ref(),
+            _ => None,
+        }
+    }
 }
 
 /// One end of a simulated connection.
@@ -95,6 +111,8 @@ pub struct SimWorld {
     default_faults: Faults,
     /// Rules new nodes play.
     default_rules: Rules,
+    /// Replication policy new nodes run.
+    default_policy: SimPolicy,
     frames_dropped: u64,
     frames_duplicated: u64,
     /// Envelopes each node received, in delivery order.
@@ -144,6 +162,7 @@ impl SimWorld {
             faults: BTreeMap::new(),
             default_faults: Faults::default(),
             default_rules: Rules::default(),
+            default_policy: SimPolicy::default(),
             frames_dropped: 0,
             frames_duplicated: 0,
             delivered: BTreeMap::new(),
@@ -183,7 +202,7 @@ impl SimWorld {
         let node_seed = self.seed ^ (u64::from(id.0) + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         Env {
             rng: Box::new(ChaCha8Rng::seed_from_u64(node_seed)),
-            policy: Box::new(TrustedFullReplication),
+            policy: self.default_policy.boxed(),
             config,
             local_route: route_of(id),
         }
@@ -235,6 +254,11 @@ impl SimWorld {
     /// Rules that nodes added from now on play.
     pub fn set_default_rules(&mut self, rules: Rules) {
         self.default_rules = rules;
+    }
+
+    /// Replication policy that nodes added from now on run.
+    pub fn set_default_policy(&mut self, policy: SimPolicy) {
+        self.default_policy = policy;
     }
 
     pub fn set_rules(&mut self, node: NodeId, rules: Rules) {
@@ -578,6 +602,8 @@ impl SimWorld {
             kind: MessageType::of(b),
             message_id: env.message_id.clone(),
             action_id: env.action_id.clone(),
+            body: b.clone(),
+            frame: frame.to_vec(),
         });
     }
 

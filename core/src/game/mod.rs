@@ -12,7 +12,9 @@ use crate::state::StateRepresentation;
 pub enum ActionOutcome {
     Accepted {
         new_state: Vec<u8>,
-        /// Optional app-defined event payload for observers.
+        /// Optional app-defined event payload for observers. Not delivered to
+        /// other devices yet: under a hidden-information policy it would need
+        /// per-peer shaping like the state itself (deferred past M5, D1).
         event: Option<Vec<u8>>,
     },
     /// App-owned code; `0` is reserved.

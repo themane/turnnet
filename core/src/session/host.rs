@@ -103,8 +103,11 @@ impl SessionCore {
         // Admission checks, in the order of plan §7.2.
         let s = self.session.as_ref().expect("checked above");
         let mut invite = None;
+        let policy_id = req.capabilities.as_ref().map(|c| c.policy_id);
         let reason = if req.app_id != s.app_id {
             Some(pb::JoinRejectReason::AppMismatch)
+        } else if policy_id != Some(self.env.policy.policy_id()) {
+            Some(pb::JoinRejectReason::PolicyMismatch)
         } else if !s.joinable {
             Some(pb::JoinRejectReason::NotJoinable)
         } else if s.roster.active_count() as u32 >= s.max_players {
@@ -145,6 +148,26 @@ impl SessionCore {
         }
     }
 
+    /// Every active member's representation for a commit, checked against the
+    /// policy and against `max_state_payload`.
+    pub(super) fn checked_reps(
+        &self,
+        auth: &[u8],
+        ctx: &CommitContext,
+        eligible: &[PeerId],
+    ) -> Result<Vec<(PeerId, crate::state::StateRepresentation)>, String> {
+        let reps = crate::visibility::build_checked(&*self.env.policy, auth, ctx, eligible)
+            .map_err(|e| e.to_string())?;
+        let max = self.env.config.max_state_payload;
+        match reps.iter().find(|(_, r)| r.payload_len() > max) {
+            Some((peer, r)) => Err(format!(
+                "representation for {peer:?} is {} bytes, above max_state_payload {max}",
+                r.payload_len()
+            )),
+            None => Ok(reps),
+        }
+    }
+
     /// Builds the next commit, appends it, and sends `STATE_COMMIT` to every
     /// linked member except `skip`. The caller raises the events.
     pub(super) fn host_commit(
@@ -181,7 +204,17 @@ impl SessionCore {
             }
         };
         let host = s.host;
-        let head_rep = self.env.policy.build_representation(host, &c.auth, &ctx);
+        let reps = match self.checked_reps(&c.auth, &ctx, &meta.migration_eligible_peers) {
+            Ok(r) => r,
+            Err(detail) => {
+                cx.diag(Diagnostic::HostCommitFailed { detail });
+                return None;
+            }
+        };
+        let head_rep = reps.iter().find(|(p, _)| *p == host).map_or_else(
+            || self.env.policy.build_representation(host, &c.auth, &ctx),
+            |(_, r)| r.clone(),
+        );
         let s = self.session.as_mut()?;
         s.chain = chain;
         s.roster = c.roster;
@@ -199,7 +232,11 @@ impl SessionCore {
         let roster_pb = membership.then(|| convert::roster_to_pb(&s.roster));
         let auth = s.auth_state.clone().unwrap_or_default();
         for (peer, link) in targets {
-            let rep = self.env.policy.build_representation(peer, &auth, &ctx);
+            // A member that is leaving is no longer in `reps`.
+            let rep = reps.iter().find(|(p, _)| *p == peer).map_or_else(
+                || self.env.policy.build_representation(peer, &auth, &ctx),
+                |(_, r)| r.clone(),
+            );
             let commit = pb::StateCommit {
                 meta: Some(convert::meta_to_pb(&meta)),
                 roster: roster_pb.clone(),

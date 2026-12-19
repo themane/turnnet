@@ -41,6 +41,9 @@ pub enum JoinRejectReason {
     SessionEnded,
     #[error("app_id does not match the session")]
     AppMismatch,
+    /// This device's `StateReplicationPolicy` differs from the session's.
+    #[error("state replication policy does not match the session")]
+    PolicyMismatch,
     #[error("protocol version not supported")]
     ProtocolMismatch,
     #[error("host did not answer in time")]

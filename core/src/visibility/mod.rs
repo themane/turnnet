@@ -72,6 +72,52 @@ pub trait StateReplicationPolicy {
     }
 }
 
+/// The policy's output for one commit cannot be committed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Error)]
+pub enum PolicyError {
+    #[error("representation kind does not match the policy")]
+    WrongKind,
+    /// The commit lists `0` as migration-eligible, but its representation
+    /// does not rebuild the authoritative state (PRIV-004, Spec §24.2).
+    #[error("peer {0:?} is migration-eligible but cannot rebuild the state")]
+    EligibleCannotReconstruct(PeerId),
+}
+
+/// Builds the representation of every active peer in `ctx` for `auth`, in
+/// `ctx.active_peers` order, and checks the policy against itself: each
+/// representation has the policy's kind, and every peer in `eligible` can
+/// rebuild exactly `auth` from what it receives.
+///
+/// The host runs this before it commits, so a policy whose eligibility and
+/// recovery material disagree fails the commit instead of producing one that
+/// eligible followers would reject.
+pub fn build_checked(
+    policy: &dyn StateReplicationPolicy,
+    auth: &[u8],
+    ctx: &CommitContext,
+    eligible: &[PeerId],
+) -> Result<Vec<(PeerId, StateRepresentation)>, PolicyError> {
+    ctx.active_peers
+        .iter()
+        .map(|&peer| {
+            let rep = policy.build_representation(peer, auth, ctx);
+            if rep.kind != policy.representation_kind() {
+                return Err(PolicyError::WrongKind);
+            }
+            if eligible.binary_search(&peer).is_ok()
+                && policy
+                    .reconstruct_authoritative_state(&rep, ctx)
+                    .ok()
+                    .as_deref()
+                    != Some(auth)
+            {
+                return Err(PolicyError::EligibleCannotReconstruct(peer));
+            }
+            Ok((peer, rep))
+        })
+        .collect()
+}
+
 /// Every peer receives the full state and may become host.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TrustedFullReplication;
@@ -145,6 +191,67 @@ mod tests {
             b"state"
         );
         assert!(p.migration_capability_for(peer, &ctx()));
+    }
+
+    /// Claims everyone is eligible but gives recovery material to nobody.
+    struct Overclaims;
+
+    impl StateReplicationPolicy for Overclaims {
+        fn policy_id(&self) -> u32 {
+            99
+        }
+        fn representation_kind(&self) -> RepresentationKind {
+            RepresentationKind::PublicPrivate
+        }
+        fn build_public_state(&self, _: &[u8], _: &CommitContext) -> Vec<u8> {
+            Vec::new()
+        }
+        fn build_private_state_for(
+            &self,
+            _: PeerId,
+            _: &[u8],
+            _: &CommitContext,
+        ) -> Option<Vec<u8>> {
+            None
+        }
+        fn build_recovery_material_for(
+            &self,
+            _: PeerId,
+            _: &[u8],
+            _: &CommitContext,
+        ) -> Option<Vec<u8>> {
+            None
+        }
+        fn migration_capability_for(&self, _: PeerId, _: &CommitContext) -> bool {
+            true
+        }
+        fn reconstruct_authoritative_state(
+            &self,
+            _: &StateRepresentation,
+            _: &CommitContext,
+        ) -> Result<Vec<u8>, ReconstructError> {
+            Err(ReconstructError::Insufficient)
+        }
+    }
+
+    #[test]
+    fn build_checked_accepts_trusted_full() {
+        let c = ctx();
+        let reps = build_checked(&TrustedFullReplication, b"s", &c, &c.active_peers).unwrap();
+        assert_eq!(reps.len(), 1);
+        assert_eq!(reps[0].1.public_state, b"s");
+    }
+
+    #[test]
+    fn build_checked_refuses_an_eligible_peer_without_material() {
+        let c = ctx();
+        let peer = c.active_peers[0];
+        assert_eq!(
+            build_checked(&Overclaims, b"s", &c, &[peer]),
+            Err(PolicyError::EligibleCannotReconstruct(peer))
+        );
+        // Not listed as eligible: no material is fine.
+        assert!(build_checked(&Overclaims, b"s", &c, &[]).is_ok());
     }
 
     #[test]

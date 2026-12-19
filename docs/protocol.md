@@ -89,7 +89,7 @@ A link is *bound* once it is authenticated to a `peer_id`. After that `sender_pe
 
 A mesh `RECONNECT_HELLO` from a `peer_id` that is not (yet) in the receiver's roster is held, not rejected: the commit that admits that peer may still be in flight. It is retried whenever the roster changes and dropped when the link times out.
 
-`JOIN_REJECT_REASON_APP_MISMATCH` is returned when `JoinRequest.app_id` differs from the session's `app_id`.
+`JOIN_REJECT_REASON_APP_MISMATCH` is returned when `JoinRequest.app_id` differs from the session's `app_id`. `JOIN_REJECT_REASON_POLICY_MISMATCH` (M5) is returned when `JoinRequest.capabilities.policy_id` is missing or differs from the host's replication policy; the host checks it right after `app_id`.
 
 `JOIN_ACCEPT` also carries `max_players`, `requires_capability` and `joinable`. These are not in the commit chain, and a joiner that arrived by invite never saw an advertisement. A joiner rejects an accept whose `max_players` is outside 2–8 or below the roster's active count.
 
@@ -113,7 +113,15 @@ A submitter resends an unresolved action every `action_response_timeout` with th
 - After adopting a commit, a follower sends `STATE_ACK{head, state_version, membership_epoch, representation_hash}` to the host. The host records it per peer if the head is on its chain.
 - A follower sends `STATE_SYNC_REQUEST{from_commit_index = head + 1, local_head}` when a `STATE_COMMIT` skips past `head + 1`, or when a host `HEARTBEAT` shows a higher head. Only one request is outstanding; it is forgotten after `action_response_timeout`.
 - The host answers with `STATE_SYNC_RESPONSE{commits from from_commit_index, roster, head_state}`, the representation built for that follower. It sends nothing if `from_commit_index` is beyond its head, or if `local_head` is not on its chain.
-- The follower verifies the response before adopting any of it: the commits extend its chain (hash links, counters, chain rules), every new commit has the current host as author, the roster hashes to the head's `roster_hash`, and the representation and logical state hashes match the head.
+- The follower verifies the response before adopting any of it: the commits extend its chain (hash links, counters, chain rules), every new commit has the current host as author, the roster hashes to the head's `roster_hash`, and the representation and logical state hashes match the head (see §3.7 for peers that cannot rebuild the state).
+
+### 3.7 Per-peer representations (M5)
+
+Every `STATE_COMMIT`, `JOIN_ACCEPT`, `STATE_SYNC_RESPONSE` and (M7) `RECONNECT_ACCEPT` carries the representation the policy built **for that recipient**. Under a hidden-information policy these differ per peer, and so does `representation_hash` (and the `representation_hash` in `STATE_ACK`).
+
+Host, before committing: it builds the representation of every active member and checks that each has the policy's `RepresentationKind`, that each member in `migration_eligible_peers` can rebuild exactly the authoritative state from its own representation, and that each fits `max_state_payload` (public + private + recovery bytes). If any check fails, nothing is committed (`Diagnostic::HostCommitFailed`); a join that needed the commit is refused with `NOT_JOINABLE`, an action with `GAME_RULES` code 0.
+
+Follower, on receipt, in order: `policy_id` matches its own, the eligibility digest is valid, `kind` matches its policy, `representation_hash` matches the contents. Then it asks its policy to rebuild the state: if it can, the result must hash to `logical_state_hash`. If it cannot (`Insufficient`), it takes `logical_state_hash` as committed metadata (STATE-004), unless the commit lists it as migration-eligible, which is an error.
 
 ### 3.5 Leaving (M4)
 

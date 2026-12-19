@@ -158,4 +158,7 @@ pub enum CreateError {
     Options(#[from] OptionsError),
     #[error("commit counters overflowed")]
     Overflow,
+    /// The replication policy's output for the initial state is inconsistent.
+    #[error(transparent)]
+    Policy(#[from] crate::visibility::PolicyError),
 }

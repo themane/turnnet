@@ -15,6 +15,7 @@ use crate::invite::{InviteStore, TurnNetInvite};
 use crate::membership::Roster;
 use crate::protocol::{PROTOCOL_MAJOR, pb, pb::envelope::Body};
 use crate::routes::RouteDescriptor;
+use crate::visibility::ReconstructError;
 use crate::{MAX_PLAYERS, MIN_PLAYERS};
 
 pub(super) struct DiscoveryState {
@@ -60,6 +61,7 @@ fn map_reject(r: i32) -> JoinRejectReason {
         Ok(P::NotAuthority) => JoinRejectReason::NotAuthority,
         Ok(P::SessionEnded) => JoinRejectReason::SessionEnded,
         Ok(P::AppMismatch) => JoinRejectReason::AppMismatch,
+        Ok(P::PolicyMismatch) => JoinRejectReason::PolicyMismatch,
         _ => JoinRejectReason::InvalidResponse,
     }
 }
@@ -416,7 +418,7 @@ impl SessionCore {
             .as_ref()
             .ok_or("missing state")
             .and_then(|r| convert::rep_from_pb(r).map_err(|_| "bad state"))?;
-        self.verify_state(head, &roster, &rep)?;
+        self.verify_state(head, &roster, &rep, candidate)?;
         let mut routes = Vec::new();
         for r in &a.routes {
             let peer = convert::peer(&r.peer_id).map_err(|_| "bad route peer")?;
@@ -459,32 +461,45 @@ impl SessionCore {
         ))
     }
 
-    /// Checks a representation and the policy fields against a commit.
+    /// Checks a representation and the policy fields against a commit, as
+    /// received by `me`.
+    ///
+    /// A peer that can rebuild the authoritative state checks it against
+    /// `logical_state_hash`. A peer that cannot (hidden information) takes that
+    /// hash as committed metadata (STATE-004), unless the commit lists it as
+    /// migration-eligible: an eligible peer must be able to rebuild the state.
     pub(super) fn verify_state(
         &self,
         meta: &crate::commit::CommitMeta,
         roster: &Roster,
         rep: &crate::state::StateRepresentation,
+        me: PeerId,
     ) -> Result<(), &'static str> {
-        if meta.policy_id != self.env.policy.policy_id() {
+        let policy = &*self.env.policy;
+        if meta.policy_id != policy.policy_id() {
             return Err("policy mismatch");
         }
         if !meta.eligibility_digest_is_valid() {
             return Err("eligibility digest mismatch");
         }
+        if rep.kind != policy.representation_kind() {
+            return Err("representation kind mismatch");
+        }
         if !rep.hash_is_valid() {
             return Err("representation hash mismatch");
         }
         let ctx = super::core::context_for(meta, roster);
-        let auth = self
-            .env
-            .policy
-            .reconstruct_authoritative_state(rep, &ctx)
-            .map_err(|_| "cannot reconstruct state")?;
-        if !hash::logical_state_hash(&auth).ct_eq(&meta.logical_state_hash) {
-            return Err("logical state hash mismatch");
+        match policy.reconstruct_authoritative_state(rep, &ctx) {
+            Ok(auth) if hash::logical_state_hash(&auth).ct_eq(&meta.logical_state_hash) => Ok(()),
+            Ok(_) => Err("logical state hash mismatch"),
+            Err(ReconstructError::Insufficient)
+                if meta.migration_eligible_peers.binary_search(&me).is_err() =>
+            {
+                Ok(())
+            }
+            Err(ReconstructError::Insufficient) => Err("eligible but cannot rebuild the state"),
+            Err(ReconstructError::WrongKind) => Err("representation kind mismatch"),
         }
-        Ok(())
     }
 
     fn install_session(
@@ -597,7 +612,10 @@ impl SessionCore {
         if !new_roster.hash().ct_eq(&meta.roster_hash) {
             return invalid(cx, "roster hash mismatch");
         }
-        if let Err(why) = self.verify_state(&meta, &new_roster, &rep) {
+        let Some(me) = self.my_peer_id() else {
+            return;
+        };
+        if let Err(why) = self.verify_state(&meta, &new_roster, &rep, me) {
             return invalid(cx, why);
         }
         let mut chain = s.chain.clone();

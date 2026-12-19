@@ -10,5 +10,8 @@ mod fixtures;
 mod invariants;
 mod world;
 
-pub use fixtures::{Counter, RecordingGame, Rules, reason};
+pub use fixtures::{
+    Counter, HiddenCards, MAX_CARD, PUBLIC_PRIVATE_POLICY_ID, PublicPrivatePolicy, RecordingGame,
+    Rules, SimPolicy, reason,
+};
 pub use world::{Delivered, Faults, NodeId, RAW, SimNode, SimWorld};
