@@ -610,6 +610,8 @@ Extra tests:
 | M7 | Reconnect auth, route rebinding, recovery blob, lifecycle | tests 8, 24–27 |
 | M8 | Seed sweep, invariant checker, docs, Decisions update | definition of done |
 
+After M8, before any Phase 2 work: raise Docker multi-process simulation with the owner (Decisions TEST-006). Every milestone follows PROC-001 (ask before deciding) and PROC-002 (tests are the review).
+
 ### M3 as built: deviations from this plan
 
 | Plan | As built | Why |

@@ -265,6 +265,8 @@ V2 keeps the V1 session model—authoritative host, deterministic host migration
 - Event sourcing/delta-only replication as the default state model.
 - Rollback netcode.
 - Real-time action/FPS latency semantics.
+- Library-level turn timers, simultaneous-move rounds, or other time-based game features.
+- Quiz/trivia, party, real-time or high-graphics games as design targets.
 - Serious malicious-host cheat prevention.
 - Cryptographically fair randomness protocol.
 - Automatic cross-family racing between Nearby/Wi-Fi Aware and Iroh.
@@ -343,3 +345,16 @@ These decisions resolve points the V2 baseline left open. They were agreed befor
 | PRIV-008 | Commit metadata carries the sorted migration-eligible peer list; `migration_eligibility_digest` is its hash. [C-15] | **Required** |
 | REC-006 | The admitting host issues each peer a random 256-bit reconnect secret; the committed roster stores only its `reconnect_verifier`, so any later host can authenticate reconnects. [C-11] | **Required** |
 | INV-007 | Join capabilities are host-local and are not replicated; invites issued by a previous host are invalid after migration. [C-16] | **Required** |
+
+## 25. Scope and process clarifications (2026-12-19)
+
+Agreed with the project owner. `CLAUDE.md` at the repository root carries the working rules for coding agents.
+
+| ID | Decision | Status |
+|---|---|---|
+| SCOPE-008 | Reference games are card games, Ludo, tic-tac-toe, chess-like games, and turn-based games very similar to them. Quiz/trivia, party, real-time and high-graphics games are not targets. Where generality costs simplicity or network speed, choose simplicity and speed. | **Required** |
+| SCOPE-009 | TurnNet has no turn timers, simultaneous-move rounds, or other time-based game features. Games that want them implement them in game code. | **Required** |
+| SCOPE-010 | Confirmed owner decisions, not candidates for removal: the three play profiles (MODE-001 to MODE-003); host migration including split-brain fencing and hidden-state recovery (SCOPE-006, HM-*, PRIV-*); state payload limits of 1 MiB default and 16 MiB hard cap. | **Required** |
+| PROC-001 | Before implementing, ask the project owner, with options and a recommendation, about any choice that adds, removes or narrows a feature, genre, transport or platform; changes the public API, wire protocol or an architecture decision; trades simplicity against generality; adds a dependency or infrastructure; or deviates from the milestone plan. Record the answer in these docs in the same change. | **Required** |
+| PROC-002 | The owner reviews through tests and docs, not code. Every behavior change ships with tests (simulator at 2, 4 and 8 players over several seeds, failure paths included), and each change summary states what was and was not tested. | **Required** |
+| TEST-006 | When Phase 1 is complete, raise Docker-based multi-process simulation (one container per peer at 2, 4 and 8 peers, network faults via `tc netem`, container kill/restart) with the owner before Phase 2 transport work. It needs owner approval per PROC-001. | **Required** |

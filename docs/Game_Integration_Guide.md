@@ -33,7 +33,7 @@ How to build a 2–8 player turn-based multiplayer game on TurnNet.
 
 ## 1. What TurnNet does for you
 
-TurnNet is the networking and session layer for casual turn-based games: board, card, chess-like, quiz and party games. It is engine-agnostic. It never sees your rules, rendering or engine; game actions and state are just **bytes** to it.
+TurnNet is the networking and session layer for casual turn-based games: card games, Ludo, tic-tac-toe, chess-like and very similar games. It is engine-agnostic. It never sees your rules, rendering or engine; game actions and state are just **bytes** to it.
 
 | Your game owns | TurnNet owns |
 |---|---|
@@ -572,6 +572,8 @@ Game developers should wait for the session API (M3–M4) before integrating. Th
 **Spectators?** Not supported in V2.
 
 **Real-time games?** No. TurnNet targets turn-based, low-bandwidth play. It has no rollback or real-time netcode.
+
+**Turn timers or simultaneous rounds?** Not in TurnNet. Keep them in your game code (see §3.2).
 
 ---
 

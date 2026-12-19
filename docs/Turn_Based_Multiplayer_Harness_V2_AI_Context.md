@@ -47,7 +47,7 @@ If documents conflict, the Decisions file wins on architecture. The Implementati
 
 TurnNet is an engine-agnostic multiplayer networking/session library for casual, low-bandwidth, turn-based games. It is not a Ludo library and must not contain game-specific logic.
 
-Target games include board games, card games, chess-like games, quiz games, party games, and similar turn-based experiences.
+Target games are card games, Ludo, tic-tac-toe, chess-like games, and turn-based games very similar to them. Quiz/trivia, party, real-time and high-graphics games are not targets. Prefer simpler code and faster network handling over generality (Decisions SCOPE-008/SCOPE-009).
 
 V2 supports 2-8 players. Every participating application includes both host and client capability. One peer is authoritative at a time, but authority can migrate when the host disappears or leaves.
 
@@ -1129,6 +1129,8 @@ V2 is acceptable when:
 - Custom LAN TCP.
 - Iroh unstable custom transports.
 - Real-time FPS/action netcode.
+- Library-level turn timers, simultaneous-move rounds, or other time-based game features.
+- Quiz/trivia, party, real-time or high-graphics games as design targets.
 - Delta-only replication/event sourcing.
 - Rollback netcode.
 - Malicious-host prevention/fair dice.
@@ -1157,7 +1159,10 @@ When modifying V2:
 - keep relay configuration injectable and non-authoritative;
 - keep Local LAN usable with no Internet;
 - preserve deterministic simulated tests before transport-specific debugging;
-- update Decisions + Implementation Spec + AI Context together for architecture changes.
+- update Decisions + Implementation Spec + AI Context together for architecture changes;
+- ask the project owner before deciding anything that changes scope, the public API, the wire protocol, architecture, dependencies, infrastructure, or the milestone plan (PROC-001);
+- ship every behavior change with tests; the owner reviews through tests, not code (PROC-002);
+- when Phase 1 is complete, raise Docker multi-container simulation with the owner before Phase 2 transport work (TEST-006).
 
 ## 40. External Iroh reference baseline
 

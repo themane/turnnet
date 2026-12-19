@@ -34,6 +34,7 @@ cargo test --workspace
 
 ## Documentation
 
+- [CLAUDE.md](CLAUDE.md) — working rules for coding agents (scope, ask-before-deciding, testing)
 - [V2 Decisions](docs/Turn_Based_Multiplayer_Harness_V2_Decisions.md) — canonical architecture decisions
 - [V2 Implementation Spec](docs/Turn_Based_Multiplayer_Harness_V2_Implementation_Spec.md)
 - [V2 AI Context](docs/Turn_Based_Multiplayer_Harness_V2_AI_Context.md)
