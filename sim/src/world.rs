@@ -104,6 +104,9 @@ pub struct SimWorld {
     ads: BTreeMap<NodeId, SessionAdvertisement>,
     scanning: BTreeSet<NodeId>,
     group: BTreeMap<NodeId, u32>,
+    /// Sides of the latest split, kept after `heal` until `forget_split`.
+    /// The invariant checker lets nodes on different sides disagree.
+    sides: BTreeMap<NodeId, u32>,
     /// Directed pairs whose frames vanish silently.
     blackholed: BTreeSet<(NodeId, NodeId)>,
     /// Frame faults per directed pair, then for every pair.
@@ -124,6 +127,7 @@ pub struct SimWorld {
     /// Bytes the core sent to raw endpoints, by raw link id.
     raw_inbox: BTreeMap<LinkId, Vec<u8>>,
     raw_closed: BTreeSet<LinkId>,
+    invariants: invariants::Scope,
 }
 
 fn identity(id: NodeId) -> TransportIdentity {
@@ -158,6 +162,7 @@ impl SimWorld {
             ads: BTreeMap::new(),
             scanning: BTreeSet::new(),
             group: BTreeMap::new(),
+            sides: BTreeMap::new(),
             blackholed: BTreeSet::new(),
             faults: BTreeMap::new(),
             default_faults: Faults::default(),
@@ -172,6 +177,7 @@ impl SimWorld {
             steps: 0,
             raw_inbox: BTreeMap::new(),
             raw_closed: BTreeSet::new(),
+            invariants: invariants::Scope::default(),
         }
     }
 
@@ -314,12 +320,7 @@ impl SimWorld {
     /// Splits the network. Nodes in different groups cannot talk; existing
     /// links across groups are severed.
     pub fn partition(&mut self, groups: &[&[NodeId]]) {
-        self.group.clear();
-        for (i, g) in groups.iter().enumerate() {
-            for n in *g {
-                self.group.insert(*n, i as u32 + 1);
-            }
-        }
+        self.set_groups(groups);
         let crossing: Vec<((NodeId, LinkId), End)> = self
             .ends
             .iter()
@@ -340,8 +341,34 @@ impl SimWorld {
         }
     }
 
+    fn set_groups(&mut self, groups: &[&[NodeId]]) {
+        self.group.clear();
+        for (i, g) in groups.iter().enumerate() {
+            for n in *g {
+                self.group.insert(*n, i as u32 + 1);
+            }
+        }
+        self.sides = self.group.clone();
+        self.invariants.sides = self.sides.clone();
+    }
+
+    /// Splits the network without cutting links (M6 D6): frames between
+    /// groups silently vanish and new connections across groups fail, but
+    /// every link stays up. `heal` restores delivery on the same links.
+    pub fn silent_split(&mut self, groups: &[&[NodeId]]) {
+        self.set_groups(groups);
+    }
+
+    /// Ends a partition or silent split. The invariant checker keeps
+    /// tolerating cross-side disagreement until `forget_split`.
     pub fn heal(&mut self) {
         self.group.clear();
+    }
+
+    /// After a split was resolved (fenced or reconciled), check every pair again.
+    pub fn forget_split(&mut self) {
+        self.sides.clear();
+        self.invariants.sides.clear();
     }
 
     /// Silently drops frames from `from` to `to` (one direction). Links stay up.
@@ -446,7 +473,7 @@ impl SimWorld {
             Ev::Deliver { node, input } => self.deliver(node, input),
             Ev::Wake { node } => self.wake(node),
         }
-        if let Err(e) = invariants::check(&mut self.nodes) {
+        if let Err(e) = invariants::check(&mut self.nodes, &self.invariants) {
             panic!(
                 "invariant violated at {} (seed {}): {e}",
                 self.now, self.seed
@@ -702,7 +729,10 @@ impl SimWorld {
             return;
         };
         let (rn, rl) = end.remote;
-        if !self.ends.contains_key(&(rn, rl)) || self.blackholed.contains(&(node, rn)) {
+        if !self.ends.contains_key(&(rn, rl))
+            || self.blackholed.contains(&(node, rn))
+            || (rn != RAW && !self.reachable(node, rn))
+        {
             return;
         }
         let faults = self

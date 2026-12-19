@@ -1059,7 +1059,7 @@ ACTION_SUBMIT
   action_payload
 ```
 
-`expected_*` fields are advisory/concurrency guards. Host may reject stale action context according to policy.
+`expected_*` fields are advisory/concurrency guards. Host may reject stale action context according to policy. Under the default reject policy the context is stale when `expected_state_version` differs from the head's, or when the commit that produced the head's state version has a term above `expected_term`; membership commits and a host change with an unchanged state do not make it stale (Decisions ACT-007).
 
 ## 25.2 Host validation order
 
@@ -1150,7 +1150,7 @@ A candidate must:
 
 1. be in the current committed membership;
 2. be reachable/available under the current migration view;
-3. reconcile to the latest verifiable compatible commit head;
+3. already hold the latest verifiable compatible commit head (the migration base); a behind member is not a candidate and catches up from the new host (Decisions HM-013);
 4. have the current membership epoch;
 5. have `host_capable = true`;
 6. have `migration_eligible = true`.
@@ -1164,6 +1164,8 @@ Among equally eligible candidates, smallest `join_order` wins.
 Candidate proposes `old_term + 1`.
 
 No candidate may use an old term to reclaim authority.
+
+The new term starts at `HOST_ANNOUNCE`, before the new host's first commit, so a peer's authority term can be above its head commit's term; envelopes carry the authority term (Decisions HM-015). After the first term, a host re-sends `HOST_ANNOUNCE` to members that show an older term, recover from `Degraded`, or have not confirmed they follow it (Decisions HM-014).
 
 # 29. Migration barrier
 

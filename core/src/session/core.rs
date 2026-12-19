@@ -61,6 +61,11 @@ pub(super) struct Session {
     /// Authoritative state; host only.
     pub auth_state: Option<Vec<u8>>,
     pub host: PeerId,
+    /// The current authority term. At least the head commit's term: a new
+    /// host's term starts at its announcement, before its first commit.
+    pub term: Term,
+    /// Host only: what this term builds on, re-sent in `HOST_ANNOUNCE`.
+    pub term_base: Option<super::election::Base>,
     pub joinable: bool,
     /// Host only (C-16).
     pub invites: InviteStore,
@@ -73,6 +78,14 @@ pub(super) struct PeerState {
     pub last_seen: Millis,
     /// Host only: highest commit this peer has acknowledged.
     pub acked: Option<CommitIndex>,
+    /// From its latest heartbeat.
+    pub host_capable: bool,
+    pub migration_eligible: bool,
+    /// Host only: when `HOST_ANNOUNCE` last went to this peer unasked.
+    pub announced_at: Option<Millis>,
+    /// Host only: this peer confirmed it follows us in our term (`HOST_ACK`
+    /// or `STATE_ACK`). Until then its heartbeats trigger re-announcements.
+    pub follows: bool,
 }
 
 impl PeerState {
@@ -82,6 +95,10 @@ impl PeerState {
             connectivity: PeerConnectivity::Unreachable,
             last_seen: now,
             acked: None,
+            host_capable: false,
+            migration_eligible: false,
+            announced_at: None,
+            follows: false,
         }
     }
 }
@@ -110,6 +127,13 @@ pub struct SessionCore {
     pub(super) sync_requested_at: Option<Millis>,
     /// While `Leaving`: give up waiting for the host at this time.
     pub(super) leave_deadline: Option<Millis>,
+    pub(super) election: Option<super::election::Election>,
+    pub(super) transfer: Option<super::election::Transfer>,
+    /// Set once the session is fenced.
+    pub(super) conflict: Option<super::events::ConflictReport>,
+    /// A returning former host's unacked tail waits for the new host's
+    /// state before it is dropped (C-13).
+    pub(super) pending_discard: Option<CommitIndex>,
 }
 
 /// Read-only summary of the session.
@@ -264,6 +288,10 @@ impl SessionCore {
             pending_actions: Vec::new(),
             sync_requested_at: None,
             leave_deadline: None,
+            election: None,
+            transfer: None,
+            conflict: None,
+            pending_discard: None,
         }
     }
 
@@ -314,6 +342,7 @@ impl SessionCore {
         .pop()
         .map(|(_, rep)| rep)
         .ok_or(CreateError::Overflow)?;
+        let base = super::election::Base::of(&meta, peer_id);
         let chain = CommitChain::new(meta).map_err(|_| CreateError::Overflow)?;
         let client = ClientOptions {
             play_profile: opts.play_profile,
@@ -333,6 +362,8 @@ impl SessionCore {
             head_rep,
             auth_state: Some(opts.initial_game_state),
             host: peer_id,
+            term: Term::INITIAL,
+            term_base: Some(base),
             joinable: true,
             invites: InviteStore::default(),
         });
@@ -403,6 +434,7 @@ impl SessionCore {
             }
             Command::RemovePeer(peer) => self.remove_peer(cx, peer),
             Command::Leave => self.leave(cx),
+            Command::End => self.end_session(cx),
         }
     }
 
@@ -440,6 +472,26 @@ impl SessionCore {
         self.state
     }
 
+    /// Whether this device is the host and may commit now: not fenced, not
+    /// handing over.
+    pub(super) fn may_commit(&self) -> bool {
+        self.is_host()
+            && matches!(
+                self.state,
+                SessionState::Hosting | SessionState::ConnectedHost
+            )
+    }
+
+    /// The current authority term.
+    pub fn term(&self) -> Option<Term> {
+        self.session.as_ref().map(|s| s.term)
+    }
+
+    /// The conflict that fenced this session, if any.
+    pub fn conflict(&self) -> Option<&super::events::ConflictReport> {
+        self.conflict.as_ref()
+    }
+
     pub fn is_host(&self) -> bool {
         match (&self.ident, &self.session) {
             (Some(i), Some(s)) => s.host == i.peer_id,
@@ -467,7 +519,7 @@ impl SessionCore {
             my_peer_id: me,
             my_join_order: s.roster.get(me)?.join_order,
             host: s.host,
-            term: head.term,
+            term: s.term,
             commit_index: head.commit_index,
             commit_hash: head.commit_hash,
             state_version: head.state_version,
@@ -555,6 +607,9 @@ impl SessionCore {
         if let Some(t) = self.leave_deadline {
             consider(t);
         }
+        if let Some(t) = self.election_deadline() {
+            consider(t);
+        }
         best
     }
 
@@ -582,7 +637,7 @@ impl SessionCore {
         };
         if let (Some(s), Some(i)) = (&self.session, &self.ident) {
             let head = s.chain.head();
-            env.term = head.term.get();
+            env.term = s.term.get();
             env.sender_peer_id = i.peer_id.as_bytes().to_vec();
             env.commit_index = Some(head.commit_index.get());
             env.state_version = Some(head.state_version.get());
@@ -642,7 +697,7 @@ impl SessionCore {
     }
 
     pub(super) fn advertisement(&self) -> Option<SessionAdvertisement> {
-        if !self.is_host() {
+        if !self.may_commit() {
             return None;
         }
         let s = self.session.as_ref()?;

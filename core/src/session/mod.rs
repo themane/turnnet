@@ -5,9 +5,11 @@
 
 mod actions;
 mod client;
+mod conflict;
 mod convert;
 mod core;
 mod dedupe;
+mod election;
 mod events;
 mod host;
 mod leave;
@@ -21,8 +23,9 @@ use rand_core::RngCore;
 
 pub use self::core::{PeerView, SessionCore, SessionInfo};
 pub use self::events::{
-    ActionRejectReason, CommandError, Diagnostic, DiscoveredSession, JoinRejectReason, LeaveReason,
-    PeerConnectivity, SessionEndReason, SessionEvent,
+    ActionRejectReason, CommandError, CommitHead, ConflictKind, ConflictReport, Diagnostic,
+    DiscoveredSession, JoinRejectReason, LeaveReason, MigrationFailure, PeerConnectivity,
+    SessionEndReason, SessionEvent,
 };
 pub use self::types::{
     CloseReason, ConnectId, ConnectPurpose, ConnectRequest, LinkDownReason, LinkId, Millis,
@@ -89,8 +92,12 @@ pub enum Command {
     },
     /// Host only: remove a member (a `MEMBER_REMOVE` commit).
     RemovePeer(PeerId),
-    /// Leave the session gracefully (a `MEMBER_LEAVE` commit).
+    /// Leave the session gracefully (a `MEMBER_LEAVE` commit). A host with
+    /// members first hands authority to the next eligible member (plan §7.7).
     Leave,
+    /// Host only: end the session for everyone (`SESSION_END`). In
+    /// `AuthorityConflict`, any device may end its own copy.
+    End,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]

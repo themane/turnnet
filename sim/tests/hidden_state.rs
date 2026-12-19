@@ -316,8 +316,8 @@ fn host_refuses_a_policy_whose_eligibility_has_no_material() {
     let mut w = hidden_world(
         3100,
         PublicPrivatePolicy {
-            backups: 1,
             overclaim: true,
+            ..PublicPrivatePolicy::with_backups(1)
         },
     );
     let host = w.add_host(host_opts(4));

@@ -91,6 +91,9 @@ impl SessionCore {
         if !self.is_host() {
             return self.reject_join(cx, link, pb::JoinRejectReason::NotAuthority);
         }
+        if !self.may_commit() {
+            return self.reject_join(cx, link, pb::JoinRejectReason::NotJoinable);
+        }
         let (Ok(candidate), Some(route)) = (
             convert::peer(&req.candidate_peer_id),
             req.route.as_ref().and_then(RouteDescriptor::from_pb),
@@ -182,7 +185,7 @@ impl SessionCore {
             s.id,
             s.host,
             Some(s.chain.head()),
-            s.chain.term(),
+            s.term,
             c.kind,
             &c.roster,
             &c.auth,
@@ -394,10 +397,11 @@ impl SessionCore {
             });
         }
         s.chain.mark_acked(ci);
-        if let Some(p) = self.peers.get_mut(&peer)
-            && p.acked.is_none_or(|a| ci > a)
-        {
-            p.acked = Some(ci);
+        if let Some(p) = self.peers.get_mut(&peer) {
+            p.follows = true;
+            if p.acked.is_none_or(|a| ci > a) {
+                p.acked = Some(ci);
+            }
         }
     }
 

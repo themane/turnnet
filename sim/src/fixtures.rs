@@ -237,12 +237,14 @@ impl HiddenCards {
 pub const PUBLIC_PRIVATE_POLICY_ID: u32 = 0x4844_4E31;
 
 /// Public state for all, each player's own hand as private state, and the
-/// full state as (plaintext, D4) recovery material for the first `backups`
-/// active members by join order. Those members, and only those, are
-/// migration-eligible.
+/// full state as (plaintext, D4) recovery material for `backups` active
+/// members by join order, after skipping the first `skip`. Those members, and
+/// only those, are migration-eligible.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct PublicPrivatePolicy {
     pub backups: usize,
+    /// Active members (by join order) passed over before the backups start.
+    pub skip: usize,
     /// A broken policy: claims every member is eligible while still giving
     /// recovery material only to the backups.
     pub overclaim: bool,
@@ -252,6 +254,16 @@ impl PublicPrivatePolicy {
     pub const fn with_backups(backups: usize) -> Self {
         Self {
             backups,
+            skip: 0,
+            overclaim: false,
+        }
+    }
+
+    /// Backups start after the first `skip` active members.
+    pub const fn skipping(skip: usize, backups: usize) -> Self {
+        Self {
+            backups,
+            skip,
             overclaim: false,
         }
     }
@@ -260,7 +272,7 @@ impl PublicPrivatePolicy {
         ctx.active_peers
             .iter()
             .position(|p| *p == peer)
-            .is_some_and(|i| i < self.backups)
+            .is_some_and(|i| i >= self.skip && i < self.skip + self.backups)
     }
 }
 

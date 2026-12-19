@@ -244,3 +244,112 @@ pub fn join_by_invite(
         || rejection(w, client).is_some()));
     rejection(w, client).map_or(Ok(()), Err)
 }
+
+// ---- migration ----
+
+pub fn pid(w: &SimWorld, n: NodeId) -> turnnet_core::ids::PeerId {
+    w.node(n).core.my_peer_id().unwrap()
+}
+
+pub fn term(w: &SimWorld, n: NodeId) -> u64 {
+    w.node(n).core.term().unwrap().get()
+}
+
+pub fn state(w: &SimWorld, n: NodeId) -> SessionState {
+    w.node(n).core.state()
+}
+
+/// Like `session_of`, with a config per player (index 0 is the host).
+pub fn session_with(
+    seed: u64,
+    players: u32,
+    config: impl Fn(usize) -> turnnet_core::config::SessionConfig,
+) -> (SimWorld, Vec<NodeId>) {
+    let mut w = SimWorld::new(seed);
+    let host = w.add_host_with(host_opts(8), config(0));
+    let mut all = vec![host];
+    for i in 1..players as usize {
+        let c = w.add_client_with(client_opts(), config(i));
+        join(&mut w, c);
+        all.push(c);
+    }
+    settle(&mut w, &all);
+    // Heartbeats carry `host_capable`; let every peer hear them once.
+    w.run_for(turnnet_core::config::SessionConfig::default().heartbeat_interval_ms + 500);
+    (w, all)
+}
+
+/// Whether every node in `nodes` follows (or is) one host, other than
+/// `not`, in one term, and holds its head.
+pub fn one_host(w: &SimWorld, nodes: &[NodeId], not: Option<NodeId>) -> Option<NodeId> {
+    let host = nodes.iter().copied().find(|n| w.node(*n).core.is_host())?;
+    let hosting = matches!(
+        state(w, host),
+        SessionState::ConnectedHost | SessionState::Hosting
+    );
+    if Some(host) == not || !hosting {
+        return None;
+    }
+    let (h, t) = (pid(w, host), term(w, host));
+    let all = nodes.iter().all(|n| {
+        let c = &w.node(*n).core;
+        c.current_host() == Some(h)
+            && c.term().map(|x| x.get()) == Some(t)
+            && (*n == host || c.state() == SessionState::ConnectedClient)
+    });
+    (all && converged(w, nodes)).then_some(host)
+}
+
+/// Waits until the survivors agree on a new host; returns it.
+pub fn wait_new_host(w: &mut SimWorld, nodes: &[NodeId], old: NodeId) -> NodeId {
+    assert!(
+        w.run_until_pred(60_000, |w| one_host(w, nodes, Some(old)).is_some()),
+        "no new host; states: {:?}",
+        nodes.iter().map(|n| state(w, *n)).collect::<Vec<_>>()
+    );
+    one_host(w, nodes, Some(old)).unwrap()
+}
+
+pub fn host_changes(w: &SimWorld, n: NodeId) -> Vec<(turnnet_core::ids::PeerId, u64)> {
+    w.node(n)
+        .game
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            SessionEvent::HostChanged { host, term } => Some((*host, term.get())),
+            _ => None,
+        })
+        .collect()
+}
+
+pub fn conflicts(w: &SimWorld, n: NodeId) -> Vec<turnnet_core::session::ConflictReport> {
+    w.node(n)
+        .game
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            SessionEvent::AuthorityConflict(r) => Some(*r),
+            _ => None,
+        })
+        .collect()
+}
+
+pub fn failures(w: &SimWorld, n: NodeId) -> Vec<turnnet_core::session::MigrationFailure> {
+    w.node(n)
+        .game
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            SessionEvent::HostMigrationFailed { reason, .. } => Some(*reason),
+            _ => None,
+        })
+        .collect()
+}
+
+pub fn without(nodes: &[NodeId], gone: &[NodeId]) -> Vec<NodeId> {
+    nodes
+        .iter()
+        .copied()
+        .filter(|n| !gone.contains(n))
+        .collect()
+}

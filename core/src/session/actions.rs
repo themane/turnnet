@@ -82,10 +82,16 @@ impl SessionCore {
         payload: Vec<u8>,
         action_id: Option<ActionId>,
     ) {
+        // During an election a client's action waits for the new host.
         let playing = matches!(
             self.state,
-            SessionState::Hosting | SessionState::ConnectedHost | SessionState::ConnectedClient
-        );
+            SessionState::Hosting
+                | SessionState::ConnectedHost
+                | SessionState::ConnectedClient
+                | SessionState::HostSuspected
+                | SessionState::Migrating
+                | SessionState::Interrupted
+        ) && (!self.is_host() || self.may_commit());
         let Some(s) = self.session.as_ref().filter(|_| playing) else {
             return self.reject_command(cx, CommandError::WrongState(self.state));
         };
@@ -149,7 +155,11 @@ impl SessionCore {
             return;
         };
         a.next_send = now.saturating_add(timeout);
-        let Some(link) = host_link else { return };
+        // While electing, retries still go to the old host: if it is alive it
+        // answers, and `HostChanged` reroutes them anyway.
+        let Some(link) = host_link.filter(|_| self.pending_discard.is_none()) else {
+            return;
+        };
         a.attempts += 1;
         let submit = pb::ActionSubmit {
             action_payload: a.payload.clone(),
@@ -173,6 +183,37 @@ impl SessionCore {
             .collect();
         for id in due {
             self.send_pending(cx, id);
+        }
+    }
+
+    /// After a host change: send every pending action to the new host now.
+    pub(super) fn reroute_pending(&mut self, cx: &mut Cx<'_>) {
+        let ids: Vec<ActionId> = self.pending_actions.iter().map(|a| a.action_id).collect();
+        for id in ids {
+            self.send_pending(cx, id);
+        }
+    }
+
+    /// A new host runs the actions it had pending as a client itself.
+    pub(super) fn host_run_pending(&mut self, cx: &mut Cx<'_>) {
+        let Some(me) = self.my_peer_id() else { return };
+        for a in std::mem::take(&mut self.pending_actions) {
+            let expected = Expected {
+                term: a.expected_term,
+                state_version: a.expected_state_version,
+            };
+            if let Some(commit_index) = self
+                .session
+                .as_ref()
+                .and_then(|s| s.chain.action_commit(a.action_id))
+            {
+                cx.event(SessionEvent::ActionCommitted {
+                    action_id: a.action_id,
+                    commit_index,
+                });
+                continue;
+            }
+            self.host_action(cx, Reply::Local, me, a.action_id, a.payload, expected);
         }
     }
 
@@ -272,6 +313,13 @@ impl SessionCore {
         if !self.is_host() {
             return self.send_action_reject(cx, reply, action_id, ActionRejectReason::NotAuthority);
         }
+        if !self.may_commit() {
+            // Handing over: the sender re-sends to the new host after `HostChanged`.
+            return cx.diag(Diagnostic::UnexpectedMessage {
+                link,
+                detail: "action during host transfer",
+            });
+        }
         let Some(s) = self.session.as_ref() else {
             return;
         };
@@ -313,9 +361,22 @@ impl SessionCore {
         let Some(s) = self.session.as_ref() else {
             return;
         };
-        // 7. Action context (C-8).
+        // 7. Action context (C-8, refined by M6 D10): the state the submitter
+        // saw must still be the head state, produced no later than its term.
         let head = s.chain.head();
-        let stale = expected.term != head.term || expected.state_version != head.state_version;
+        let produced_in = s
+            .chain
+            .metas()
+            .iter()
+            .rev()
+            .find(|m| {
+                matches!(
+                    m.commit_kind,
+                    CommitKind::GameAction | CommitKind::InitialState
+                )
+            })
+            .map_or(head.term, |m| m.term);
+        let stale = expected.state_version != head.state_version || produced_in > expected.term;
         if stale && self.env.config.stale_action_policy == StaleActionPolicy::Reject {
             return self.send_action_reject(cx, reply, action_id, ActionRejectReason::StaleContext);
         }

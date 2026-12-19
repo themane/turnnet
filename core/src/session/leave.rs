@@ -21,12 +21,12 @@ impl SessionCore {
         match self.state {
             // A host alone has nobody to hand over to or tell.
             SessionState::Hosting => self.finish_session(cx, SessionEndReason::Left),
-            SessionState::ConnectedHost => self.reject_command(
-                cx,
-                CommandError::Unsupported(
-                    "a host with members cannot leave before host transfer (M6)",
-                ),
-            ),
+            SessionState::ConnectedHost => self.host_leave(cx),
+            // No host to tell during an election; the next host keeps us as a
+            // member until it removes us.
+            SessionState::HostSuspected | SessionState::Migrating | SessionState::Interrupted => {
+                self.finish_session(cx, SessionEndReason::Left)
+            }
             SessionState::ConnectedClient => {
                 let (Some(me), Some(host)) = (self.my_peer_id(), self.current_host()) else {
                     return;
@@ -93,7 +93,7 @@ impl SessionCore {
     }
 
     /// Host: commits `peer`'s departure, tells everyone (it too), then lets go.
-    fn commit_departure(&mut self, cx: &mut Cx<'_>, peer: PeerId, reason: LeaveReason) {
+    pub(super) fn commit_departure(&mut self, cx: &mut Cx<'_>, peer: PeerId, reason: LeaveReason) {
         let Some(s) = self.session.as_ref() else {
             return;
         };
@@ -166,6 +166,9 @@ impl SessionCore {
         self.join = None;
         self.sync_requested_at = None;
         self.leave_deadline = None;
+        self.election = None;
+        self.transfer = None;
+        self.pending_discard = None;
         if was_host {
             cx.out.push(Output::Advertise(None));
         }

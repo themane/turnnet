@@ -37,7 +37,10 @@ impl SessionCore {
         let (Some(s), Some(me)) = (self.session.as_ref(), self.my_peer_id()) else {
             return;
         };
-        let first_new = s.chain.head_index().next().unwrap_or(CommitIndex::FIRST);
+        let kept = self
+            .pending_discard
+            .map_or(s.chain.head_index(), |b| b.min(s.chain.head_index()));
+        let first_new = kept.next().unwrap_or(CommitIndex::FIRST);
         let joined: Vec<(PeerId, JoinOrder)> = roster
             .active()
             .filter(|m| m.peer_id != me && s.roster.get(m.peer_id).is_none())
@@ -90,9 +93,10 @@ impl SessionCore {
         }
         self.send_ack(cx);
         self.retry_pending_mesh(cx);
+        self.complete_transfer(cx);
     }
 
-    fn send_ack(&mut self, cx: &mut Cx<'_>) {
+    pub(super) fn send_ack(&mut self, cx: &mut Cx<'_>) {
         let Some(s) = self.session.as_ref() else {
             return;
         };
@@ -122,10 +126,22 @@ impl SessionCore {
         let Some(link) = self.peers.get(&s.host).and_then(|p| p.link) else {
             return;
         };
-        let from = s.chain.head_index().next().unwrap_or(CommitIndex::FIRST);
+        // After an orphan tail, ask from the base: we need its state back.
+        let (from, local_head) = match self.pending_discard {
+            Some(b) => (
+                b,
+                s.chain
+                    .get(b)
+                    .map(|m| super::convert::head_to_pb(m.term, m.commit_index, m.commit_hash)),
+            ),
+            None => (
+                s.chain.head_index().next().unwrap_or(CommitIndex::FIRST),
+                self.head_pb(),
+            ),
+        };
         let req = pb::StateSyncRequest {
             from_commit_index: from.get(),
-            local_head: self.head_pb(),
+            local_head,
         };
         self.sync_requested_at = Some(self.now);
         self.send_body(cx, link, Body::StateSyncRequest(req));
@@ -143,13 +159,31 @@ impl SessionCore {
     }
 
     pub(super) fn on_heartbeat(&mut self, cx: &mut Cx<'_>, link: LinkId, hb: pb::Heartbeat) {
-        if self.is_host() || !self.link_is_host(link) {
-            return;
-        }
-        let (Some(head), Some(s)) = (hb.head, self.session.as_ref()) else {
+        let Some(sender) = self.links.get(&link).and_then(|l| l.bound) else {
             return;
         };
-        if head.commit_index > s.chain.head_index().get() {
+        if let Some(p) = self.peers.get_mut(&sender) {
+            p.host_capable = hb.host_capable;
+            p.migration_eligible = hb.migration_eligible;
+        }
+        let Some(head) = hb.head else { return };
+        if self.pending_discard.is_none() {
+            self.check_heartbeat_head(cx, sender, &head);
+        }
+        if self.is_host() {
+            if self.peers.get(&sender).is_some_and(|p| !p.follows) {
+                self.reannounce(cx, sender);
+            }
+            return;
+        }
+        if !self.link_is_host(link) {
+            return;
+        }
+        self.host_heard(cx);
+        let Some(s) = self.session.as_ref() else {
+            return;
+        };
+        if head.commit_index > s.chain.head_index().get() || self.pending_discard.is_some() {
             self.request_sync(cx);
         }
     }
@@ -168,8 +202,31 @@ impl SessionCore {
         }
         self.sync_requested_at = None;
         match self.verify_sync(&r) {
-            Ok(Some((chain, roster, rep))) => self.adopt(cx, chain, roster, rep),
+            Ok(Some((chain, roster, rep))) => {
+                let discarded = self.pending_discard.take().map(|b| {
+                    let had = self
+                        .session
+                        .as_ref()
+                        .map_or(0, |s| s.chain.head_index().get());
+                    (b, had.saturating_sub(b.get()))
+                });
+                if discarded.is_some() && self.state == super::types::SessionState::Migrating {
+                    self.state = super::types::SessionState::ConnectedClient;
+                }
+                if let Some((base, n)) = discarded.filter(|(_, n)| *n > 0) {
+                    cx.diag(Diagnostic::OrphanTailDiscarded { base, discarded: n });
+                }
+                self.pending_discard = discarded.map(|(b, _)| b);
+                self.adopt(cx, chain, roster, rep);
+                self.pending_discard = None;
+            }
             Ok(None) => {}
+            Err("diverged from our chain") => self.enter_conflict(
+                cx,
+                super::events::ConflictKind::SameIndexDifferentHash,
+                None,
+                self.current_host(),
+            ),
             Err(detail) => cx.diag(Diagnostic::SyncFailed {
                 link,
                 detail: detail.into(),
@@ -191,19 +248,23 @@ impl SessionCore {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| "undecodable commit")?;
         let mut chain = s.chain.clone();
+        if let Some(b) = self.pending_discard {
+            chain.truncate_to(b);
+        }
         let added = chain.merge(&metas).map_err(|e| match e {
             crate::commit::SyncError::Diverged { .. } => "diverged from our chain",
             crate::commit::SyncError::Gap { .. } => "gap before the first commit",
             _ => "invalid commit",
         })?;
-        if added == 0 {
+        if added == 0 && self.pending_discard.is_none() {
             return Ok(None);
         }
-        let first_new = s.chain.head_index().next().unwrap_or(CommitIndex::FIRST);
+        // Earlier terms had other hosts; ours must be our host's alone.
+        let first_new = chain.head_index().get() + 1 - added as u64;
         if chain
-            .since(first_new)
+            .since(CommitIndex::new(first_new))
             .iter()
-            .any(|m| m.host_peer_id != s.host)
+            .any(|m| m.term > s.term || (m.term == s.term && m.host_peer_id != s.host))
         {
             return Err("commit authored by a different host");
         }

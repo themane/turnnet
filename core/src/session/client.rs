@@ -447,6 +447,8 @@ impl SessionCore {
             head_rep: rep,
             auth_state: None,
             host,
+            term: head.term,
+            term_base: None,
             joinable: a.joinable,
             chain,
             invites: InviteStore::default(),
@@ -578,11 +580,29 @@ impl SessionCore {
         else {
             return invalid(cx, "undecodable commit");
         };
+        if self.pending_discard.is_some() {
+            // Our tail is about to be replaced; the sync brings this commit too.
+            return self.request_sync(cx);
+        }
         let Some(s) = self.session.as_ref() else {
             return;
         };
+        if meta.term != s.term {
+            return invalid(cx, "commit outside the host's term");
+        }
         let head_index = s.chain.head_index();
         if meta.commit_index <= head_index {
+            let ours = s.chain.get(meta.commit_index).map(|m| m.commit_hash);
+            if ours.is_some_and(|h| h != meta.commit_hash) {
+                let theirs = super::election::head_of(&meta);
+                let host = s.host;
+                return self.enter_conflict(
+                    cx,
+                    super::events::ConflictKind::SameIndexDifferentHash,
+                    Some(theirs),
+                    Some(host),
+                );
+            }
             return; // already have it
         }
         if Some(meta.commit_index) != head_index.next() {

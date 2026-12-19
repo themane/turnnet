@@ -11,7 +11,7 @@ audience:
 
 How to build a 2–8 player turn-based multiplayer game on TurnNet.
 
-> **Status: preview.** TurnNet is in Phase 1. Milestones M1 to M5 are implemented: identities, protocol, commit chain, the session core with create, discover, join, member mesh, heartbeats, actions and commits, catch-up sync, leave/remove and invites, and hidden-information replication policies. Host migration (M6) and everything after are still **planned**. The session API in this guide follows from [Phase1_Implementation_Plan.md](Phase1_Implementation_Plan.md) §4. Names and signatures may change before release. Code marked *planned* will not compile yet.
+> **Status: preview.** TurnNet is in Phase 1. Milestones M1 to M6 are implemented: identities, protocol, commit chain, the session core with create, discover, join, member mesh, heartbeats, actions and commits, catch-up sync, leave/remove and invites, hidden-information replication policies, host migration, graceful host transfer and split-brain fencing. Reconnect (M7) and everything after are still **planned**. The session API in this guide follows from [Phase1_Implementation_Plan.md](Phase1_Implementation_Plan.md) §4. Names and signatures may change before release. Code marked *planned* will not compile yet.
 >
 > Sections 1–4 and the checklist (§16) describe how the library works and how to design your game. They don't depend on API details and are safe to follow now.
 
@@ -21,10 +21,10 @@ How to build a 2–8 player turn-based multiplayer game on TurnNet.
 | Commit chain, roster, `reconcile()` | ✅ M2 |
 | Session core: create, discover, join, mesh, heartbeats | ✅ M3 |
 | Actions, commits, ACKs, sync, leave/remove, invites | ✅ M4 |
-| Hidden-information policies | ✅ M5 (election that uses eligibility: M6) |
-| Host migration, conflict fencing | Planned: M6 |
+| Hidden-information policies | ✅ M5 |
+| Host migration, host transfer, conflict fencing, `End` | ✅ M6 (a lone survivor waits; grace-period end and reconnect: M7) |
 | Reconnect and recovery blob | Planned: M7 |
-| In-process simulator for testing games (`turnnet-sim`) | ✅ M4 (frame loss and duplication; more faults with M6+) |
+| In-process simulator for testing games (`turnnet-sim`) | ✅ M4 (frame loss and duplication), M6 (silent split) |
 | Iroh transport (`LOCAL_LAN`, `INTERNET`) | Phases 2–4 |
 | Android (Kotlin) / iOS (Swift) SDKs | Phase 5 |
 | Same-room (Google Nearby, Wi-Fi Aware) | Phase 6 |
@@ -339,9 +339,9 @@ Bytes read from a link go in as `Input::Frame` in whatever chunks you read them;
 
 ### 5.6 Leave and end
 
-- `Command::Leave`: leave gracefully. You get `SessionEnded { reason: Left }`; everyone else gets `PeerLeft`. *Planned (M6):* a host with other players hands authority to the next eligible player first; until then a host can leave only when alone.
+- `Command::Leave`: leave gracefully. You get `SessionEnded { reason: Left }`; everyone else gets `PeerLeft`. A host with other players first hands authority to the next eligible player (lowest join order that can host): everyone else gets `HostChanged`, then `PeerLeft` for the old host. If no player can take over, everyone else gets `SessionEnded { reason: NoEligibleHost }`.
 - `Command::RemovePeer(peer)`: host only; removes a member, for example after the grace period expires. The removed device gets `SessionEnded { reason: Removed }`.
-- `Command::End(reason)` *(planned, M6)*: host only; ends the session for everyone.
+- `Command::End`: host only; ends the session for everyone (`SessionEnded { reason: Ended }`). After an `AuthorityConflict`, any device may `End` its own copy.
 
 ---
 
@@ -417,7 +417,7 @@ Rules:
 - Each player's private part must contain only what that player may see.
 - TurnNet does not encrypt recovery material. If you encrypt it, use authenticated encryption (AEAD). A hash is not encryption.
 - Whoever can decrypt recovery material can see everything. Choose backups deliberately.
-- Peers with no recovery material will be skipped during host election *(M6)*. Make sure enough eligible peers usually remain.
+- Peers with no recovery material are skipped during host election. If none of the survivors is eligible, the session ends with `NoEligibleHost`. Make sure enough eligible peers usually remain.
 - `ActionOutcome::Accepted { event, .. }` is not delivered to other devices yet. Derive animations from the state change instead.
 
 `turnnet-sim` has a worked example: `PublicPrivatePolicy` with `Rules::HiddenCards`, tested in `sim/tests/hidden_state.rs`.
@@ -436,9 +436,9 @@ Rules:
 | `ActionSubmitted` / `ActionCommitted` | Show and clear a "sending…" indicator for that move. |
 | `ActionRejected` | Undo the optimistic UI and show why (your reason code). `StaleContext` means the state changed; let the player re-decide. |
 | `InviteCreated` | Host only: show the invite as a QR code, link or text. |
-| `HostMigrationStarted` | Show "switching host…" and disable move input. |
-| `HostChanged` | Hide the indicator and re-enable input. |
-| `HostMigrationFailed` | Keep waiting; it is retried automatically. |
+| `HostSuspected` | Show "switching host…". Moves the player makes now are kept and sent to the new host. |
+| `HostChanged` | Hide the indicator. |
+| `HostMigrationFailed` | Keep waiting; another round runs automatically. `NoReachablePeers` means this device is alone: show "waiting for players". |
 | `ConnectionLost` / `ConnectionRestored` | Show or hide a connection banner for this device. |
 | `SessionInterrupted` | Networking is paused (for example, the app is backgrounded). Show "paused". |
 | `AuthorityConflict` | The group split and both halves kept playing. TurnNet stops play rather than silently losing moves. Offer "end game" or "start a new game". |
@@ -524,7 +524,7 @@ sim.run_until_stable();
 sim.assert_all_states_equal();
 ```
 
-Today `turnnet-sim` offers `SimWorld` with latency, jitter, per-direction frame loss and duplication (`Faults`), blackholes, partitions and node death, plus a record of every delivered message with its decoded body and raw frame. `SimWorld::set_default_policy` selects the replication policy new nodes run, so you can assert that private bytes never reach the wrong device. The `Scenario` builder above, reordering, app restarts and host migration are planned. Test at least 2, 4 and 8 players. Bugs in your `validate_and_apply` are much easier to find here than on devices.
+Today `turnnet-sim` offers `SimWorld` with latency, jitter, per-direction frame loss and duplication (`Faults`), blackholes, partitions, silent splits (`silent_split`/`heal`: links stay up, frames vanish) and node death, plus a record of every delivered message with its decoded body and raw frame. `SimWorld::set_default_policy` selects the replication policy new nodes run, so you can assert that private bytes never reach the wrong device. Host migration works today with `SimWorld::kill`. The `Scenario` builder above, reordering and app restarts are planned. Test at least 2, 4 and 8 players. Bugs in your `validate_and_apply` are much easier to find here than on devices.
 
 ---
 
