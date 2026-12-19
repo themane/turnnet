@@ -91,6 +91,52 @@ A mesh `RECONNECT_HELLO` from a `peer_id` that is not (yet) in the receiver's ro
 
 `JOIN_REJECT_REASON_APP_MISMATCH` is returned when `JoinRequest.app_id` differs from the session's `app_id`.
 
+`JOIN_ACCEPT` also carries `max_players`, `requires_capability` and `joinable`. These are not in the commit chain, and a joiner that arrived by invite never saw an advertisement. A joiner rejects an accept whose `max_players` is outside 2–8 or below the roster's active count.
+
+In a `RequireCapability` session, `JoinRequest.join_capability` must hold the 32-byte capability from an invite (§3.6). The host checks it after joinable and capacity and before peer-id uniqueness: missing → `CAPABILITY_REQUIRED`; wrong length, unknown, revoked or used up → `CAPABILITY_INVALID`; past its expiry → `CAPABILITY_EXPIRED`. An `Open` session ignores a presented capability.
+
+### 3.3 Actions (M4)
+
+| Step | Sender | Message | Notes |
+|---|---|---|---|
+| 1 | member | `ACTION_SUBMIT` | `action_id` in the envelope; `expected_term`, `expected_commit_index`, `expected_state_version` in the body |
+| 2a | host | `STATE_COMMIT` to every linked member | `meta.committed_action_id` resolves the submitter's action |
+| 2b | host | `ACTION_REJECT` to the submitter | `action_id` in the envelope; `game_reason_code` for `GAME_RULES` |
+| 2c | host | `STATE_SYNC_RESPONSE` to the submitter | `action_id` already committed: commits from the sender's `envelope.commit_index + 1`, none if it is up to date |
+
+The host validates in the order of Implementation Spec §25.2: bound sender (link layer), active member (`NOT_A_MEMBER`), payload ≤ `max_action_payload` (`PAYLOAD_TOO_LARGE`), `action_id` not yet committed (2c, the game is not called), then context. Context is stale when `expected_term` or `expected_state_version` differs from the head; `expected_commit_index` is informational, because membership commits do not invalidate a move. Stale context gets `STALE_CONTEXT` under `StaleActionPolicy::Reject` (default) and is ignored under `Advisory`. A non-host answers `NOT_AUTHORITY`.
+
+A submitter resends an unresolved action every `action_response_timeout` with the same `action_id` and a new `message_id`.
+
+### 3.4 Acknowledgement and sync (M4)
+
+- After adopting a commit, a follower sends `STATE_ACK{head, state_version, membership_epoch, representation_hash}` to the host. The host records it per peer if the head is on its chain.
+- A follower sends `STATE_SYNC_REQUEST{from_commit_index = head + 1, local_head}` when a `STATE_COMMIT` skips past `head + 1`, or when a host `HEARTBEAT` shows a higher head. Only one request is outstanding; it is forgotten after `action_response_timeout`.
+- The host answers with `STATE_SYNC_RESPONSE{commits from from_commit_index, roster, head_state}`, the representation built for that follower. It sends nothing if `from_commit_index` is beyond its head, or if `local_head` is not on its chain.
+- The follower verifies the response before adopting any of it: the commits extend its chain (hash links, counters, chain rules), every new commit has the current host as author, the roster hashes to the head's `roster_hash`, and the representation and logical state hashes match the head.
+
+### 3.5 Leaving (M4)
+
+- A member sends `PEER_LEFT{peer_id = own id, reason = VOLUNTARY}` to the host. The host accepts it only from that member's own bound link.
+- The host commits `MEMBER_LEAVE` (or `MEMBER_REMOVE` for a removal it decides on), sends the `STATE_COMMIT` with the roster to every linked member including the departing one, then closes the departing member's link.
+
+### 3.6 Invites (M4)
+
+An invite is a `TurnNetInvite` protobuf message, encoded on its own (it is not a link message). It is at most 4 KiB.
+
+| Field | Rule |
+|---|---|
+| `invite_version` | `1`; others are rejected |
+| `protocol_major`, `protocol_minor_hint` | The host's; a joiner with another major refuses the invite locally |
+| `session_id`, `app_id` | The session's; a joiner with another `app_id` refuses locally |
+| `host_route` | How to dial the host |
+| `invite_id` | 16 bytes; names the invite for revocation, not secret |
+| `join_capability` | 32 random bytes; bearer material |
+| `host_display_metadata` | The host's display metadata |
+| `play_profile` | `1` Local LAN, `2` Internet; informational |
+
+The host stores only `join_capability_verifier` (§4.2), an optional expiry measured on the host's clock, an optional use limit, a use count and a revoked flag. Invites are host-local (C-16) and do not survive a host change.
+
 Enum fields decode as `i32`. `0` (`*_UNSPECIFIED`) and unknown values are rejected wherever a value is required.
 
 ## 4. Canonical hash encodings
@@ -119,6 +165,7 @@ Enum codes are the protobuf numbers. For `CommitKind`: `InitialState=1, GameActi
 | `roster_hash` | `turnnet v2 roster` | `count:u32`, then for each member in ascending `join_order`: `peer_id ‖ join_order:u32 ‖ status:u8 ‖ admission_commit_index:u64 ‖ reconnect_verifier:32 ‖ var(display_metadata)` |
 | `migration_eligibility_digest` | `turnnet v2 eligibility` | `policy_id:u32 ‖ count:u32 ‖ peer_ids` (sorted ascending, de-duplicated) |
 | `reconnect_verifier` | `turnnet v2 reconnect` | `session_id ‖ peer_id ‖ secret:32` |
+| `join_capability_verifier` | `turnnet v2 join_capability` | `session_id ‖ capability:32` (host-local; never sent) |
 | `commit_hash` | `turnnet v2 commit` | see §4.3 |
 
 The roster includes tombstones (`Left`/`Removed` members), so `join_order` values are never reused.
@@ -148,4 +195,4 @@ opt(affected_peer_id:16)       (Member* commits)
 These hashes provide integrity, convergence and branch detection. They do not provide secrecy, authentication or protection against a malicious host (STATE-008).
 
 - `representation_hash` may differ between peers for the same commit.
-- `reconnect_verifier` is the only secret-derived value. It is compared in constant time.
+- `reconnect_verifier` and `join_capability_verifier` are the only secret-derived values. They are compared in constant time.

@@ -41,6 +41,16 @@ pub fn check(nodes: &mut [SimNode]) -> Result<(), String> {
                 n.id.0
             ));
         }
+        // No action commits twice (ACT-002), whatever the chain type allows.
+        let mut actions = BTreeSet::new();
+        for m in chain.metas() {
+            if let Some(a) = m.committed_action_id
+                && !actions.insert(a)
+            {
+                return Err(format!("node {}: action committed twice", n.id.0));
+            }
+        }
+
         let mut orders = BTreeSet::new();
         for m in roster.members() {
             if !orders.insert(m.join_order) {

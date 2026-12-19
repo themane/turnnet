@@ -4,7 +4,10 @@ use thiserror::Error;
 
 use super::{LinkId, SessionState};
 use crate::commit::CommitKind;
-use crate::ids::{CommitIndex, JoinOrder, MembershipEpoch, PeerId, SessionId, StateVersion};
+use crate::ids::{
+    ActionId, CommitIndex, JoinOrder, MembershipEpoch, PeerId, SessionId, StateVersion,
+};
+use crate::invite::TurnNetInvite;
 use crate::routes::RouteDescriptor;
 
 /// Per-peer connectivity. Never touches membership (Spec §20).
@@ -13,7 +16,7 @@ pub enum PeerConnectivity {
     Connected,
     /// No frames for `peer_suspect_after`.
     Degraded,
-    /// The link is down and has not been re-established (reconnect arrives in M7).
+    /// The link is down and has not been re-established (redial arrives in M7).
     Unreachable,
 }
 
@@ -46,6 +49,46 @@ pub enum JoinRejectReason {
     Unreachable,
     #[error("host sent an invalid response")]
     InvalidResponse,
+}
+
+/// Why an action was not committed.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Error)]
+pub enum ActionRejectReason {
+    /// The game adapter refused it; `code` is the adapter's reason code. `0`
+    /// means the core refused the adapter's result (for example an oversized state).
+    #[error("rejected by the game rules (code {code})")]
+    GameRules { code: u32 },
+    /// `expected_state_version` or `expected_term` no longer matches (C-8).
+    #[error("the state changed since the action was made")]
+    StaleContext,
+    #[error("the receiver is not the host")]
+    NotAuthority,
+    #[error("the sender is not an active member")]
+    NotAMember,
+    #[error("action payload exceeds max_action_payload")]
+    PayloadTooLarge,
+    #[error("the session is paused")]
+    SessionPaused,
+    /// This device left the session or it ended before a result arrived.
+    #[error("the session ended before the action resolved")]
+    SessionEnded,
+}
+
+/// Why a member is no longer in the roster.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum LeaveReason {
+    Voluntary,
+    /// The host removed it (`Command::RemovePeer`).
+    Removed,
+}
+
+/// Why this device's session ended.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum SessionEndReason {
+    /// This device left (`Command::Leave`).
+    Left,
+    /// The host removed this device.
+    Removed,
 }
 
 /// A session found by discovery, sanitized by the host.
@@ -86,12 +129,37 @@ pub enum SessionEvent {
         peer_id: PeerId,
         connectivity: PeerConnectivity,
     },
+    /// A member left or was removed. Not raised for this device itself; see `SessionEnded`.
+    PeerLeft {
+        peer_id: PeerId,
+        reason: LeaveReason,
+    },
     /// A commit became the head. The state itself goes to `GameAdapter::on_state_committed`.
     StateCommitted {
         commit_index: CommitIndex,
         state_version: StateVersion,
         membership_epoch: MembershipEpoch,
         kind: CommitKind,
+    },
+    /// `SubmitAction` was accepted for delivery. Exactly one `ActionCommitted`
+    /// or `ActionRejected` with the same id follows.
+    ActionSubmitted {
+        action_id: ActionId,
+    },
+    /// This device's action is in the commit chain at `commit_index`.
+    ActionCommitted {
+        action_id: ActionId,
+        commit_index: CommitIndex,
+    },
+    ActionRejected {
+        action_id: ActionId,
+        reason: ActionRejectReason,
+    },
+    /// Host only: an invite to share. It is bearer material.
+    InviteCreated(TurnNetInvite),
+    /// This device is no longer in the session. Terminal.
+    SessionEnded {
+        reason: SessionEndReason,
     },
 }
 
@@ -102,6 +170,14 @@ pub enum CommandError {
     NotHost,
     #[error("not allowed in state {0:?}")]
     WrongState(SessionState),
+    #[error("no active member with that peer id")]
+    UnknownPeer,
+    #[error("no invite with that id")]
+    UnknownInvite,
+    #[error("an action with that id is already pending")]
+    ActionPending,
+    #[error("not supported yet: {0}")]
+    Unsupported(&'static str),
 }
 
 /// Developer-facing observations. None of them changes state.
@@ -145,7 +221,20 @@ pub enum Diagnostic {
         link: LinkId,
         detail: String,
     },
-    /// A commit skipped ahead of our head (state sync arrives in M4).
+    /// The host could not build a commit (counter overflow or a chain rule).
+    HostCommitFailed {
+        detail: String,
+    },
+    /// A state sync response could not be adopted.
+    SyncFailed {
+        link: LinkId,
+        detail: String,
+    },
+    /// An action the host accepted produced a state above `max_state_payload`.
+    GameStateTooLarge {
+        size: usize,
+    },
+    /// A commit skipped ahead of our head; a state sync follows.
     CommitGap {
         have: CommitIndex,
         got: CommitIndex,

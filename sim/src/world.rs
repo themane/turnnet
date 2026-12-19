@@ -7,6 +7,7 @@ use rand_chacha::ChaCha8Rng;
 use rand_core::{RngCore, SeedableRng};
 use turnnet_core::config::{ClientOptions, CreateSessionOptions, SessionConfig};
 use turnnet_core::ids::Hash32;
+use turnnet_core::protocol::{FRAME_HEADER_LEN, FrameLimits, MessageType, decode_envelope};
 use turnnet_core::routes::{RouteDescriptor, TransportIdentity, TransportKind};
 use turnnet_core::session::{
     Command, ConnectRequest, DiscoveryEvent, Env, Input, LinkDownReason, LinkId, Millis, Output,
@@ -14,7 +15,7 @@ use turnnet_core::session::{
 };
 use turnnet_core::visibility::TrustedFullReplication;
 
-use crate::fixtures::RecordingGame;
+use crate::fixtures::{RecordingGame, Rules};
 use crate::invariants::{self, Watermark};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -32,6 +33,32 @@ pub struct SimNode {
     pub alive: bool,
     pub(crate) watermark: Watermark,
     wake: Option<Millis>,
+}
+
+/// Adversarial frame faults on one direction (plan §8). Probabilities are per
+/// mille. They apply to frames only; links still come up and go down cleanly.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Faults {
+    /// Frames that silently vanish.
+    pub drop_per_mille: u32,
+    /// Frames delivered twice, back to back.
+    pub duplicate_per_mille: u32,
+}
+
+impl Faults {
+    pub const fn is_none(&self) -> bool {
+        self.drop_per_mille == 0 && self.duplicate_per_mille == 0
+    }
+}
+
+/// One envelope a node received, recorded by the trace recorder (plan §8).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Delivered {
+    pub from: NodeId,
+    pub at: Millis,
+    pub kind: MessageType,
+    pub message_id: Vec<u8>,
+    pub action_id: Option<Vec<u8>>,
 }
 
 /// One end of a simulated connection.
@@ -63,6 +90,15 @@ pub struct SimWorld {
     group: BTreeMap<NodeId, u32>,
     /// Directed pairs whose frames vanish silently.
     blackholed: BTreeSet<(NodeId, NodeId)>,
+    /// Frame faults per directed pair, then for every pair.
+    faults: BTreeMap<(NodeId, NodeId), Faults>,
+    default_faults: Faults,
+    /// Rules new nodes play.
+    default_rules: Rules,
+    frames_dropped: u64,
+    frames_duplicated: u64,
+    /// Envelopes each node received, in delivery order.
+    delivered: BTreeMap<NodeId, Vec<Delivered>>,
     base_latency_ms: u64,
     jitter_ms: u64,
     trace: blake3::Hasher,
@@ -105,6 +141,12 @@ impl SimWorld {
             scanning: BTreeSet::new(),
             group: BTreeMap::new(),
             blackholed: BTreeSet::new(),
+            faults: BTreeMap::new(),
+            default_faults: Faults::default(),
+            default_rules: Rules::default(),
+            frames_dropped: 0,
+            frames_duplicated: 0,
+            delivered: BTreeMap::new(),
             base_latency_ms: 20,
             jitter_ms: 10,
             trace: blake3::Hasher::new(),
@@ -154,7 +196,7 @@ impl SimWorld {
     pub fn add_host_with(&mut self, opts: CreateSessionOptions, config: SessionConfig) -> NodeId {
         let id = NodeId(self.nodes.len() as u32);
         let env = self.make_env(id, config);
-        let mut game = RecordingGame::default();
+        let mut game = RecordingGame::with_rules(self.default_rules);
         let (core, outputs) =
             SessionCore::create(opts, env, self.now, &mut game).expect("valid session options");
         self.nodes.push(SimNode {
@@ -181,13 +223,22 @@ impl SimWorld {
         self.nodes.push(SimNode {
             id,
             core,
-            game: RecordingGame::default(),
+            game: RecordingGame::with_rules(self.default_rules),
             diagnostics: Vec::new(),
             alive: true,
             watermark: Watermark::default(),
             wake: None,
         });
         id
+    }
+
+    /// Rules that nodes added from now on play.
+    pub fn set_default_rules(&mut self, rules: Rules) {
+        self.default_rules = rules;
+    }
+
+    pub fn set_rules(&mut self, node: NodeId, rules: Rules) {
+        self.nodes[node.0 as usize].game.rules = rules;
     }
 
     /// Issues an app command to a node now.
@@ -276,6 +327,36 @@ impl SimWorld {
 
     pub fn unblackhole(&mut self, from: NodeId, to: NodeId) {
         self.blackholed.remove(&(from, to));
+    }
+
+    /// Frame faults from `from` to `to`, overriding the default.
+    pub fn set_faults(&mut self, from: NodeId, to: NodeId, faults: Faults) {
+        self.faults.insert((from, to), faults);
+    }
+
+    /// Frame faults for every directed pair without its own setting.
+    pub fn set_default_faults(&mut self, faults: Faults) {
+        self.default_faults = faults;
+    }
+
+    pub fn clear_faults(&mut self) {
+        self.faults.clear();
+        self.default_faults = Faults::default();
+    }
+
+    /// Frames dropped and duplicated by faults so far.
+    pub fn fault_counts(&self) -> (u64, u64) {
+        (self.frames_dropped, self.frames_duplicated)
+    }
+
+    /// Every envelope `node` received so far, duplicates included.
+    pub fn delivered(&self, node: NodeId) -> &[Delivered] {
+        self.delivered.get(&node).map_or(&[], Vec::as_slice)
+    }
+
+    /// Rolls `per_mille` against the world RNG.
+    fn roll(&mut self, per_mille: u32) -> bool {
+        per_mille > 0 && self.rng.next_u64() % 1000 < u64::from(per_mille)
     }
 
     /// Open links of `node`, by that node's link id.
@@ -468,6 +549,11 @@ impl SimWorld {
         if let Input::LinkDown { link, .. } = &input {
             self.ends.remove(&(node, *link));
         }
+        if let Input::Frame { link, bytes } = &input
+            && let Some(from) = self.ends.get(&(node, *link)).map(|e| e.remote.0)
+        {
+            self.record(node, from, bytes);
+        }
         self.trace.update(&self.now.0.to_be_bytes());
         self.trace.update(&node.0.to_be_bytes());
         self.trace.update(format!("{input:?}").as_bytes());
@@ -475,6 +561,24 @@ impl SimWorld {
         let n = &mut self.nodes[node.0 as usize];
         let outputs = n.core.handle(now, input, &mut n.game);
         self.execute(node, outputs);
+    }
+
+    /// Each `Output::Send` is exactly one frame, so one delivery is one envelope.
+    fn record(&mut self, node: NodeId, from: NodeId, frame: &[u8]) {
+        let Some(body) = frame.get(FRAME_HEADER_LEN..) else {
+            return;
+        };
+        let Ok(env) = decode_envelope(body, &FrameLimits::default()) else {
+            return;
+        };
+        let Some(b) = env.body.as_ref() else { return };
+        self.delivered.entry(node).or_default().push(Delivered {
+            from,
+            at: self.now,
+            kind: MessageType::of(b),
+            message_id: env.message_id.clone(),
+            action_id: env.action_id.clone(),
+        });
     }
 
     fn wake(&mut self, node: NodeId) {
@@ -575,14 +679,32 @@ impl SimWorld {
         if !self.ends.contains_key(&(rn, rl)) || self.blackholed.contains(&(node, rn)) {
             return;
         }
-        self.schedule_on_link(
-            rn,
-            rl,
-            Input::Frame {
-                link: rl,
-                bytes: frame,
-            },
-        );
+        let faults = self
+            .faults
+            .get(&(node, rn))
+            .copied()
+            .unwrap_or(self.default_faults);
+        let copies = if faults.is_none() || rn == RAW {
+            1
+        } else if self.roll(faults.drop_per_mille) {
+            self.frames_dropped += 1;
+            0
+        } else if self.roll(faults.duplicate_per_mille) {
+            self.frames_duplicated += 1;
+            2
+        } else {
+            1
+        };
+        for _ in 0..copies {
+            self.schedule_on_link(
+                rn,
+                rl,
+                Input::Frame {
+                    link: rl,
+                    bytes: frame.clone(),
+                },
+            );
+        }
     }
 
     fn close(&mut self, node: NodeId, link: LinkId) {

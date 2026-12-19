@@ -15,9 +15,10 @@ use crate::config::{ClientOptions, CreateSessionOptions, JoinPolicy, OptionsErro
 use crate::game::GameAdapter;
 use crate::hash;
 use crate::ids::{
-    CommitIndex, Hash32, JoinOrder, MembershipEpoch, MessageId, PeerId, ReconnectSecret, SessionId,
-    StateVersion, Term,
+    ActionId, CommitIndex, Hash32, JoinOrder, MembershipEpoch, MessageId, PeerId, ReconnectSecret,
+    SessionId, StateVersion, Term,
 };
+use crate::invite::InviteStore;
 use crate::membership::{MemberStatus, Roster};
 use crate::protocol::{PROTOCOL_MAJOR, PROTOCOL_MINOR, pb, pb::envelope::Body};
 use crate::routes::RouteDescriptor;
@@ -61,6 +62,8 @@ pub(super) struct Session {
     pub auth_state: Option<Vec<u8>>,
     pub host: PeerId,
     pub joinable: bool,
+    /// Host only (C-16).
+    pub invites: InviteStore,
 }
 
 /// Connectivity bookkeeping for one other member.
@@ -68,6 +71,19 @@ pub(super) struct PeerState {
     pub link: Option<LinkId>,
     pub connectivity: PeerConnectivity,
     pub last_seen: Millis,
+    /// Host only: highest commit this peer has acknowledged.
+    pub acked: Option<CommitIndex>,
+}
+
+impl PeerState {
+    pub fn new(now: Millis) -> Self {
+        Self {
+            link: None,
+            connectivity: PeerConnectivity::Unreachable,
+            last_seen: now,
+            acked: None,
+        }
+    }
 }
 
 pub struct SessionCore {
@@ -88,6 +104,12 @@ pub struct SessionCore {
     pub(super) mesh_retry: BTreeMap<PeerId, super::mesh::MeshRetry>,
     pub(super) next_heartbeat: Millis,
     pub(super) dedupe: BTreeMap<super::links::DedupeKey, Dedupe>,
+    /// This device's unresolved actions, in submission order.
+    pub(super) pending_actions: Vec<super::actions::PendingAction>,
+    /// When the outstanding `STATE_SYNC_REQUEST` was sent.
+    pub(super) sync_requested_at: Option<Millis>,
+    /// While `Leaving`: give up waiting for the host at this time.
+    pub(super) leave_deadline: Option<Millis>,
 }
 
 /// Read-only summary of the session.
@@ -116,6 +138,20 @@ pub struct PeerView {
     /// `None` for this device itself.
     pub connectivity: Option<PeerConnectivity>,
     pub is_host: bool,
+    /// On the host: the highest commit this member acknowledged.
+    pub acked_through: Option<CommitIndex>,
+}
+
+/// The policy's view of the commit `meta`, whose roster is `roster`.
+pub(super) fn context_for(meta: &CommitMeta, roster: &Roster) -> CommitContext {
+    CommitContext {
+        session_id: meta.session_id,
+        term: meta.term,
+        commit_index: meta.commit_index,
+        state_version: meta.state_version,
+        membership_epoch: meta.membership_epoch,
+        active_peers: roster.active().map(|m| m.peer_id).collect(),
+    }
 }
 
 /// Builds the next commit's metadata and the context it was built under.
@@ -130,6 +166,7 @@ pub(super) fn build_meta(
     roster: &Roster,
     auth_state: &[u8],
     affected: Option<PeerId>,
+    action: Option<ActionId>,
 ) -> Result<(CommitMeta, CommitContext), ChainError> {
     let (commit_index, previous_commit_hash, state_version, membership_epoch) = match prev {
         None => (
@@ -185,7 +222,7 @@ pub(super) fn build_meta(
         migration_eligibility_digest: hash::eligibility_digest(policy.policy_id(), &eligible),
         migration_eligible_peers: eligible,
         policy_metadata_digest: None,
-        committed_action_id: None,
+        committed_action_id: action,
         affected_peer_id: affected,
         commit_hash: Hash32::ZERO,
     }
@@ -224,6 +261,9 @@ impl SessionCore {
             mesh_retry: BTreeMap::new(),
             next_heartbeat,
             dedupe: BTreeMap::new(),
+            pending_actions: Vec::new(),
+            sync_requested_at: None,
+            leave_deadline: None,
         }
     }
 
@@ -262,6 +302,7 @@ impl SessionCore {
             &roster,
             &opts.initial_game_state,
             None,
+            None,
         )
         .map_err(|_| CreateError::Overflow)?;
         let head_rep = env
@@ -287,6 +328,7 @@ impl SessionCore {
             auth_state: Some(opts.initial_game_state),
             host: peer_id,
             joinable: true,
+            invites: InviteStore::default(),
         });
         let mut cx = Cx {
             out: Vec::new(),
@@ -308,6 +350,10 @@ impl SessionCore {
         } else {
             self.now = now;
         }
+        if self.state == SessionState::Ended {
+            self.handle_ended(&mut cx, input);
+            return cx.out;
+        }
         match input {
             Input::LinkUp {
                 link,
@@ -325,13 +371,47 @@ impl SessionCore {
         cx.out
     }
 
+    /// After `Ended` the core only refuses things.
+    fn handle_ended(&mut self, cx: &mut Cx<'_>, input: Input) {
+        match input {
+            Input::LinkUp { link, .. } => cx.out.push(Output::Close {
+                link,
+                reason: super::CloseReason::Done,
+            }),
+            Input::Command(_) => self.reject_command(cx, CommandError::WrongState(self.state)),
+            _ => {}
+        }
+    }
+
     fn on_command(&mut self, cx: &mut Cx<'_>, command: Command) {
         match command {
             Command::StartDiscovery(filter) => self.start_discovery(cx, filter),
             Command::StopDiscovery => self.stop_discovery(cx),
-            Command::JoinDiscovered(d) => self.start_join(cx, d),
+            Command::JoinDiscovered(d) => self.start_join(cx, d, None),
+            Command::JoinInvite(invite) => self.join_invite(cx, invite),
             Command::SetJoinable(v) => self.set_joinable(cx, v),
+            Command::CreateInvite(opts) => self.create_invite(cx, opts),
+            Command::RevokeInvite(id) => self.revoke_invite(cx, id),
+            Command::SubmitAction { payload, action_id } => {
+                self.submit_action(cx, payload, action_id)
+            }
+            Command::RemovePeer(peer) => self.remove_peer(cx, peer),
+            Command::Leave => self.leave(cx),
         }
+    }
+
+    /// Rejects host-only commands on other devices. Returns `true` if allowed.
+    pub(super) fn require_host(&self, cx: &mut Cx<'_>) -> bool {
+        if self.is_host() {
+            return true;
+        }
+        let e = if self.session.is_some() {
+            CommandError::NotHost
+        } else {
+            CommandError::WrongState(self.state)
+        };
+        self.reject_command(cx, e);
+        false
     }
 
     pub(super) fn reject_command(&self, cx: &mut Cx<'_>, e: CommandError) {
@@ -339,13 +419,8 @@ impl SessionCore {
     }
 
     fn set_joinable(&mut self, cx: &mut Cx<'_>, value: bool) {
-        if !self.is_host() {
-            let e = if self.session.is_some() {
-                CommandError::NotHost
-            } else {
-                CommandError::WrongState(self.state)
-            };
-            return self.reject_command(cx, e);
+        if !self.require_host(cx) {
+            return;
         }
         if let Some(s) = self.session.as_mut() {
             s.joinable = value;
@@ -417,6 +492,7 @@ impl SessionCore {
                     )
                 },
                 is_host: m.peer_id == s.host,
+                acked_through: self.peers.get(&m.peer_id).and_then(|p| p.acked),
             })
             .collect()
     }
@@ -436,6 +512,9 @@ impl SessionCore {
 
     /// Earliest time the driver must call `handle(.., Input::Tick, ..)`.
     pub fn next_deadline(&self) -> Option<Millis> {
+        if self.state == SessionState::Ended {
+            return None;
+        }
         let cfg = &self.env.config;
         let mut best: Option<Millis> = None;
         let mut consider = |t: Millis| best = Some(best.map_or(t, |b| b.min(t)));
@@ -459,6 +538,15 @@ impl SessionCore {
             consider(m.deadline);
         }
         for t in self.mesh_retry.values().filter_map(|r| r.due) {
+            consider(t);
+        }
+        for a in &self.pending_actions {
+            consider(a.next_send);
+        }
+        if let Some(t) = self.sync_requested_at {
+            consider(t.saturating_add(cfg.action_response_timeout_ms));
+        }
+        if let Some(t) = self.leave_deadline {
             consider(t);
         }
         best

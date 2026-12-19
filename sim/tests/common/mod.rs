@@ -2,11 +2,13 @@
 #![allow(dead_code)]
 
 use turnnet_core::config::{ClientOptions, CreateSessionOptions};
+use turnnet_core::ids::{ActionId, CommitIndex};
+use turnnet_core::invite::{InviteOptions, TurnNetInvite};
 use turnnet_core::session::{
-    Command, DiscoveredSession, DiscoveryFilter, JoinRejectReason, PeerConnectivity, SessionEvent,
-    SessionState,
+    ActionRejectReason, Command, DiscoveredSession, DiscoveryFilter, JoinRejectReason,
+    PeerConnectivity, SessionEndReason, SessionEvent, SessionState,
 };
-use turnnet_sim::{NodeId, SimWorld};
+use turnnet_sim::{Counter, NodeId, SimWorld};
 
 pub const APP: &[u8] = b"dev.turnnet.test/v1";
 pub const SEEDS: u64 = 32;
@@ -105,4 +107,140 @@ pub fn settle(w: &mut SimWorld, nodes: &[NodeId]) {
         w.run_until_pred(20_000, |w| fully_connected(w, nodes)),
         "mesh did not complete"
     );
+}
+
+// ---- actions ----
+
+/// How an action ended on the device that submitted it.
+pub type ActionResult = Result<CommitIndex, ActionRejectReason>;
+
+/// Submits `[n]` (a counter move) and returns the action id the core chose.
+pub fn submit(w: &mut SimWorld, n: NodeId, payload: &[u8]) -> ActionId {
+    let before = w.node(n).game.events.len();
+    w.command(
+        n,
+        Command::SubmitAction {
+            payload: payload.to_vec(),
+            action_id: None,
+        },
+    );
+    w.node(n).game.events[before..]
+        .iter()
+        .find_map(|e| match e {
+            SessionEvent::ActionSubmitted { action_id } => Some(*action_id),
+            _ => None,
+        })
+        .expect("submit was refused")
+}
+
+/// Every result `n` has seen for `id`, in order. Exactly one is expected.
+pub fn results(w: &SimWorld, n: NodeId, id: ActionId) -> Vec<ActionResult> {
+    w.node(n)
+        .game
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            SessionEvent::ActionCommitted {
+                action_id,
+                commit_index,
+            } if *action_id == id => Some(Ok(*commit_index)),
+            SessionEvent::ActionRejected { action_id, reason } if *action_id == id => {
+                Some(Err(*reason))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+pub fn result(w: &SimWorld, n: NodeId, id: ActionId) -> Option<ActionResult> {
+    results(w, n, id).first().copied()
+}
+
+/// Submits and waits for the outcome.
+pub fn play(w: &mut SimWorld, n: NodeId, payload: &[u8]) -> ActionResult {
+    let id = submit(w, n, payload);
+    assert!(
+        w.run_until_pred(30_000, |w| result(w, n, id).is_some()),
+        "action never resolved"
+    );
+    result(w, n, id).unwrap()
+}
+
+/// The counter value of `n`'s head state.
+pub fn counter(w: &SimWorld, n: NodeId) -> u64 {
+    Counter::decode(&w.node(n).core.head_state().unwrap().public_state).value
+}
+
+/// `(commit_index, state_version, membership_epoch)` of `n`'s head.
+pub fn counters(w: &SimWorld, n: NodeId) -> (u64, u64, u64) {
+    let i = w.node(n).core.info().unwrap();
+    (
+        i.commit_index.get(),
+        i.state_version.get(),
+        i.membership_epoch.get(),
+    )
+}
+
+/// Whether every node in `nodes` holds the same head commit.
+pub fn converged(w: &SimWorld, nodes: &[NodeId]) -> bool {
+    let heads: Vec<_> = nodes
+        .iter()
+        .map(|n| w.node(*n).core.info().map(|i| i.commit_hash))
+        .collect();
+    heads.windows(2).all(|p| p[0] == p[1])
+}
+
+pub fn wait_converged(w: &mut SimWorld, nodes: &[NodeId]) {
+    assert!(
+        w.run_until_pred(30_000, |w| converged(w, nodes)),
+        "nodes did not converge"
+    );
+}
+
+/// How often `n`'s chain contains `id` (must be 0 or 1).
+pub fn times_committed(w: &SimWorld, n: NodeId, id: ActionId) -> usize {
+    w.node(n)
+        .core
+        .commit_chain()
+        .unwrap()
+        .metas()
+        .iter()
+        .filter(|m| m.committed_action_id == Some(id))
+        .count()
+}
+
+// ---- membership ----
+
+pub fn ended(w: &SimWorld, n: NodeId) -> Option<SessionEndReason> {
+    w.node(n).game.events.iter().find_map(|e| match e {
+        SessionEvent::SessionEnded { reason } => Some(*reason),
+        _ => None,
+    })
+}
+
+// ---- invites ----
+
+/// Creates an invite on the host and returns it as the app would share it.
+pub fn invite(w: &mut SimWorld, host: NodeId, opts: InviteOptions) -> TurnNetInvite {
+    let before = w.node(host).game.events.len();
+    w.command(host, Command::CreateInvite(opts));
+    w.node(host).game.events[before..]
+        .iter()
+        .find_map(|e| match e {
+            SessionEvent::InviteCreated(i) => Some(i.clone()),
+            _ => None,
+        })
+        .expect("invite was refused")
+}
+
+/// Joins by invite and waits for admission or rejection.
+pub fn join_by_invite(
+    w: &mut SimWorld,
+    client: NodeId,
+    inv: TurnNetInvite,
+) -> Result<(), JoinRejectReason> {
+    w.command(client, Command::JoinInvite(inv));
+    assert!(w.run_until_pred(30_000, |w| joined(w, client)
+        || rejection(w, client).is_some()));
+    rejection(w, client).map_or(Ok(()), Err)
 }

@@ -286,11 +286,10 @@ impl SessionCore {
 
     pub(super) fn set_link(&mut self, cx: &mut Cx<'_>, peer: PeerId, link: LinkId) {
         let now = self.now;
-        let p = self.peers.entry(peer).or_insert(PeerState {
-            link: None,
-            connectivity: PeerConnectivity::Unreachable,
-            last_seen: now,
-        });
+        let p = self
+            .peers
+            .entry(peer)
+            .or_insert_with(|| PeerState::new(now));
         p.link = Some(link);
         p.last_seen = now;
         self.mesh_retry.remove(&peer);
@@ -345,6 +344,12 @@ impl SessionCore {
             self.fail_link(cx, link, CloseReason::Timeout);
         }
         self.tick_join(cx);
+        self.tick_actions(cx);
+        self.tick_sync();
+        self.tick_leave(cx);
+        if self.state == super::types::SessionState::Ended {
+            return;
+        }
 
         let due: Vec<PeerId> = self
             .mesh_retry

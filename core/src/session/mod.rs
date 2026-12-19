@@ -3,14 +3,17 @@
 //! `SessionCore` is a deterministic state machine. A driver feeds it
 //! [`Input`]s and executes the returned [`Output`]s; see `docs/Session_API.md`.
 
+mod actions;
 mod client;
 mod convert;
 mod core;
 mod dedupe;
 mod events;
 mod host;
+mod leave;
 mod links;
 mod mesh;
+mod sync;
 mod types;
 
 use bytes::Bytes;
@@ -18,14 +21,16 @@ use rand_core::RngCore;
 
 pub use self::core::{PeerView, SessionCore, SessionInfo};
 pub use self::events::{
-    CommandError, Diagnostic, DiscoveredSession, JoinRejectReason, PeerConnectivity, SessionEvent,
+    ActionRejectReason, CommandError, Diagnostic, DiscoveredSession, JoinRejectReason, LeaveReason,
+    PeerConnectivity, SessionEndReason, SessionEvent,
 };
 pub use self::types::{
     CloseReason, ConnectId, ConnectPurpose, ConnectRequest, LinkDownReason, LinkId, Millis,
     SessionState,
 };
 use crate::config::{OptionsError, SessionConfig};
-use crate::ids::SessionId;
+use crate::ids::{ActionId, InviteId, PeerId, SessionId};
+use crate::invite::{InviteOptions, TurnNetInvite};
 use crate::routes::{RouteDescriptor, TransportIdentity};
 use crate::visibility::StateReplicationPolicy;
 
@@ -67,8 +72,25 @@ pub enum Command {
     StartDiscovery(DiscoveryFilter),
     StopDiscovery,
     JoinDiscovered(DiscoveredSession),
+    /// Join the session an invite points at, presenting its capability.
+    JoinInvite(TurnNetInvite),
     /// Host only: allow or refuse new players.
     SetJoinable(bool),
+    /// Host only: issue an invite; it arrives as `SessionEvent::InviteCreated`.
+    CreateInvite(InviteOptions),
+    /// Host only: stop an invite from admitting anyone else.
+    RevokeInvite(InviteId),
+    /// Send a game action to the host. With `action_id: None` the core picks
+    /// one; it is reported in `SessionEvent::ActionSubmitted` and reused by
+    /// every retry.
+    SubmitAction {
+        payload: Vec<u8>,
+        action_id: Option<ActionId>,
+    },
+    /// Host only: remove a member (a `MEMBER_REMOVE` commit).
+    RemovePeer(PeerId),
+    /// Leave the session gracefully (a `MEMBER_LEAVE` commit).
+    Leave,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]

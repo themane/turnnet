@@ -4,19 +4,18 @@ use std::collections::BTreeMap;
 
 use super::convert;
 use super::core::{Cx, Identity, PeerState, Session, SessionCore};
-use super::events::{
-    CommandError, Diagnostic, DiscoveredSession, JoinRejectReason, PeerConnectivity, SessionEvent,
-};
+use super::events::{CommandError, Diagnostic, DiscoveredSession, JoinRejectReason, SessionEvent};
 use super::types::{CloseReason, ConnectId, ConnectPurpose, LinkId, Millis, SessionState};
 use super::{DiscoveryEvent, DiscoveryFilter, Output};
 use crate::commit::{CommitChain, CommitKind};
 use crate::config::JoinPolicy;
 use crate::hash;
-use crate::ids::{CommitIndex, JoinOrder, PeerId, ReconnectSecret, SessionId};
+use crate::ids::{JoinCapability, JoinOrder, PeerId, ReconnectSecret, SessionId};
+use crate::invite::{InviteStore, TurnNetInvite};
 use crate::membership::Roster;
-use crate::protocol::{pb, pb::envelope::Body};
+use crate::protocol::{PROTOCOL_MAJOR, pb, pb::envelope::Body};
 use crate::routes::RouteDescriptor;
-use crate::visibility::CommitContext;
+use crate::{MAX_PLAYERS, MIN_PLAYERS};
 
 pub(super) struct DiscoveryState {
     pub filter: DiscoveryFilter,
@@ -26,6 +25,8 @@ pub(super) struct DiscoveryState {
 pub(super) struct JoinAttempt {
     pub target: DiscoveredSession,
     pub candidate: PeerId,
+    /// Presented in `JOIN_REQUEST` (joins by invite).
+    pub capability: Option<JoinCapability>,
     pub attempts: u32,
     pub link: Option<LinkId>,
     pub connect: Option<ConnectId>,
@@ -183,7 +184,35 @@ impl SessionCore {
 
     // ---- joining ----
 
-    pub(super) fn start_join(&mut self, cx: &mut Cx<'_>, target: DiscoveredSession) {
+    /// Joins the session an invite names. The invite stands in for discovery.
+    pub(super) fn join_invite(&mut self, cx: &mut Cx<'_>, invite: TurnNetInvite) {
+        if !matches!(self.state, SessionState::Idle | SessionState::Discovering) {
+            return self.reject_command(cx, CommandError::WrongState(self.state));
+        }
+        if invite.protocol_major != PROTOCOL_MAJOR {
+            return cx.event(SessionEvent::JoinRejected {
+                reason: JoinRejectReason::ProtocolMismatch,
+            });
+        }
+        let target = DiscoveredSession {
+            session_id: invite.session_id,
+            route: invite.host_route,
+            app_id: invite.app_id,
+            player_count: 0,
+            max_players: 0,
+            joinable: true,
+            requires_capability: true,
+            host_display_metadata: invite.host_display_metadata,
+        };
+        self.start_join(cx, target, Some(invite.capability));
+    }
+
+    pub(super) fn start_join(
+        &mut self,
+        cx: &mut Cx<'_>,
+        target: DiscoveredSession,
+        capability: Option<JoinCapability>,
+    ) {
         if !matches!(self.state, SessionState::Idle | SessionState::Discovering) {
             return self.reject_command(cx, CommandError::WrongState(self.state));
         }
@@ -200,6 +229,7 @@ impl SessionCore {
         self.join = Some(JoinAttempt {
             target,
             candidate,
+            capability,
             attempts: 0,
             link: None,
             connect: None,
@@ -230,7 +260,7 @@ impl SessionCore {
         j.link = Some(link);
         let req = pb::JoinRequest {
             candidate_peer_id: j.candidate.as_bytes().to_vec(),
-            join_capability: None,
+            join_capability: j.capability.as_ref().map(|c| c.expose().to_vec()),
             route: Some(self.env.local_route.to_pb()),
             display_metadata: self.client.display_metadata.clone(),
             capabilities: Some(self.capabilities_pb()),
@@ -397,11 +427,16 @@ impl SessionCore {
                 .ok_or("bad route")?;
             routes.push((peer, route));
         }
+        if !(MIN_PLAYERS..=MAX_PLAYERS).contains(&a.max_players)
+            || roster.active_count() as u32 > a.max_players
+        {
+            return Err("bad max_players");
+        }
         let session = Session {
             id: head.session_id,
             app_id: target.app_id.clone(),
-            max_players: target.max_players,
-            join_policy: if target.requires_capability {
+            max_players: a.max_players,
+            join_policy: if a.requires_capability {
                 JoinPolicy::RequireCapability
             } else {
                 JoinPolicy::Open
@@ -410,8 +445,9 @@ impl SessionCore {
             head_rep: rep,
             auth_state: None,
             host,
-            joinable: target.joinable,
+            joinable: a.joinable,
             chain,
+            invites: InviteStore::default(),
         };
         Ok((
             session,
@@ -424,7 +460,7 @@ impl SessionCore {
     }
 
     /// Checks a representation and the policy fields against a commit.
-    fn verify_state(
+    pub(super) fn verify_state(
         &self,
         meta: &crate::commit::CommitMeta,
         roster: &Roster,
@@ -439,14 +475,7 @@ impl SessionCore {
         if !rep.hash_is_valid() {
             return Err("representation hash mismatch");
         }
-        let ctx = CommitContext {
-            session_id: meta.session_id,
-            term: meta.term,
-            commit_index: meta.commit_index,
-            state_version: meta.state_version,
-            membership_epoch: meta.membership_epoch,
-            active_peers: roster.active().map(|m| m.peer_id).collect(),
-        };
+        let ctx = super::core::context_for(meta, roster);
         let auth = self
             .env
             .policy
@@ -490,14 +519,7 @@ impl SessionCore {
         }
         let now = self.now;
         for p in &others {
-            self.peers.insert(
-                *p,
-                PeerState {
-                    link: None,
-                    connectivity: PeerConnectivity::Unreachable,
-                    last_seen: now,
-                },
-            );
+            self.peers.insert(*p, PeerState::new(now));
         }
         self.bind_link(cx, link, host);
         cx.event(SessionEvent::SessionJoined {
@@ -549,10 +571,11 @@ impl SessionCore {
             return; // already have it
         }
         if Some(meta.commit_index) != head_index.next() {
-            return cx.diag(Diagnostic::CommitGap {
+            cx.diag(Diagnostic::CommitGap {
                 have: head_index,
                 got: meta.commit_index,
             });
+            return self.request_sync(cx);
         }
         if meta.host_peer_id != s.host {
             return invalid(cx, "commit authored by a different host");
@@ -582,42 +605,6 @@ impl SessionCore {
             return invalid(cx, &e.to_string());
         }
 
-        // Adopt.
-        let joined: Vec<(PeerId, JoinOrder)> = new_roster
-            .active()
-            .filter(|m| s.roster.get(m.peer_id).is_none())
-            .map(|m| (m.peer_id, m.join_order))
-            .collect();
-        let Some(s) = self.session.as_mut() else {
-            return;
-        };
-        s.chain = chain;
-        s.roster = new_roster;
-        s.head_rep = rep;
-        let now = self.now;
-        for (peer, join_order) in joined {
-            self.peers.entry(peer).or_insert(PeerState {
-                link: None,
-                connectivity: PeerConnectivity::Unreachable,
-                last_seen: now,
-            });
-            cx.event(SessionEvent::PeerJoined {
-                peer_id: peer,
-                join_order,
-            });
-        }
-        self.announce_head(cx);
-        let ack = pb::StateAck {
-            head: self.head_pb(),
-            state_version: meta.state_version.get(),
-            membership_epoch: meta.membership_epoch.get(),
-            representation_hash: self
-                .session
-                .as_ref()
-                .map(|s| s.head_rep.representation_hash.as_bytes().to_vec()),
-        };
-        self.send_body(cx, link, Body::StateAck(ack));
-        self.retry_pending_mesh(cx);
-        let _ = CommitIndex::FIRST;
+        self.adopt(cx, chain, new_roster, rep);
     }
 }

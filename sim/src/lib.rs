@@ -10,5 +10,5 @@ mod fixtures;
 mod invariants;
 mod world;
 
-pub use fixtures::RecordingGame;
-pub use world::{NodeId, RAW, SimNode, SimWorld};
+pub use fixtures::{Counter, RecordingGame, Rules, reason};
+pub use world::{Delivered, Faults, NodeId, RAW, SimNode, SimWorld};

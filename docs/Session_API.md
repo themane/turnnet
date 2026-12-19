@@ -1,8 +1,8 @@
 ---
 document: turnnet_session_api_reference
-version: 0.2
+version: 0.3
 status: draft
-date: 2026-10-18
+date: 2026-12-19
 audience:
   - turnnet-core implementers
   - driver / transport authors
@@ -14,12 +14,12 @@ source_of_truth: core/src/session/ (this file follows the code; Phase1_Implement
 
 Reference for the sans-IO `SessionCore`. The tutorial view is the [Game Integration Guide](Game_Integration_Guide.md) §5.
 
-> **Status: draft.** Everything marked *(M3)* exists and is tested. Items marked *planned* do not exist yet. Pre-1.0: signatures may still change.
+> **Status: draft.** Everything marked *(M3)* or *(M4)* exists and is tested. Items marked *planned* do not exist yet. Pre-1.0: signatures may still change.
 
 | Area | Milestone |
 |---|---|
 | `create`, `new_idle`, `Input`/`Output`, discovery, join, member mesh, heartbeats, `SetJoinable` | **M3, built** |
-| `SubmitAction`, commits for actions, ACK-driven sync, `Leave`/`RemovePeer`, invites | M4 |
+| `SubmitAction`, commits for actions, ACKs, state sync, `Leave`/`RemovePeer`, invites | **M4, built** |
 | Non-trivial `StateReplicationPolicy`, eligibility rules | M5 |
 | Election, `HostChanged`, conflict fencing, `End` | M6 |
 | `restore`, `export_recovery_blob`, lifecycle inputs, reconnect | M7 |
@@ -88,14 +88,20 @@ pub enum Input {
 
 `handle` never returns `Result`. Bad input becomes a `Diagnostic`, a closed link, or an event.
 
-### 3.1 Commands *(M3 subset)*
+### 3.1 Commands *(M4)*
 
 ```rust
 pub enum Command {
     StartDiscovery(DiscoveryFilter), StopDiscovery,
     JoinDiscovered(DiscoveredSession),
+    JoinInvite(TurnNetInvite),
     SetJoinable(bool),
-    // planned (M4+): JoinInvite, SubmitAction, CreateInvite, RevokeInvite, RemovePeer, Leave, End
+    CreateInvite(InviteOptions),          // { ttl_ms: Option<u64>, max_uses: Option<u32> }
+    RevokeInvite(InviteId),
+    SubmitAction { payload: Vec<u8>, action_id: Option<ActionId> },
+    RemovePeer(PeerId),
+    Leave,
+    // planned (M6): End(EndReason)
 }
 ```
 
@@ -104,9 +110,17 @@ pub enum Command {
 | `StartDiscovery(filter)` | `Idle` | Emits `Output::Discover(Some(filter))`. Each endpoint the driver reports is probed; results arrive as `SessionDiscovered`. `filter.app_id` hides other apps. |
 | `StopDiscovery` | `Discovering` | Back to `Idle`. |
 | `JoinDiscovered(d)` | `Idle`/`Discovering` | If `d.app_id` differs from yours: immediate `JoinRejected{AppMismatch}`. Otherwise dials the host. Each attempt gets `join_timeout`; failures retry up to `max_join_retries` times, one `heartbeat_interval` apart. Ends in `SessionJoined` or `JoinRejected`. |
+| `JoinInvite(invite)` | `Idle`/`Discovering` | Like `JoinDiscovered`, dialing `invite.host_route` and presenting `invite.capability`. Another `app_id` gives `JoinRejected{AppMismatch}`, another protocol major `JoinRejected{ProtocolMismatch}`, both without dialing. |
 | `SetJoinable(bool)` | host | App-owned admission flag (C-5). Admission also needs a free slot. Re-advertises. |
+| `CreateInvite(opts)` | host | Raises `InviteCreated(invite)`. `ttl_ms` counts from now on the host's clock; `max_uses` counts successful joins. Only `RequireCapability` sessions check capabilities. |
+| `RevokeInvite(id)` | host | The invite admits nobody else. `UnknownInvite` if there is no such invite. |
+| `SubmitAction { payload, action_id }` | member, in `Hosting`/`ConnectedHost`/`ConnectedClient` | Raises `ActionSubmitted{action_id}` (the core picks the id if `None`), then exactly one `ActionCommitted` or `ActionRejected` with that id. The host's own actions resolve inside the same call. A client resends every `action_response_timeout` with the same id until it has a result. An id already in the chain resolves at once as `ActionCommitted`; one already pending is refused (`ActionPending`). |
+| `RemovePeer(peer)` | host | Commits `MEMBER_REMOVE`. The member stays as a tombstone, so its `join_order` is never reused. `UnknownPeer` for the host itself or a non-member. |
+| `Leave` | member | A client enters `Leaving` and sends `PEER_LEFT`; it ends (`SessionEnded{Left}`) on its `MEMBER_LEAVE` commit, or after `action_response_timeout` if no answer comes. A host alone ends at once. A host with members is refused (`Unsupported`) until host transfer exists (M6). |
 
-A command that is not valid right now is ignored with `Diagnostic::CommandRejected(NotHost | WrongState(state))`.
+A command that is not valid right now is ignored with `Diagnostic::CommandRejected(e)`, `e` one of `NotHost`, `WrongState(state)`, `UnknownPeer`, `UnknownInvite`, `ActionPending`, `Unsupported(why)`.
+
+After `SessionEnded` the core is in `Ended`: it closes inbound links, refuses every command and has no deadline.
 
 ## 4. Output
 
@@ -134,7 +148,7 @@ Execute outputs **in order**. A `Close` must happen after the `Send`s before it:
 | `Event` | Hand to the UI. The adapter already received it through `on_session_event`. |
 | `Diagnostic` | Developer logging only. |
 
-## 5. Events *(M3)*
+## 5. Events *(M4)*
 
 ```rust
 pub enum SessionEvent {
@@ -144,25 +158,35 @@ pub enum SessionEvent {
     JoinRejected { reason: JoinRejectReason },
     PeerJoined { peer_id, join_order },
     PeerConnectionChanged { peer_id, connectivity },     // Connected | Degraded | Unreachable
+    PeerLeft { peer_id, reason: LeaveReason },           // Voluntary | Removed
     StateCommitted { commit_index, state_version, membership_epoch, kind },
+    ActionSubmitted { action_id },
+    ActionCommitted { action_id, commit_index },
+    ActionRejected { action_id, reason: ActionRejectReason },
+    InviteCreated(TurnNetInvite),
+    SessionEnded { reason: SessionEndReason },           // Left | Removed
 }
 ```
+
+`ActionRejectReason`: `GameRules{code}` (your adapter's code; `0` means the core refused the adapter's result, such as a state above `max_state_payload`), `StaleContext`, `NotAuthority`, `NotAMember`, `PayloadTooLarge`, `SessionPaused`, `SessionEnded` (the device's session ended first).
 
 `JoinRejectReason`: `NotJoinable`, `SessionFull`, `CapabilityRequired`, `CapabilityInvalid`, `CapabilityExpired`, `PeerIdConflict`, `NotAuthority`, `SessionEnded`, `AppMismatch`, `ProtocolMismatch`, `Timeout`, `Unreachable`, `InvalidResponse`.
 
 Contract:
 
-- `StateCommitted` is delivered to every member, host included, in strict `commit_index` order, no repeats. A joiner's first one is the commit that admitted it. The state itself goes to `GameAdapter::on_state_committed`.
+- `StateCommitted` is delivered to every member, host included, in strictly increasing `commit_index` order, no repeats. A joiner's first one is the commit that admitted it. After a state sync only the synced head is delivered; the commits it skipped get none. The state itself goes to `GameAdapter::on_state_committed`.
+- `ActionSubmitted`, `ActionCommitted` and `ActionRejected` go only to the submitting device. Each submit gets exactly one result, even when the action was retried or its commit arrived through a sync.
+- `PeerLeft` and `PeerJoined` are raised for roster changes learned through a sync too. A device is never told `PeerLeft` about itself; it gets `SessionEnded`.
 - A device is told about `PeerJoined` for members admitted after it arrived. Earlier members are in the roster it received (`peers()`).
 - `Unreachable` means no link; `Degraded` means a link with no frames for `peer_suspect_after`. Neither changes membership.
 - `PeerConnectionChanged` is not raised for a member's initial state. A joiner learns each earlier member is `Connected` when the mesh link to it authenticates.
 - `JoinRejected` returns the core to `Idle`.
 
-*Planned:* `ActionRejected`, `HostMigrationStarted`, `HostChanged`, `HostMigrationFailed`, `PeerLeft`, `PeerReconnectGraceExpired`, `SessionInterrupted`, `AuthorityConflict`, `SessionEnded`.
+*Planned:* `HostMigrationStarted`, `HostChanged`, `HostMigrationFailed`, `PeerReconnectGraceExpired`, `SessionInterrupted`, `AuthorityConflict`, and `SessionEnded` reasons beyond `Left`/`Removed`.
 
 ## 6. Diagnostics
 
-`Diagnostic` variants never change state: `CommandRejected`, `MalformedFrame`, `UnexpectedMessage`, `HelloIdentityMismatch`, `ProtocolMismatch`, `WrongSession`, `SenderMismatch`, `StaleTerm`, `DuplicateMessage`, `InvalidCommit`, `CommitGap`, `MeshAuthFailed`, `UnknownLink`, `UnknownConnect`, `ConnectFailed`, `ClockWentBackwards`.
+`Diagnostic` variants never change state: `CommandRejected`, `MalformedFrame`, `UnexpectedMessage`, `HelloIdentityMismatch`, `ProtocolMismatch`, `WrongSession`, `SenderMismatch`, `StaleTerm`, `DuplicateMessage`, `InvalidCommit`, `HostCommitFailed`, `SyncFailed`, `GameStateTooLarge`, `CommitGap`, `MeshAuthFailed`, `UnknownLink`, `UnknownConnect`, `ConnectFailed`, `ClockWentBackwards`.
 
 ## 7. Game and policy traits
 
@@ -174,7 +198,7 @@ pub trait GameAdapter {
 }
 ```
 
-- `validate_and_apply` is not called until M4. It must be pure (Guide §3.2).
+- `validate_and_apply` runs only on the host, once per action that passes the core's checks, and never for an `action_id` already committed. It must be pure (Guide §3.2). `ActionOutcome::Accepted.event` is not delivered to other devices yet.
 - `on_state_committed` and `on_session_event` run on every device and must not block or call into the core.
 - `NullGame` (accepts nothing) is provided for observers and tests.
 
@@ -192,11 +216,13 @@ pub fn is_host(&self) -> bool;
 pub fn commit_chain(&self) -> Option<&CommitChain>;
 pub fn roster(&self) -> Option<&Roster>;
 pub fn head_state(&self) -> Option<&StateRepresentation>;
+pub fn invite_uses(&self, id: InviteId) -> Option<u32>;    // host that issued it
 pub fn next_deadline(&self) -> Option<Millis>;
 // planned (M7): export_recovery_blob
 ```
 
 - Queries take `&self` and never change state.
+- `PeerView::acked_through` is the highest commit that member acknowledged; only the host knows it.
 - `next_deadline()` is only valid until the next `handle`. Recompute after every call.
 - `now` must be non-decreasing. A decrease is ignored and reported as `Diagnostic::ClockWentBackwards`.
 - When the driver has nothing scheduled and `next_deadline()` is `None`, no tick is needed.
@@ -210,12 +236,16 @@ Details: [protocol.md](protocol.md) §3.2.
 3. Join: `JOIN_REQUEST` → host checks `app_id`, `joinable`, capacity, join policy, peer-id uniqueness (in that order) → commits `MEMBER_JOIN` → `JOIN_ACCEPT` to the joiner (full commit chain, roster, reconnect secret, head state, routes) and `STATE_COMMIT` + `PEER_ROUTE_UPDATE` to existing members, who answer with `STATE_ACK`.
 4. Mesh: the joiner dials every earlier member and authenticates with `RECONNECT_HELLO{mesh}` carrying its reconnect secret; the receiver checks it against the committed verifier. A hello from a not-yet-known peer is held until the admitting commit arrives.
 5. Liveness: every `heartbeat_interval` each member sends `HEARTBEAT` on every authenticated link; any valid frame refreshes liveness.
+6. Actions: `ACTION_SUBMIT` (with `action_id`) → host checks membership, size, the committed `action_id` set, then context, then calls the game → `STATE_COMMIT` to everyone, or `ACTION_REJECT` to the submitter.
+7. Catch-up: a follower that sees a gap, or a host heartbeat ahead of it, sends `STATE_SYNC_REQUEST`; the host answers with the missing commits, the roster and the follower's head representation.
+8. Leaving: `PEER_LEFT` → host commits `MEMBER_LEAVE`; removal is a host-decided `MEMBER_REMOVE`. Both go to everyone, the departing member included.
 
 Followers verify everything a host sends: hash chain, roster hash, representation hash, logical state hash, eligibility digest, and that the host is the one they joined.
 
-## 10. Known limits in M3
+## 10. Known limits in M4
 
-- No state sync: a follower that sees a commit gap ignores it and reports `CommitGap`. Links are reliable and ordered, so this only matters after M4.
-- A host loss is observed as `Unreachable` only. Election and migration are M6; reconnect and redial are M7.
-- `RequireCapability` sessions refuse everyone until invites arrive (M4).
+- A member whose link drops stays `Unreachable`: nothing redials until M7. While links stay up, missed commits are recovered by state sync.
+- A host loss is observed as `Unreachable` only. Election and migration are M6.
+- The host cannot leave while others are in the session (M6 host transfer); `End` is M6.
+- Invites are host-local and stop working after a host change (C-16).
 - A lost `JOIN_ACCEPT` can leave a ghost member (see Phase 1 plan §11).

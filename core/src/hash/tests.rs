@@ -143,6 +143,17 @@ fn reconnect_verifier_layout() {
 }
 
 #[test]
+fn join_capability_verifier_layout() {
+    let cap = JoinCapability::from_bytes([0x77; 32]);
+    let mut buf = vec![0x11; 16];
+    buf.extend_from_slice(&[0x77; 32]);
+    assert_eq!(
+        join_capability_verifier(sid(), &cap),
+        derive(ctx::JOIN_CAPABILITY, &buf)
+    );
+}
+
+#[test]
 fn every_commit_field_is_bound() {
     let base = commit_hash(&sample_commit());
     const H: Hash32 = Hash32::from_bytes([0xee; 32]);

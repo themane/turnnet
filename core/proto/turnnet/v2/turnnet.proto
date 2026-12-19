@@ -250,6 +250,11 @@ message JoinAccept {
   StateRepresentation head_state = 5;
   bytes current_host_peer_id = 6;
   repeated PeerRoute routes = 7;
+  // Session settings a joiner cannot learn from the commit chain. A joiner
+  // that arrived by invite never saw an advertisement.
+  uint32 max_players = 8;
+  bool requires_capability = 9;
+  bool joinable = 10;
 }
 
 message JoinReject {
@@ -391,6 +396,29 @@ message StateTransferBegin {
   RepresentationKind representation_kind = 3;
   uint64 declared_length = 4;
   bytes representation_hash = 5;
+}
+
+// ---------------------------------------------------------------------------
+// Invite (not a peer-link message)
+// ---------------------------------------------------------------------------
+
+// Transport-neutral invite (Spec §14.1), encoded with `TurnNetInvite::encode`
+// for QR codes, links or files. Bearer material: `join_capability` admits its
+// holder while the host's invite policy allows (C-16: host-local).
+message TurnNetInvite {
+  uint32 invite_version = 1;
+  uint32 protocol_major = 2;
+  uint32 protocol_minor_hint = 3;
+  bytes session_id = 4;
+  bytes app_id = 5;
+  RouteDescriptor host_route = 6;
+  // 16 bytes; names the invite for revocation. Not secret.
+  bytes invite_id = 7;
+  // 32 bytes.
+  bytes join_capability = 8;
+  bytes host_display_metadata = 9;
+  // Internet (2) or Local LAN (1); informational.
+  uint32 play_profile = 10;
 }
 
 // ---------------------------------------------------------------------------

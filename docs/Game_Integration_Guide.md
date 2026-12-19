@@ -11,7 +11,7 @@ audience:
 
 How to build a 2–8 player turn-based multiplayer game on TurnNet.
 
-> **Status: preview.** TurnNet is in Phase 1. Milestones M1 to M3 are implemented: identities, protocol, commit chain, and the session core up to create, discover, join, member mesh and heartbeats. Actions and commits (M4) and everything after are still **planned**. The session API in this guide follows from [Phase1_Implementation_Plan.md](Phase1_Implementation_Plan.md) §4. Names and signatures may change before release. Code marked *planned* will not compile yet.
+> **Status: preview.** TurnNet is in Phase 1. Milestones M1 to M4 are implemented: identities, protocol, commit chain, and the session core with create, discover, join, member mesh, heartbeats, actions and commits, catch-up sync, leave/remove and invites. Hidden information (M5) and everything after are still **planned**. The session API in this guide follows from [Phase1_Implementation_Plan.md](Phase1_Implementation_Plan.md) §4. Names and signatures may change before release. Code marked *planned* will not compile yet.
 >
 > Sections 1–4 and the checklist (§16) describe how the library works and how to design your game. They don't depend on API details and are safe to follow now.
 
@@ -20,11 +20,11 @@ How to build a 2–8 player turn-based multiplayer game on TurnNet.
 | Identity types, hashes, wire protocol, framing | ✅ M1 |
 | Commit chain, roster, `reconcile()` | ✅ M2 |
 | Session core: create, discover, join, mesh, heartbeats | ✅ M3 |
-| Actions, commits, ACKs, leave/remove, invites | Planned: M4 |
+| Actions, commits, ACKs, sync, leave/remove, invites | ✅ M4 |
 | Hidden-information policies | Planned: M5 |
 | Host migration, conflict fencing | Planned: M6 |
 | Reconnect and recovery blob | Planned: M7 |
-| In-process simulator for testing games (`turnnet-sim`) | ✅ M3 (actions and faults grow with M4+) |
+| In-process simulator for testing games (`turnnet-sim`) | ✅ M4 (frame loss and duplication; more faults with M6+) |
 | Iroh transport (`LOCAL_LAN`, `INTERNET`) | Phases 2–4 |
 | Android (Kotlin) / iOS (Swift) SDKs | Phase 5 |
 | Same-room (Google Nearby, Wi-Fi Aware) | Phase 6 |
@@ -281,18 +281,35 @@ driver.execute(out);
 let out = session.handle(now, Input::Command(Command::JoinDiscovered(d)), &mut game);
 ```
 
-For Internet play the host creates an invite (`Command::CreateInvite`) and shares it as a QR code, link or text. The joiner calls `Command::JoinInvite(invite)`. There is no answer step: the host shares once and the joiner connects.
+For Internet play the host creates an invite and shares it as a QR code, link or text. The joiner calls `Command::JoinInvite(invite)`. There is no answer step: the host shares once and the joiner connects.
 
-### 5.4 Submit moves *(planned)*
+```rust
+// Host (a session created with join_policy: JoinPolicy::RequireCapability):
+session.handle(now, Input::Command(Command::CreateInvite(InviteOptions {
+    ttl_ms: Some(10 * 60_000),     // stops working after 10 minutes
+    max_uses: Some(3),
+})), &mut game);
+// ... SessionEvent::InviteCreated(invite) arrives:
+let bytes = invite.encode();       // put these in a QR code or link
+
+// Joiner:
+let invite = TurnNetInvite::decode(&bytes)?;
+session.handle(now, Input::Command(Command::JoinInvite(invite)), &mut game);
+```
+
+### 5.4 Submit moves
 
 ```rust
 let out = session.handle(now, Input::Command(Command::SubmitAction {
-    payload: Move::new(1, 1).encode().into(),
+    payload: Move::new(1, 1).encode(),
     action_id: None,              // let TurnNet generate it; retries reuse it
 }), &mut game);
+// out contains SessionEvent::ActionSubmitted { action_id }
 ```
 
-The result arrives later, either as a commit (`on_state_committed`, where `committed_action_id` matches) or as `ActionRejected { action_id, reason }`.
+Each submit gets exactly one result for its `action_id`: `ActionCommitted { action_id, commit_index }` or `ActionRejected { action_id, reason }`. The new state itself arrives, as always, through `on_state_committed`. On the host the result comes back in the same `handle` call. A client retries automatically every `action_response_timeout` until it hears back, and the host never commits the same `action_id` twice.
+
+If two players move on the same state, the host takes whichever arrives first. With the default `StaleActionPolicy::Reject` the other gets `StaleContext`; re-render and let that player decide again.
 
 ### 5.5 The driver loop
 
@@ -320,11 +337,11 @@ loop {
 
 Bytes read from a link go in as `Input::Frame` in whatever chunks you read them; the core reassembles frames. `Close` must be carried out after the `Send`s that precede it (a rejection is sent, then the link is closed). All calls into one `SessionCore` must be serialized on one task or thread. Never call `handle` from inside `GameAdapter` callbacks.
 
-### 5.6 Leave and end *(planned)*
+### 5.6 Leave and end
 
-- `Command::Leave`: leave gracefully. If you are the host, authority is handed to the next eligible player first.
-- `Command::End(reason)`: host only; ends the session for everyone.
-- `Command::RemovePeer(peer)`: host only; removes a member, for example after the grace period expires.
+- `Command::Leave`: leave gracefully. You get `SessionEnded { reason: Left }`; everyone else gets `PeerLeft`. *Planned (M6):* a host with other players hands authority to the next eligible player first; until then a host can leave only when alone.
+- `Command::RemovePeer(peer)`: host only; removes a member, for example after the grace period expires. The removed device gets `SessionEnded { reason: Removed }`.
+- `Command::End(reason)` *(planned, M6)*: host only; ends the session for everyone.
 
 ---
 
@@ -398,7 +415,9 @@ Rules:
 | `PeerConnectionChanged` | Show or hide a "reconnecting…" badge on that player. |
 | `PeerReconnectGraceExpired` | Ask the host's player whether to remove, skip or wait (§2.3). |
 | `StateCommitted` | Re-render from the new state (also delivered via `on_state_committed`). |
-| `ActionRejected` | Undo the optimistic UI and show why (your reason code). `STALE_CONTEXT` means the state changed; let the player re-decide. |
+| `ActionSubmitted` / `ActionCommitted` | Show and clear a "sending…" indicator for that move. |
+| `ActionRejected` | Undo the optimistic UI and show why (your reason code). `StaleContext` means the state changed; let the player re-decide. |
+| `InviteCreated` | Host only: show the invite as a QR code, link or text. |
 | `HostMigrationStarted` | Show "switching host…" and disable move input. |
 | `HostChanged` | Hide the indicator and re-enable input. |
 | `HostMigrationFailed` | Keep waiting; it is retried automatically. |
@@ -442,6 +461,8 @@ if let Some(blob) = secure_storage.get("turnnet.recovery") {
 
 ## 10. Invites (Internet play)
 
+Invites matter in sessions created with `JoinPolicy::RequireCapability`; an `Open` session admits anyone who can reach it.
+
 - An invite is bearer material, like a password. Anyone holding it can join until it expires or is revoked.
 - Set an expiry and, optionally, a maximum number of uses. Revoke invites when the game starts.
 - An invite can be shown as a QR code, deep link, copyable text or file. Don't assume the joining player can scan a QR code shown on their own phone.
@@ -469,7 +490,7 @@ All timers are policy values and are not part of the wire protocol. Tune them fo
 
 ---
 
-## 12. Testing your game *(planned, M3+)*
+## 12. Testing your game *(scenario builder planned; the M4 simulator works today)*
 
 Use `turnnet-sim` to run whole multiplayer sessions in one process, deterministically, with no phones:
 
@@ -485,7 +506,7 @@ sim.run_until_stable();
 sim.assert_all_states_equal();
 ```
 
-The simulator can inject latency, packet loss, duplication, reordering, partitions, app restarts and host death. Test at least 2, 4 and 8 players. Bugs in your `validate_and_apply` are much easier to find here than on devices.
+Today `turnnet-sim` offers `SimWorld` with latency, jitter, per-direction frame loss and duplication (`Faults`), blackholes, partitions and node death, plus a record of every delivered message. The `Scenario` builder above, reordering, app restarts and host migration are planned. Test at least 2, 4 and 8 players. Bugs in your `validate_and_apply` are much easier to find here than on devices.
 
 ---
 

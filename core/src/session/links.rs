@@ -283,6 +283,11 @@ impl SessionCore {
                 | Body::StateCommit(_)
                 | Body::StateAck(_)
                 | Body::PeerRouteUpdate(_)
+                | Body::ActionSubmit(_)
+                | Body::ActionReject(_)
+                | Body::StateSyncRequest(_)
+                | Body::StateSyncResponse(_)
+                | Body::PeerLeft(_)
         );
         if needs_bound && bound.is_none() {
             cx.diag(Diagnostic::UnexpectedMessage {
@@ -307,9 +312,14 @@ impl SessionCore {
             Body::ReconnectAccept(a) => self.on_reconnect_accept(cx, link, &env, a),
             Body::ReconnectReject(r) => self.on_reconnect_reject(cx, link, r),
             Body::PeerRouteUpdate(u) => self.on_route_update(cx, link, u),
-            Body::Heartbeat(_) => {}
+            Body::Heartbeat(h) => self.on_heartbeat(cx, link, h),
             Body::StateCommit(c) => self.on_state_commit(cx, link, c),
             Body::StateAck(a) => self.on_state_ack(cx, link, a),
+            Body::ActionSubmit(a) => self.on_action_submit(cx, link, &env, a),
+            Body::ActionReject(r) => self.on_action_reject(cx, link, &env, r),
+            Body::StateSyncRequest(r) => self.on_state_sync_request(cx, link, r),
+            Body::StateSyncResponse(r) => self.on_state_sync_response(cx, link, r),
+            Body::PeerLeft(p) => self.on_peer_left(cx, link, p),
             Body::Error(e) => {
                 cx.diag(Diagnostic::UnexpectedMessage {
                     link,

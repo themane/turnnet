@@ -13,8 +13,8 @@
 
 use crate::commit::CommitKind;
 use crate::ids::{
-    ActionId, CommitIndex, Hash32, JoinOrder, MembershipEpoch, PeerId, ReconnectSecret, SessionId,
-    StateVersion, Term,
+    ActionId, CommitIndex, Hash32, JoinCapability, JoinOrder, MembershipEpoch, PeerId,
+    ReconnectSecret, SessionId, StateVersion, Term,
 };
 use crate::membership::MemberStatus;
 use crate::state::RepresentationKind;
@@ -27,6 +27,7 @@ pub mod ctx {
     pub const ELIGIBILITY: &str = "turnnet v2 eligibility";
     pub const RECONNECT: &str = "turnnet v2 reconnect";
     pub const COMMIT: &str = "turnnet v2 commit";
+    pub const JOIN_CAPABILITY: &str = "turnnet v2 join_capability";
 }
 
 /// Canonical field writer over a BLAKE3 hasher.
@@ -156,6 +157,14 @@ pub fn reconnect_verifier(
         .fixed(session_id.as_bytes())
         .fixed(peer_id.as_bytes())
         .fixed(secret.expose())
+        .finish()
+}
+
+/// What a host stores for an invite's join capability. Host-local; never sent.
+pub fn join_capability_verifier(session_id: SessionId, capability: &JoinCapability) -> Hash32 {
+    Canonical::new(ctx::JOIN_CAPABILITY)
+        .fixed(session_id.as_bytes())
+        .fixed(capability.expose())
         .finish()
 }
 

@@ -12,7 +12,7 @@ mod counters;
 mod secret;
 
 pub use counters::{CommitIndex, JoinOrder, MembershipEpoch, RouteGeneration, StateVersion, Term};
-pub use secret::ReconnectSecret;
+pub use secret::{JoinCapability, ReconnectSecret};
 
 /// Error returned when a byte slice cannot be interpreted as an identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -108,6 +108,10 @@ id128!(
 id128!(
     /// Protocol-message dedupe identity; a retry gets a fresh one.
     MessageId
+);
+id128!(
+    /// Host-local handle of an invite, used to revoke it. Not secret.
+    InviteId
 );
 
 /// 32-byte BLAKE3 digest.

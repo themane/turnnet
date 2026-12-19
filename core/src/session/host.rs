@@ -1,16 +1,30 @@
-//! Host-side handling: probes, admission, commits, ACKs.
+//! Host-side handling: probes, admission, invites, commits, ACKs.
 
 use super::convert;
 use super::core::SessionCore;
 use super::core::{Cx, build_meta};
-use super::events::{Diagnostic, PeerConnectivity, SessionEvent};
+use super::events::{CommandError, Diagnostic, SessionEvent};
 use super::types::{CloseReason, LinkId, SessionState};
-use crate::commit::CommitKind;
+use crate::commit::{CommitKind, CommitMeta};
 use crate::config::JoinPolicy;
 use crate::hash;
-use crate::ids::{PeerId, ReconnectSecret};
+use crate::ids::{ActionId, InviteId, JoinCapability, PeerId, ReconnectSecret};
+use crate::invite::{self, CapabilityError, InviteOptions};
+use crate::membership::Roster;
 use crate::protocol::{pb, pb::envelope::Body};
 use crate::routes::RouteDescriptor;
+use crate::visibility::CommitContext;
+
+/// A commit the host is about to make.
+pub(super) struct NewCommit {
+    pub kind: CommitKind,
+    /// The roster after this commit.
+    pub roster: Roster,
+    /// The authoritative state after this commit.
+    pub auth: Vec<u8>,
+    pub affected: Option<PeerId>,
+    pub action: Option<ActionId>,
+}
 
 impl SessionCore {
     pub(super) fn on_probe(&mut self, cx: &mut Cx<'_>, link: LinkId, p: pb::SessionProbe) {
@@ -88,6 +102,7 @@ impl SessionCore {
         }
         // Admission checks, in the order of plan §7.2.
         let s = self.session.as_ref().expect("checked above");
+        let mut invite = None;
         let reason = if req.app_id != s.app_id {
             Some(pb::JoinRejectReason::AppMismatch)
         } else if !s.joinable {
@@ -95,24 +110,125 @@ impl SessionCore {
         } else if s.roster.active_count() as u32 >= s.max_players {
             Some(pb::JoinRejectReason::SessionFull)
         } else if s.join_policy == JoinPolicy::RequireCapability {
-            // Invites arrive in M4; until then no capability can be valid.
-            Some(if req.join_capability.is_none() {
-                pb::JoinRejectReason::CapabilityRequired
-            } else {
-                pb::JoinRejectReason::CapabilityInvalid
-            })
-        } else if s.roster.get(candidate).is_some() {
-            Some(pb::JoinRejectReason::PeerIdConflict)
+            match req
+                .join_capability
+                .as_deref()
+                .map(JoinCapability::try_from_slice)
+            {
+                None => Some(pb::JoinRejectReason::CapabilityRequired),
+                Some(Err(_)) => Some(pb::JoinRejectReason::CapabilityInvalid),
+                Some(Ok(cap)) => match s.invites.check(s.id, &cap, self.now) {
+                    Ok(id) => {
+                        invite = Some(id);
+                        None
+                    }
+                    Err(CapabilityError::Invalid) => Some(pb::JoinRejectReason::CapabilityInvalid),
+                    Err(CapabilityError::Expired) => Some(pb::JoinRejectReason::CapabilityExpired),
+                },
+            }
         } else {
             None
         };
+        let reason = reason.or_else(|| {
+            s.roster
+                .get(candidate)
+                .is_some()
+                .then_some(pb::JoinRejectReason::PeerIdConflict)
+        });
         if let Some(r) = reason {
             return self.reject_join(cx, link, r);
         }
-        self.commit_join(cx, link, candidate, route, req.display_metadata);
+        if self.commit_join(cx, link, candidate, route, req.display_metadata)
+            && let (Some(id), Some(s)) = (invite, self.session.as_mut())
+        {
+            s.invites.record_use(id);
+        }
     }
 
-    /// Admits `candidate`: commits `MEMBER_JOIN` and tells everyone.
+    /// Builds the next commit, appends it, and sends `STATE_COMMIT` to every
+    /// linked member except `skip`. The caller raises the events.
+    pub(super) fn host_commit(
+        &mut self,
+        cx: &mut Cx<'_>,
+        c: NewCommit,
+        skip: Option<PeerId>,
+    ) -> Option<(CommitMeta, CommitContext)> {
+        let s = self.session.as_ref()?;
+        let built = build_meta(
+            &*self.env.policy,
+            s.id,
+            s.host,
+            Some(s.chain.head()),
+            s.chain.term(),
+            c.kind,
+            &c.roster,
+            &c.auth,
+            c.affected,
+            c.action,
+        );
+        let mut chain = s.chain.clone();
+        let appended = built.and_then(|(meta, ctx)| {
+            chain.append(meta.clone())?;
+            Ok((meta, ctx))
+        });
+        let (meta, ctx) = match appended {
+            Ok(b) => b,
+            Err(e) => {
+                cx.diag(Diagnostic::HostCommitFailed {
+                    detail: e.to_string(),
+                });
+                return None;
+            }
+        };
+        let host = s.host;
+        let head_rep = self.env.policy.build_representation(host, &c.auth, &ctx);
+        let s = self.session.as_mut()?;
+        s.chain = chain;
+        s.roster = c.roster;
+        s.head_rep = head_rep;
+        s.auth_state = Some(c.auth);
+
+        let membership = c.kind.is_membership();
+        let targets: Vec<(PeerId, LinkId)> = self
+            .peers
+            .iter()
+            .filter(|(p, _)| Some(**p) != skip)
+            .filter_map(|(p, st)| st.link.map(|l| (*p, l)))
+            .collect();
+        let s = self.session.as_ref()?;
+        let roster_pb = membership.then(|| convert::roster_to_pb(&s.roster));
+        let auth = s.auth_state.clone().unwrap_or_default();
+        for (peer, link) in targets {
+            let rep = self.env.policy.build_representation(peer, &auth, &ctx);
+            let commit = pb::StateCommit {
+                meta: Some(convert::meta_to_pb(&meta)),
+                roster: roster_pb.clone(),
+                state: Some(convert::rep_to_pb(&rep)),
+            };
+            self.send_body(cx, link, Body::StateCommit(commit));
+        }
+        if membership {
+            self.refresh_host_state();
+        }
+        Some((meta, ctx))
+    }
+
+    /// `Hosting` alone, `ConnectedHost` with company.
+    pub(super) fn refresh_host_state(&mut self) {
+        if !self.is_host() {
+            return;
+        }
+        if let Some(s) = &self.session {
+            self.state = if s.roster.active_count() > 1 {
+                SessionState::ConnectedHost
+            } else {
+                SessionState::Hosting
+            };
+        }
+    }
+
+    /// Admits `candidate`: commits `MEMBER_JOIN` and tells everyone. Returns
+    /// whether the member was admitted.
     fn commit_join(
         &mut self,
         cx: &mut Cx<'_>,
@@ -120,83 +236,41 @@ impl SessionCore {
         candidate: PeerId,
         route: RouteDescriptor,
         display_metadata: Vec<u8>,
-    ) {
+    ) -> bool {
         let secret = ReconnectSecret::random(&mut *self.env.rng);
         let Some(s) = self.session.as_ref() else {
-            return;
+            return false;
         };
         let verifier = hash::reconnect_verifier(s.id, candidate, &secret);
         let Some(auth) = s.auth_state.clone() else {
-            return;
+            return false;
         };
-        let new_index = s.chain.head().commit_index.next();
         let mut roster = s.roster.clone();
-        let admitted = new_index.ok_or(()).and_then(|ci| {
+        let admitted = s.chain.head().commit_index.next().ok_or(()).and_then(|ci| {
             roster
                 .admit(candidate, verifier, display_metadata, ci)
                 .map_err(|_| ())
         });
-        let join_order = match admitted {
-            Ok(j) => j,
-            Err(()) => return self.reject_join(cx, link, pb::JoinRejectReason::SessionFull),
+        let Ok(join_order) = admitted else {
+            self.reject_join(cx, link, pb::JoinRejectReason::SessionFull);
+            return false;
         };
-        let built = build_meta(
-            &*self.env.policy,
-            s.id,
-            s.host,
-            Some(s.chain.head()),
-            s.chain.term(),
-            CommitKind::MemberJoin,
-            &roster,
-            &auth,
-            Some(candidate),
-        );
-        let (meta, ctx) = match built {
-            Ok(b) => b,
-            Err(e) => {
-                cx.diag(Diagnostic::InvalidCommit {
-                    link,
-                    detail: e.to_string(),
-                });
-                return self.reject_join(cx, link, pb::JoinRejectReason::NotJoinable);
-            }
+        let commit = NewCommit {
+            kind: CommitKind::MemberJoin,
+            roster,
+            auth,
+            affected: Some(candidate),
+            action: None,
         };
-        let mut chain = s.chain.clone();
-        if let Err(e) = chain.append(meta.clone()) {
-            cx.diag(Diagnostic::InvalidCommit {
-                link,
-                detail: e.to_string(),
-            });
-            return self.reject_join(cx, link, pb::JoinRejectReason::NotJoinable);
-        }
-        let me = s.host;
-        let head_rep = self.env.policy.build_representation(me, &auth, &ctx);
+        let Some((meta, ctx)) = self.host_commit(cx, commit, Some(candidate)) else {
+            self.reject_join(cx, link, pb::JoinRejectReason::NotJoinable);
+            return false;
+        };
 
-        // Commit.
-        let s = self.session.as_mut().expect("checked above");
-        s.chain = chain;
-        s.roster = roster.clone();
-        s.head_rep = head_rep;
-        let session_id = s.id;
-        let host = s.host;
+        // Existing members also learn how to dial the newcomer.
         self.routes.insert(candidate, route.clone());
-        self.bind_link(cx, link, candidate);
-
-        // Existing members: the commit, then the new member's route.
-        let others: Vec<(PeerId, LinkId)> = self
-            .peers
-            .iter()
-            .filter(|(p, st)| **p != candidate && st.link.is_some())
-            .filter_map(|(p, st)| st.link.map(|l| (*p, l)))
-            .collect();
-        for (peer, plink) in others {
-            let rep = self.env.policy.build_representation(peer, &auth, &ctx);
-            let commit = pb::StateCommit {
-                meta: Some(convert::meta_to_pb(&meta)),
-                roster: Some(convert::roster_to_pb(&roster)),
-                state: Some(convert::rep_to_pb(&rep)),
-            };
-            self.send_body(cx, plink, Body::StateCommit(commit));
+        let others: Vec<LinkId> = self.peers.values().filter_map(|p| p.link).collect();
+        for plink in others {
             let update = pb::PeerRouteUpdate {
                 route: Some(pb::PeerRoute {
                     peer_id: candidate.as_bytes().to_vec(),
@@ -208,10 +282,17 @@ impl SessionCore {
             };
             self.send_body(cx, plink, Body::PeerRouteUpdate(update));
         }
+        self.bind_link(cx, link, candidate);
 
         // The new member: everything it needs to be a full participant.
+        let Some(s) = self.session.as_ref() else {
+            return false;
+        };
+        let host = s.host;
+        let auth = s.auth_state.clone().unwrap_or_default();
         let rep = self.env.policy.build_representation(candidate, &auth, &ctx);
-        let routes: Vec<pb::PeerRoute> = roster
+        let routes: Vec<pb::PeerRoute> = s
+            .roster
             .active()
             .filter(|m| m.peer_id != candidate)
             .filter_map(|m| {
@@ -231,21 +312,18 @@ impl SessionCore {
         let accept = pb::JoinAccept {
             assigned_join_order: join_order.get(),
             reconnect_secret: secret.expose().to_vec(),
-            roster: Some(convert::roster_to_pb(&roster)),
-            commits: self
-                .session
-                .as_ref()
-                .map(|s| s.chain.metas().iter().map(convert::meta_to_pb).collect())
-                .unwrap_or_default(),
+            roster: Some(convert::roster_to_pb(&s.roster)),
+            commits: s.chain.metas().iter().map(convert::meta_to_pb).collect(),
             head_state: Some(convert::rep_to_pb(&rep)),
             current_host_peer_id: host.as_bytes().to_vec(),
             routes,
+            max_players: s.max_players,
+            requires_capability: s.join_policy == JoinPolicy::RequireCapability,
+            joinable: s.joinable,
         };
         self.send_body(cx, link, Body::JoinAccept(accept));
 
-        // Local effects.
-        let _ = session_id;
-        self.state = SessionState::ConnectedHost;
+        let _ = meta;
         cx.event(SessionEvent::PeerJoined {
             peer_id: candidate,
             join_order,
@@ -253,7 +331,7 @@ impl SessionCore {
         self.announce_head(cx);
         self.refresh_advertisement(cx);
         self.retry_pending_mesh(cx);
-        let _ = PeerConnectivity::Connected;
+        true
     }
 
     pub(super) fn on_state_ack(&mut self, cx: &mut Cx<'_>, link: LinkId, a: pb::StateAck) {
@@ -261,8 +339,10 @@ impl SessionCore {
         let Some(s) = self.session.as_mut() else {
             return;
         };
-        let bound = self.links.get(&link).and_then(|l| l.bound);
-        if bound.is_none() || !s.roster.is_active(bound.unwrap_or(s.host)) {
+        let Some(peer) = self.links.get(&link).and_then(|l| l.bound) else {
+            return;
+        };
+        if !s.roster.is_active(peer) {
             return;
         }
         let ci = crate::ids::CommitIndex::new(head.commit_index);
@@ -270,13 +350,62 @@ impl SessionCore {
             .chain
             .get(ci)
             .is_some_and(|m| m.commit_hash.as_bytes()[..] == head.commit_hash[..]);
-        if matches {
-            s.chain.mark_acked(ci);
-        } else {
-            cx.diag(Diagnostic::InvalidCommit {
+        if !matches {
+            return cx.diag(Diagnostic::InvalidCommit {
                 link,
                 detail: "ack for a commit we do not have".into(),
             });
         }
+        s.chain.mark_acked(ci);
+        if let Some(p) = self.peers.get_mut(&peer)
+            && p.acked.is_none_or(|a| ci > a)
+        {
+            p.acked = Some(ci);
+        }
+    }
+
+    // ---- invites ----
+
+    pub(super) fn create_invite(&mut self, cx: &mut Cx<'_>, opts: InviteOptions) {
+        if !self.require_host(cx) {
+            return;
+        }
+        let now = self.now;
+        let route = self.env.local_route.clone();
+        let profile = self.client.play_profile;
+        let Some(s) = self.session.as_mut() else {
+            return;
+        };
+        let (id, capability) = s.invites.create(&mut *self.env.rng, s.id, now, opts);
+        let host_meta = s
+            .roster
+            .get(s.host)
+            .map(|m| m.display_metadata.clone())
+            .unwrap_or_default();
+        let inv = invite::build_invite(
+            s.id,
+            s.app_id.clone(),
+            route,
+            id,
+            capability,
+            host_meta,
+            profile,
+        );
+        cx.event(SessionEvent::InviteCreated(inv));
+    }
+
+    pub(super) fn revoke_invite(&mut self, cx: &mut Cx<'_>, id: InviteId) {
+        if !self.require_host(cx) {
+            return;
+        }
+        let found = self.session.as_mut().is_some_and(|s| s.invites.revoke(id));
+        if !found {
+            self.reject_command(cx, CommandError::UnknownInvite);
+        }
+    }
+
+    /// Successful joins through invite `id`, on the host that issued it.
+    pub fn invite_uses(&self, id: InviteId) -> Option<u32> {
+        self.session.as_ref()?.invites.uses(id)
     }
 }

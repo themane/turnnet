@@ -114,7 +114,7 @@ fn app_id_is_a_version_gate() {
 }
 
 #[test]
-fn capability_required_sessions_refuse_until_invites_exist() {
+fn capability_required_sessions_refuse_joins_without_an_invite() {
     let mut w = SimWorld::new(4);
     let mut opts = host_opts(4);
     opts.join_policy = JoinPolicy::RequireCapability;
