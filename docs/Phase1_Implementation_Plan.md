@@ -1,7 +1,7 @@
 ---
 document: turnnet_v2_phase1_implementation_plan
 version: 1.0
-status: draft_for_approval
+status: approved
 date: 2026-10-02
 working_name: TurnNet
 derived_from:
@@ -78,7 +78,7 @@ Derived design choices (no question needed, listed so reviewers can see them):
 | C-18 | Non-host reconnect target | A non-host that receives `RECONNECT_HELLO` answers `RECONNECT_REJECT{NOT_AUTHORITY}` with the current host's `peer_id`, term and route. The reconnecting peer then dials the host. |
 | C-19 | Envelope body | The protobuf `oneof body` replaces the conceptual `message_type` + `payload` pair. An unset or unknown `oneof` is treated as an unknown message type. |
 
-**Doc sync (DOC-003):** on approval, C-6, C-7, C-11, C-13, C-14 and C-16 will be added to the V2 Decisions file as `HM-011`, `REC-006`, and so on, in the first implementation change.
+**Doc sync (DOC-003):** these clarifications are recorded in V2 Decisions §24 (PROTO-007/008, ARCH-010, JOIN-001, REL-005, HM-011/012, ACT-005/006, STATE-009, PRIV-008, REC-006, INV-007).
 
 ---
 
@@ -302,7 +302,8 @@ Transport callbacks only produce `Input`s. The game adapter is invoked solely fr
 | `max_join_retries` | 3 |
 | `stale_action_policy` | `Reject` (C-8) |
 | `join_policy` | `Open` \| `RequireCapability` |
-| `max_control_frame` | 64 KiB (library hard limit, not app-raisable) |
+| `max_frame_bytes` | 1 MiB + 64 KiB default; hard cap 16 MiB + 64 KiB (state travels inline in Phase 1) |
+| `max_control_message_bytes` | 64 KiB (library hard limit, not app-raisable); applies to messages that do not carry state |
 | `max_state_payload` | 1 MiB default, hard max 16 MiB |
 | `max_action_payload` | 64 KiB default |
 | `max_pending_outbound_bytes` | 4 MiB per link |
@@ -315,7 +316,7 @@ Transport callbacks only produce `Input`s. The game adapter is invoked solely fr
 
 ### 5.1 Framing
 
-`u32` big-endian length followed by the encoded `Envelope`. Validation checks the length against `max_control_frame` **before** allocating. A zero or oversized length closes the link with `ERROR{FRAME_TOO_LARGE|MALFORMED}`.
+`u32` big-endian length followed by the encoded `Envelope`. Validation checks the length against `max_frame_bytes` **before** allocating. After decoding, messages that do not carry state are also checked against `max_control_message_bytes`. A zero or oversized length closes the link with `ERROR{FRAME_TOO_LARGE|MALFORMED}`.
 
 ### 5.2 Envelope
 
@@ -386,18 +387,18 @@ Every rejection emits a categorized diagnostic. None of them mutates state.
 
 ## 6. Hash and canonical encoding (`hash/`)
 
-All hashes use `blake3::Hasher::new_derive_key(CTX)`. Integers are fixed-width big-endian. An `Option<T>` is encoded as `0x00`, or `0x01` followed by T. Variable-length bytes are encoded as a `u32` length followed by the bytes.
+All hashes use `blake3::Hasher::new_derive_key(CTX)`. Integers are fixed-width big-endian. An `Option<T>` is encoded as `0x00`, or `0x01` followed by T. Variable-length bytes are encoded as a `u64` length followed by the bytes, and lists as a `u32` count. `docs/protocol.md` §4 is the normative version of this table.
 
 | Hash | Context string | Input |
 |---|---|---|
 | `logical_state_hash` | `"turnnet v2 logical_state"` | `len‖state_bytes` |
 | `representation_hash` | `"turnnet v2 representation"` | `kind:u8 ‖ len‖public ‖ opt(len‖private) ‖ opt(len‖recovery)` |
-| `roster_hash` | `"turnnet v2 roster"` | `count:u8`, then per member sorted by `join_order`: `peer_id ‖ join_order:u32 ‖ status:u8 ‖ admission_ci:u64 ‖ reconnect_verifier ‖ len‖display_metadata` |
-| `migration_eligibility_digest` | `"turnnet v2 eligibility"` | `policy_id:u32 ‖ count:u8 ‖ sorted peer_ids` |
+| `roster_hash` | `"turnnet v2 roster"` | `count:u32`, then per member sorted by `join_order`: `peer_id ‖ join_order:u32 ‖ status:u8 ‖ admission_ci:u64 ‖ reconnect_verifier ‖ len‖display_metadata` |
+| `migration_eligibility_digest` | `"turnnet v2 eligibility"` | `policy_id:u32 ‖ count:u32 ‖ sorted peer_ids` |
 | `reconnect_verifier` | `"turnnet v2 reconnect"` | `session_id ‖ peer_id ‖ secret` |
 | `commit_hash` | `"turnnet v2 commit"` | `session_id ‖ term ‖ commit_index ‖ previous_commit_hash ‖ kind:u8 ‖ state_version ‖ membership_epoch ‖ host_peer_id ‖ roster_hash ‖ logical_state_hash ‖ next_join_order:u32 ‖ migration_eligibility_digest ‖ opt(policy_metadata_digest) ‖ opt(committed_action_id) ‖ opt(affected_peer_id)` |
 
-Golden-vector tests will pin these encodings. `docs/protocol.md` will restate them as normative.
+Golden-vector tests pin these encodings, and layout tests rebuild each byte layout by hand to check the encoder independently. `CommitMeta` also carries `policy_id` so peers can recompute the eligibility digest.
 
 ---
 
@@ -591,6 +592,7 @@ Extra tests:
 - the invariant checker never fires across the seed sweep;
 - `cargo clippy -D warnings` is clean;
 - `docs/protocol.md`, `state_commit_model.md`, `host_migration.md` and `recovery.md` are written;
+- `docs/Game_Integration_Guide.md` matches the implemented session API, with *planned* markers removed for shipped features;
 - the V2 Decisions file is updated with the C-items (DOC-003).
 
 ---
@@ -599,14 +601,52 @@ Extra tests:
 
 | M | Content | Exit check |
 |---|---|---|
-| M1 | Workspace, ids, hash encoders + golden vectors, proto + codegen, frame codec | codec/hash unit tests |
-| M2 | CommitChain, roster, `reconcile()` (pure, unit-tested exhaustively) | chain/reconcile tests |
-| M3 | SessionCore skeleton, sim crate, create/discover/join, mesh, heartbeats | tests 1–2, every count from 2 to 8 |
-| M4 | Actions, dedupe, commits, ACK, sync, leave/remove, joinable, invites | tests 4–6, 9–11, 31 |
+| M1 ✅ | Workspace, ids, hash encoders + golden vectors, proto + codegen, frame codec | codec/hash unit tests |
+| M2 ✅ | CommitChain, roster, `reconcile()` (pure, unit-tested exhaustively) | chain/reconcile tests |
+| M3 ✅ | SessionCore skeleton, sim crate, create/discover/join, mesh, heartbeats | tests 1–2, every count from 2 to 8 |
+| M4 ✅ | Actions, dedupe, commits, ACK, sync, leave/remove, joinable, invites | tests 4–6, 9–11, 31 |
 | M5 | Visibility policy, eligibility, hidden-state fixture | tests 28–30 |
 | M6 | Election, barrier, transfer, conflict fencing, orphan tail | tests 3, 7, 12–23, 32 |
 | M7 | Reconnect auth, route rebinding, recovery blob, lifecycle | tests 8, 24–27 |
 | M8 | Seed sweep, invariant checker, docs, Decisions update | definition of done |
+
+### M3 as built: deviations from this plan
+
+| Plan | As built | Why |
+|---|---|---|
+| `create(opts, env) -> (Self, Vec<Output>)` | `create(opts, env, now, game) -> Result<..., CreateError>` | The initial commit must reach the adapter, needs a start time, and options can be invalid. |
+| `new_idle(env)` | `new_idle(ClientOptions, env, now) -> Result` | A joiner needs its `app_id` and display metadata. |
+| `Env { rng, policy, config }` | adds `local_route` | The core needs to tell peers how to dial it. |
+| `LinkUp { link, observed_identity, inbound }` | adds `connect: Option<ConnectId>`; new `ConnectFailed` input | Correlates a dial with its purpose and reports dial failure. |
+| `Frame { link, bytes }` is one frame | Any chunking; the core reassembles | Matches how QUIC streams deliver bytes. |
+| `Output` has no discovery control | adds `Output::Discover(Option<DiscoveryFilter>)` | The platform must be told to start and stop scanning. |
+| `StateReplicationPolicy` as in §4.4 | adds `representation_kind()` and a default `build_representation()` | The representation kind and hash are derived in one place. |
+| `CommitMeta` without `policy_id` | adds `policy_id` | Needed to verify `migration_eligibility_digest`. |
+| `JoinRequest` without `app_id` | adds `app_id`, `JOIN_REJECT_REASON_APP_MISMATCH` | Host-side version gate. |
+| Tests in `core/tests/` | `sim/tests/` | `turnnet-sim` depends on the core; a dev-dependency cycle would give two copies of the core crate. |
+| Sim: loss, duplication, reorder, bandwidth | latency + jitter (links stay in order), partition, heal, kill, one-way blackhole, raw hostile endpoint | The rest lands with the milestones that need it (M4 for duplicates and loss). |
+
+Connectivity states in M3 are `Connected`, `Degraded` (silent for `peer_suspect_after`) and `Unreachable` (link down). `Reconnecting` and redialing arrive with M7.
+
+### M4 as built: deviations from this plan
+
+| Plan | As built | Why |
+|---|---|---|
+| `SubmitAction { payload: Bytes, .. }` | `payload: Vec<u8>` | Matches the other payload fields of the API. |
+| Result is a commit with a matching `committed_action_id`, or `ActionRejected` | adds `ActionSubmitted { action_id }` and `ActionCommitted { action_id, commit_index }` events on the submitting device | The app learns the generated `action_id` and gets exactly one result per submit without scanning commits. |
+| Stale context checks the expected values | only `expected_term` and `expected_state_version`; `expected_commit_index` is informational | A join or leave between a move and its commit should not invalidate the move. |
+| Duplicate `action_id`: sync response or re-sent meta | `STATE_SYNC_RESPONSE` from the sender's `envelope.commit_index + 1`; nothing if it is up to date | One mechanism for every catch-up. |
+| Gap triggers sync | gap **or** a host heartbeat showing a higher head; one request outstanding, forgotten after `action_response_timeout` | A member that missed the last commit sees no later commit to reveal the gap. |
+| `StateCommitted` for every commit | after a sync, only the synced head is shown to the adapter and raised as `StateCommitted`; skipped commits get none | Followers keep only the head state (C-10). Pending actions in skipped commits still resolve. |
+| `JoinAccept` as in §5.2 | adds `max_players`, `requires_capability`, `joinable` | A joiner by invite never saw an advertisement. |
+| `TurnNetInvite` (transport-neutral) | protobuf `TurnNetInvite` with `encode`/`decode`; `InviteCreated` event; `InviteOptions { ttl_ms, max_uses }`, expiry on the host's clock; `invite_uses()` query | The app needs bytes to share; `now` is the driver's clock, not wall time. |
+| Join capability store | host keeps `BLAKE3("turnnet v2 join_capability", session_id ‖ capability)` per invite | No bearer material at rest on the host. |
+| Host `Leave` transfers authority | a host alone ends its session; a host with members is refused (`CommandError::Unsupported`) until M6 | Transfer belongs with election (M6). |
+| `Leave` | the client enters `Leaving`, sends `PEER_LEFT`, and ends on its `MEMBER_LEAVE` commit or after `action_response_timeout` | A lost answer must not leave the client stuck. |
+| `End(EndReason)` in M4's command set | not yet; M6 | `SESSION_END` and `SessionEnded` reasons other than `Left`/`Removed` come with lifecycle work. |
+| `ActionOutcome::Accepted.event` | not delivered yet | It needs a field on `StateCommit` and a decision on sync; revisit with M5. |
+| Sim faults: loss, duplication, reorder, bandwidth | per-direction frame loss and duplication (`Faults`), a delivery trace recorder, `Rules::{Counter, Alternating, RejectAll}` | Reordering is outside the `PeerLink` contract; bandwidth is not needed yet. |
+| Test 10 "client reconnects and syncs" | covered as a member that missed commits on a live link (blackhole, frame loss); redial after a lost link is M7 | Reconnect authentication and route rebinding are M7. |
 
 ---
 
@@ -616,4 +656,6 @@ Extra tests:
 - **Canonical encodings** (§6) must be frozen before the first cross-platform interop release. After that, changing them needs a protocol minor/major decision.
 - **Full chain retention (C-10)** grows linearly with the number of turns. This is fine for casual sessions (~250 B per commit). Revisit if a game exceeds ~10⁵ commits, and any compaction must satisfy ACT-004.
 - **Invites are host-local (C-16).** If apps need invites to survive migration, Phase 4 can replicate invite verifiers in policy metadata.
+- **A member whose link drops stays disconnected until M7.** M4 syncs a member that missed commits while its links stayed up, but nothing redials a lost link yet.
+- **Join retries use the same candidate `peer_id`.** If a `JOIN_ACCEPT` is lost after the host committed, the retry is refused with `PEER_ID_CONFLICT` and the host holds a member that never arrived. M7 reconnect (`RECONNECT_HELLO` with the secret) is the recovery path; until then the host would have to `remove_peer` it.
 - **Reconnect secret over the sim transport** is fine in Phase 1. Real transports must be encrypted (Iroh is; Nearby/Wi-Fi Aware must use secure modes, per §50.2).

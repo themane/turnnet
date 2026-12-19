@@ -1,0 +1,254 @@
+//! Events, diagnostics and rejection reasons surfaced to the app.
+
+use thiserror::Error;
+
+use super::{LinkId, SessionState};
+use crate::commit::CommitKind;
+use crate::ids::{
+    ActionId, CommitIndex, JoinOrder, MembershipEpoch, PeerId, SessionId, StateVersion,
+};
+use crate::invite::TurnNetInvite;
+use crate::routes::RouteDescriptor;
+
+/// Per-peer connectivity. Never touches membership (Spec §20).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum PeerConnectivity {
+    Connected,
+    /// No frames for `peer_suspect_after`.
+    Degraded,
+    /// The link is down and has not been re-established (redial arrives in M7).
+    Unreachable,
+}
+
+/// Why a join did not complete.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Error)]
+pub enum JoinRejectReason {
+    #[error("session is not accepting new players")]
+    NotJoinable,
+    #[error("session is full")]
+    SessionFull,
+    #[error("a join capability is required")]
+    CapabilityRequired,
+    #[error("join capability is invalid")]
+    CapabilityInvalid,
+    #[error("join capability expired")]
+    CapabilityExpired,
+    #[error("peer id is already in use")]
+    PeerIdConflict,
+    #[error("the contacted peer is not the session host")]
+    NotAuthority,
+    #[error("session has ended")]
+    SessionEnded,
+    #[error("app_id does not match the session")]
+    AppMismatch,
+    #[error("protocol version not supported")]
+    ProtocolMismatch,
+    #[error("host did not answer in time")]
+    Timeout,
+    #[error("host could not be reached")]
+    Unreachable,
+    #[error("host sent an invalid response")]
+    InvalidResponse,
+}
+
+/// Why an action was not committed.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Error)]
+pub enum ActionRejectReason {
+    /// The game adapter refused it; `code` is the adapter's reason code. `0`
+    /// means the core refused the adapter's result (for example an oversized state).
+    #[error("rejected by the game rules (code {code})")]
+    GameRules { code: u32 },
+    /// `expected_state_version` or `expected_term` no longer matches (C-8).
+    #[error("the state changed since the action was made")]
+    StaleContext,
+    #[error("the receiver is not the host")]
+    NotAuthority,
+    #[error("the sender is not an active member")]
+    NotAMember,
+    #[error("action payload exceeds max_action_payload")]
+    PayloadTooLarge,
+    #[error("the session is paused")]
+    SessionPaused,
+    /// This device left the session or it ended before a result arrived.
+    #[error("the session ended before the action resolved")]
+    SessionEnded,
+}
+
+/// Why a member is no longer in the roster.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum LeaveReason {
+    Voluntary,
+    /// The host removed it (`Command::RemovePeer`).
+    Removed,
+}
+
+/// Why this device's session ended.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum SessionEndReason {
+    /// This device left (`Command::Leave`).
+    Left,
+    /// The host removed this device.
+    Removed,
+}
+
+/// A session found by discovery, sanitized by the host.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct DiscoveredSession {
+    pub session_id: SessionId,
+    pub route: RouteDescriptor,
+    pub app_id: Vec<u8>,
+    pub player_count: u32,
+    pub max_players: u32,
+    pub joinable: bool,
+    pub requires_capability: bool,
+    pub host_display_metadata: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum SessionEvent {
+    /// New, or changed, advertisement of a reachable session.
+    SessionDiscovered(DiscoveredSession),
+    SessionLost {
+        session_id: SessionId,
+    },
+    /// This device was admitted.
+    SessionJoined {
+        session_id: SessionId,
+        peer_id: PeerId,
+        join_order: JoinOrder,
+        host: PeerId,
+    },
+    JoinRejected {
+        reason: JoinRejectReason,
+    },
+    PeerJoined {
+        peer_id: PeerId,
+        join_order: JoinOrder,
+    },
+    PeerConnectionChanged {
+        peer_id: PeerId,
+        connectivity: PeerConnectivity,
+    },
+    /// A member left or was removed. Not raised for this device itself; see `SessionEnded`.
+    PeerLeft {
+        peer_id: PeerId,
+        reason: LeaveReason,
+    },
+    /// A commit became the head. The state itself goes to `GameAdapter::on_state_committed`.
+    StateCommitted {
+        commit_index: CommitIndex,
+        state_version: StateVersion,
+        membership_epoch: MembershipEpoch,
+        kind: CommitKind,
+    },
+    /// `SubmitAction` was accepted for delivery. Exactly one `ActionCommitted`
+    /// or `ActionRejected` with the same id follows.
+    ActionSubmitted {
+        action_id: ActionId,
+    },
+    /// This device's action is in the commit chain at `commit_index`.
+    ActionCommitted {
+        action_id: ActionId,
+        commit_index: CommitIndex,
+    },
+    ActionRejected {
+        action_id: ActionId,
+        reason: ActionRejectReason,
+    },
+    /// Host only: an invite to share. It is bearer material.
+    InviteCreated(TurnNetInvite),
+    /// This device is no longer in the session. Terminal.
+    SessionEnded {
+        reason: SessionEndReason,
+    },
+}
+
+/// Why a command was ignored.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Error)]
+pub enum CommandError {
+    #[error("only the host can do this")]
+    NotHost,
+    #[error("not allowed in state {0:?}")]
+    WrongState(SessionState),
+    #[error("no active member with that peer id")]
+    UnknownPeer,
+    #[error("no invite with that id")]
+    UnknownInvite,
+    #[error("an action with that id is already pending")]
+    ActionPending,
+    #[error("not supported yet: {0}")]
+    Unsupported(&'static str),
+}
+
+/// Developer-facing observations. None of them changes state.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Diagnostic {
+    CommandRejected(CommandError),
+    /// A frame failed framing or stateless validation.
+    MalformedFrame {
+        link: LinkId,
+        detail: String,
+    },
+    /// A message arrived that the link's stage or our state does not allow.
+    UnexpectedMessage {
+        link: LinkId,
+        detail: &'static str,
+    },
+    HelloIdentityMismatch {
+        link: LinkId,
+    },
+    ProtocolMismatch {
+        link: LinkId,
+        remote_major: u32,
+    },
+    WrongSession {
+        link: LinkId,
+    },
+    SenderMismatch {
+        link: LinkId,
+    },
+    /// A message from a term below ours.
+    StaleTerm {
+        link: LinkId,
+        remote_term: u64,
+        local_term: u64,
+    },
+    DuplicateMessage {
+        link: LinkId,
+    },
+    /// A commit or response failed verification.
+    InvalidCommit {
+        link: LinkId,
+        detail: String,
+    },
+    /// The host could not build a commit (counter overflow or a chain rule).
+    HostCommitFailed {
+        detail: String,
+    },
+    /// A state sync response could not be adopted.
+    SyncFailed {
+        link: LinkId,
+        detail: String,
+    },
+    /// An action the host accepted produced a state above `max_state_payload`.
+    GameStateTooLarge {
+        size: usize,
+    },
+    /// A commit skipped ahead of our head; a state sync follows.
+    CommitGap {
+        have: CommitIndex,
+        got: CommitIndex,
+    },
+    MeshAuthFailed {
+        link: LinkId,
+    },
+    /// The driver reported an id or link the core does not know.
+    UnknownLink {
+        link: LinkId,
+    },
+    UnknownConnect,
+    ConnectFailed {
+        purpose: &'static str,
+    },
+    ClockWentBackwards,
+}

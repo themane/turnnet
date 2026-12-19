@@ -1,0 +1,768 @@
+//! The simulated world: virtual clock, links, discovery and faults.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use bytes::Bytes;
+use rand_chacha::ChaCha8Rng;
+use rand_core::{RngCore, SeedableRng};
+use turnnet_core::config::{ClientOptions, CreateSessionOptions, SessionConfig};
+use turnnet_core::ids::Hash32;
+use turnnet_core::protocol::{FRAME_HEADER_LEN, FrameLimits, MessageType, decode_envelope};
+use turnnet_core::routes::{RouteDescriptor, TransportIdentity, TransportKind};
+use turnnet_core::session::{
+    Command, ConnectRequest, DiscoveryEvent, Env, Input, LinkDownReason, LinkId, Millis, Output,
+    SessionAdvertisement, SessionCore,
+};
+use turnnet_core::visibility::TrustedFullReplication;
+
+use crate::fixtures::{RecordingGame, Rules};
+use crate::invariants::{self, Watermark};
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct NodeId(pub u32);
+
+/// Stand-in for a hostile endpoint with no session core behind it.
+pub const RAW: NodeId = NodeId(u32::MAX);
+
+#[derive(Debug)]
+pub struct SimNode {
+    pub id: NodeId,
+    pub core: SessionCore,
+    pub game: RecordingGame,
+    pub diagnostics: Vec<turnnet_core::session::Diagnostic>,
+    pub alive: bool,
+    pub(crate) watermark: Watermark,
+    wake: Option<Millis>,
+}
+
+/// Adversarial frame faults on one direction (plan §8). Probabilities are per
+/// mille. They apply to frames only; links still come up and go down cleanly.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Faults {
+    /// Frames that silently vanish.
+    pub drop_per_mille: u32,
+    /// Frames delivered twice, back to back.
+    pub duplicate_per_mille: u32,
+}
+
+impl Faults {
+    pub const fn is_none(&self) -> bool {
+        self.drop_per_mille == 0 && self.duplicate_per_mille == 0
+    }
+}
+
+/// One envelope a node received, recorded by the trace recorder (plan §8).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Delivered {
+    pub from: NodeId,
+    pub at: Millis,
+    pub kind: MessageType,
+    pub message_id: Vec<u8>,
+    pub action_id: Option<Vec<u8>>,
+}
+
+/// One end of a simulated connection.
+#[derive(Clone, Copy, Debug)]
+struct End {
+    remote: (NodeId, LinkId),
+}
+
+#[derive(Debug)]
+enum Ev {
+    Deliver { node: NodeId, input: Input },
+    Wake { node: NodeId },
+}
+
+#[derive(Debug)]
+pub struct SimWorld {
+    seed: u64,
+    now: Millis,
+    rng: ChaCha8Rng,
+    seq: u64,
+    queue: BTreeMap<(Millis, u64), Ev>,
+    nodes: Vec<SimNode>,
+    next_link: u64,
+    ends: BTreeMap<(NodeId, LinkId), End>,
+    /// Latest scheduled delivery per directed link, to keep links in order.
+    last_delivery: BTreeMap<(NodeId, LinkId), Millis>,
+    ads: BTreeMap<NodeId, SessionAdvertisement>,
+    scanning: BTreeSet<NodeId>,
+    group: BTreeMap<NodeId, u32>,
+    /// Directed pairs whose frames vanish silently.
+    blackholed: BTreeSet<(NodeId, NodeId)>,
+    /// Frame faults per directed pair, then for every pair.
+    faults: BTreeMap<(NodeId, NodeId), Faults>,
+    default_faults: Faults,
+    /// Rules new nodes play.
+    default_rules: Rules,
+    frames_dropped: u64,
+    frames_duplicated: u64,
+    /// Envelopes each node received, in delivery order.
+    delivered: BTreeMap<NodeId, Vec<Delivered>>,
+    base_latency_ms: u64,
+    jitter_ms: u64,
+    trace: blake3::Hasher,
+    steps: u64,
+    /// Bytes the core sent to raw endpoints, by raw link id.
+    raw_inbox: BTreeMap<LinkId, Vec<u8>>,
+    raw_closed: BTreeSet<LinkId>,
+}
+
+fn identity(id: NodeId) -> TransportIdentity {
+    TransportIdentity(id.0.to_be_bytes().to_vec())
+}
+
+fn route_of(id: NodeId) -> RouteDescriptor {
+    RouteDescriptor {
+        transport_kind: TransportKind::Simulated,
+        transport_identity: identity(id),
+        address_data: Vec::new(),
+    }
+}
+
+fn node_of(route: &RouteDescriptor) -> Option<NodeId> {
+    let b: [u8; 4] = route.transport_identity.0.as_slice().try_into().ok()?;
+    Some(NodeId(u32::from_be_bytes(b)))
+}
+
+impl SimWorld {
+    pub fn new(seed: u64) -> Self {
+        Self {
+            seed,
+            now: Millis(0),
+            rng: ChaCha8Rng::seed_from_u64(seed),
+            seq: 0,
+            queue: BTreeMap::new(),
+            nodes: Vec::new(),
+            next_link: 1,
+            ends: BTreeMap::new(),
+            last_delivery: BTreeMap::new(),
+            ads: BTreeMap::new(),
+            scanning: BTreeSet::new(),
+            group: BTreeMap::new(),
+            blackholed: BTreeSet::new(),
+            faults: BTreeMap::new(),
+            default_faults: Faults::default(),
+            default_rules: Rules::default(),
+            frames_dropped: 0,
+            frames_duplicated: 0,
+            delivered: BTreeMap::new(),
+            base_latency_ms: 20,
+            jitter_ms: 10,
+            trace: blake3::Hasher::new(),
+            steps: 0,
+            raw_inbox: BTreeMap::new(),
+            raw_closed: BTreeSet::new(),
+        }
+    }
+
+    /// One-way delay is `base + uniform(0..=jitter)`; links stay in order.
+    pub fn set_latency(&mut self, base_ms: u64, jitter_ms: u64) {
+        self.base_latency_ms = base_ms;
+        self.jitter_ms = jitter_ms;
+    }
+
+    pub fn now(&self) -> Millis {
+        self.now
+    }
+
+    pub fn node(&self, id: NodeId) -> &SimNode {
+        &self.nodes[id.0 as usize]
+    }
+
+    pub fn nodes(&self) -> &[SimNode] {
+        &self.nodes
+    }
+
+    /// Digest of everything delivered and sent so far. Equal seeds and scripts give equal digests.
+    pub fn trace_digest(&self) -> Hash32 {
+        Hash32::from_bytes(*self.trace.clone().finalize().as_bytes())
+    }
+
+    fn make_env(&self, id: NodeId, config: SessionConfig) -> Env {
+        let node_seed = self.seed ^ (u64::from(id.0) + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        Env {
+            rng: Box::new(ChaCha8Rng::seed_from_u64(node_seed)),
+            policy: Box::new(TrustedFullReplication),
+            config,
+            local_route: route_of(id),
+        }
+    }
+
+    pub fn add_host(&mut self, opts: CreateSessionOptions) -> NodeId {
+        self.add_host_with(opts, SessionConfig::default())
+    }
+
+    pub fn add_host_with(&mut self, opts: CreateSessionOptions, config: SessionConfig) -> NodeId {
+        let id = NodeId(self.nodes.len() as u32);
+        let env = self.make_env(id, config);
+        let mut game = RecordingGame::with_rules(self.default_rules);
+        let (core, outputs) =
+            SessionCore::create(opts, env, self.now, &mut game).expect("valid session options");
+        self.nodes.push(SimNode {
+            id,
+            core,
+            game,
+            diagnostics: Vec::new(),
+            alive: true,
+            watermark: Watermark::default(),
+            wake: None,
+        });
+        self.execute(id, outputs);
+        id
+    }
+
+    pub fn add_client(&mut self, opts: ClientOptions) -> NodeId {
+        self.add_client_with(opts, SessionConfig::default())
+    }
+
+    pub fn add_client_with(&mut self, opts: ClientOptions, config: SessionConfig) -> NodeId {
+        let id = NodeId(self.nodes.len() as u32);
+        let env = self.make_env(id, config);
+        let core = SessionCore::new_idle(opts, env, self.now).expect("valid client options");
+        self.nodes.push(SimNode {
+            id,
+            core,
+            game: RecordingGame::with_rules(self.default_rules),
+            diagnostics: Vec::new(),
+            alive: true,
+            watermark: Watermark::default(),
+            wake: None,
+        });
+        id
+    }
+
+    /// Rules that nodes added from now on play.
+    pub fn set_default_rules(&mut self, rules: Rules) {
+        self.default_rules = rules;
+    }
+
+    pub fn set_rules(&mut self, node: NodeId, rules: Rules) {
+        self.nodes[node.0 as usize].game.rules = rules;
+    }
+
+    /// Issues an app command to a node now.
+    pub fn command(&mut self, node: NodeId, command: Command) {
+        self.deliver(node, Input::Command(command));
+    }
+
+    // ---- scheduling ----
+
+    fn latency(&mut self) -> u64 {
+        let j = if self.jitter_ms == 0 {
+            0
+        } else {
+            self.rng.next_u64() % (self.jitter_ms + 1)
+        };
+        self.base_latency_ms + j
+    }
+
+    fn schedule(&mut self, at: Millis, ev: Ev) {
+        self.seq += 1;
+        self.queue.insert((at, self.seq), ev);
+    }
+
+    /// Schedules `input` for `to`'s link, never earlier than anything already
+    /// queued for that link.
+    fn schedule_on_link(&mut self, node: NodeId, link: LinkId, input: Input) {
+        let l = self.latency();
+        let earliest = self.now.saturating_add(l);
+        let at = self
+            .last_delivery
+            .get(&(node, link))
+            .map_or(earliest, |last| earliest.max(*last));
+        self.last_delivery.insert((node, link), at);
+        self.schedule(at, Ev::Deliver { node, input });
+    }
+
+    fn schedule_free(&mut self, node: NodeId, input: Input) {
+        let l = self.latency();
+        let at = self.now.saturating_add(l);
+        self.schedule(at, Ev::Deliver { node, input });
+    }
+
+    fn reachable(&self, a: NodeId, b: NodeId) -> bool {
+        self.group.get(&a) == self.group.get(&b)
+    }
+
+    // ---- faults ----
+
+    /// Splits the network. Nodes in different groups cannot talk; existing
+    /// links across groups are severed.
+    pub fn partition(&mut self, groups: &[&[NodeId]]) {
+        self.group.clear();
+        for (i, g) in groups.iter().enumerate() {
+            for n in *g {
+                self.group.insert(*n, i as u32 + 1);
+            }
+        }
+        let crossing: Vec<((NodeId, LinkId), End)> = self
+            .ends
+            .iter()
+            .filter(|((a, _), e)| !self.reachable(*a, e.remote.0))
+            .map(|(k, e)| (*k, *e))
+            .collect();
+        for ((node, link), end) in crossing {
+            self.ends.remove(&(node, link));
+            self.schedule_on_link(
+                node,
+                link,
+                Input::LinkDown {
+                    link,
+                    reason: LinkDownReason::Failed,
+                },
+            );
+            let _ = end;
+        }
+    }
+
+    pub fn heal(&mut self) {
+        self.group.clear();
+    }
+
+    /// Silently drops frames from `from` to `to` (one direction). Links stay up.
+    pub fn blackhole(&mut self, from: NodeId, to: NodeId) {
+        self.blackholed.insert((from, to));
+    }
+
+    pub fn unblackhole(&mut self, from: NodeId, to: NodeId) {
+        self.blackholed.remove(&(from, to));
+    }
+
+    /// Frame faults from `from` to `to`, overriding the default.
+    pub fn set_faults(&mut self, from: NodeId, to: NodeId, faults: Faults) {
+        self.faults.insert((from, to), faults);
+    }
+
+    /// Frame faults for every directed pair without its own setting.
+    pub fn set_default_faults(&mut self, faults: Faults) {
+        self.default_faults = faults;
+    }
+
+    pub fn clear_faults(&mut self) {
+        self.faults.clear();
+        self.default_faults = Faults::default();
+    }
+
+    /// Frames dropped and duplicated by faults so far.
+    pub fn fault_counts(&self) -> (u64, u64) {
+        (self.frames_dropped, self.frames_duplicated)
+    }
+
+    /// Every envelope `node` received so far, duplicates included.
+    pub fn delivered(&self, node: NodeId) -> &[Delivered] {
+        self.delivered.get(&node).map_or(&[], Vec::as_slice)
+    }
+
+    /// Rolls `per_mille` against the world RNG.
+    fn roll(&mut self, per_mille: u32) -> bool {
+        per_mille > 0 && self.rng.next_u64() % 1000 < u64::from(per_mille)
+    }
+
+    /// Open links of `node`, by that node's link id.
+    pub fn links_of(&self, node: NodeId) -> Vec<LinkId> {
+        self.ends
+            .keys()
+            .filter(|(n, _)| *n == node)
+            .map(|(_, l)| *l)
+            .collect()
+    }
+
+    /// Delivers raw bytes to `node` as if they arrived on `link` (for malformed-input tests).
+    pub fn inject(&mut self, node: NodeId, link: LinkId, bytes: Vec<u8>) {
+        self.schedule_on_link(
+            node,
+            link,
+            Input::Frame {
+                link,
+                bytes: Bytes::from(bytes),
+            },
+        );
+    }
+
+    /// Stops a node. Its links drop and it never runs again.
+    pub fn kill(&mut self, node: NodeId) {
+        self.nodes[node.0 as usize].alive = false;
+        let mine: Vec<(NodeId, LinkId)> = self
+            .ends
+            .keys()
+            .filter(|(n, _)| *n == node)
+            .copied()
+            .collect();
+        for key in mine {
+            if let Some(end) = self.ends.remove(&key) {
+                let (rn, rl) = end.remote;
+                if self.ends.remove(&(rn, rl)).is_some() {
+                    self.schedule_on_link(
+                        rn,
+                        rl,
+                        Input::LinkDown {
+                            link: rl,
+                            reason: LinkDownReason::Closed,
+                        },
+                    );
+                }
+            }
+        }
+        self.drop_advertisement(node);
+        self.scanning.remove(&node);
+    }
+
+    // ---- running ----
+
+    /// Processes the next event. Returns `false` when the queue is empty.
+    pub fn step(&mut self) -> bool {
+        let Some((&(at, seq), _)) = self.queue.iter().next() else {
+            return false;
+        };
+        let ev = self.queue.remove(&(at, seq)).expect("just seen");
+        self.now = self.now.max(at);
+        self.steps += 1;
+        match ev {
+            Ev::Deliver { node, input } => self.deliver(node, input),
+            Ev::Wake { node } => self.wake(node),
+        }
+        if let Err(e) = invariants::check(&mut self.nodes) {
+            panic!(
+                "invariant violated at {} (seed {}): {e}",
+                self.now, self.seed
+            );
+        }
+        true
+    }
+
+    /// Runs until virtual time `t`, or until the queue empties (then the clock jumps to `t`).
+    pub fn run_until(&mut self, t: Millis) {
+        while let Some((&(at, _), _)) = self.queue.iter().next() {
+            if at > t {
+                break;
+            }
+            self.step();
+        }
+        self.now = self.now.max(t);
+    }
+
+    pub fn run_for(&mut self, ms: u64) {
+        self.run_until(self.now.saturating_add(ms));
+    }
+
+    /// Runs until `pred` holds, checking after every event. Returns whether it held in time.
+    pub fn run_until_pred(&mut self, max_ms: u64, mut pred: impl FnMut(&SimWorld) -> bool) -> bool {
+        let limit = self.now.saturating_add(max_ms);
+        loop {
+            if pred(self) {
+                return true;
+            }
+            match self.queue.iter().next() {
+                Some((&(at, _), _)) if at <= limit => {
+                    self.step();
+                }
+                _ => {
+                    self.now = self.now.max(limit);
+                    return pred(self);
+                }
+            }
+        }
+    }
+
+    // ---- hostile endpoints ----
+
+    /// Opens a connection from a raw endpoint to `to`. The core sees an inbound
+    /// link. Returns the raw side's link id.
+    pub fn raw_connect(&mut self, to: NodeId) -> LinkId {
+        let a = LinkId(self.next_link);
+        let b = LinkId(self.next_link + 1);
+        self.next_link += 2;
+        self.ends.insert((RAW, a), End { remote: (to, b) });
+        self.ends.insert((to, b), End { remote: (RAW, a) });
+        self.schedule_on_link(
+            to,
+            b,
+            Input::LinkUp {
+                link: b,
+                connect: None,
+                observed_identity: identity(RAW),
+                inbound: true,
+            },
+        );
+        a
+    }
+
+    /// Sends raw bytes from the raw endpoint.
+    pub fn raw_send(&mut self, link: LinkId, bytes: Vec<u8>) {
+        if let Some(end) = self.ends.get(&(RAW, link)).copied() {
+            let (to, rl) = end.remote;
+            self.schedule_on_link(
+                to,
+                rl,
+                Input::Frame {
+                    link: rl,
+                    bytes: Bytes::from(bytes),
+                },
+            );
+        }
+    }
+
+    /// Everything the core has sent to this raw link so far.
+    pub fn raw_received(&self, link: LinkId) -> &[u8] {
+        self.raw_inbox.get(&link).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn raw_is_closed(&self, link: LinkId) -> bool {
+        self.raw_closed.contains(&link)
+    }
+
+    // ---- driver ----
+
+    fn deliver(&mut self, node: NodeId, input: Input) {
+        if node == RAW {
+            match input {
+                Input::Frame { link, bytes } => {
+                    self.raw_inbox
+                        .entry(link)
+                        .or_default()
+                        .extend_from_slice(&bytes);
+                }
+                Input::LinkDown { link, .. } => {
+                    self.ends.remove(&(RAW, link));
+                    self.raw_closed.insert(link);
+                }
+                _ => {}
+            }
+            return;
+        }
+        let n = &mut self.nodes[node.0 as usize];
+        if !n.alive {
+            return;
+        }
+        // A link that no longer exists on this side swallows late deliveries.
+        let link = match &input {
+            Input::Frame { link, .. } | Input::LinkDown { link, .. } => Some(*link),
+            _ => None,
+        };
+        if let Some(l) = link
+            && !self.ends.contains_key(&(node, l))
+            && !matches!(input, Input::LinkDown { .. })
+        {
+            return;
+        }
+        if let Input::LinkDown { link, .. } = &input {
+            self.ends.remove(&(node, *link));
+        }
+        if let Input::Frame { link, bytes } = &input
+            && let Some(from) = self.ends.get(&(node, *link)).map(|e| e.remote.0)
+        {
+            self.record(node, from, bytes);
+        }
+        self.trace.update(&self.now.0.to_be_bytes());
+        self.trace.update(&node.0.to_be_bytes());
+        self.trace.update(format!("{input:?}").as_bytes());
+        let now = self.now;
+        let n = &mut self.nodes[node.0 as usize];
+        let outputs = n.core.handle(now, input, &mut n.game);
+        self.execute(node, outputs);
+    }
+
+    /// Each `Output::Send` is exactly one frame, so one delivery is one envelope.
+    fn record(&mut self, node: NodeId, from: NodeId, frame: &[u8]) {
+        let Some(body) = frame.get(FRAME_HEADER_LEN..) else {
+            return;
+        };
+        let Ok(env) = decode_envelope(body, &FrameLimits::default()) else {
+            return;
+        };
+        let Some(b) = env.body.as_ref() else { return };
+        self.delivered.entry(node).or_default().push(Delivered {
+            from,
+            at: self.now,
+            kind: MessageType::of(b),
+            message_id: env.message_id.clone(),
+            action_id: env.action_id.clone(),
+        });
+    }
+
+    fn wake(&mut self, node: NodeId) {
+        self.nodes[node.0 as usize].wake = None;
+        let due = self.nodes[node.0 as usize]
+            .core
+            .next_deadline()
+            .is_some_and(|d| d <= self.now);
+        if due {
+            self.deliver(node, Input::Tick);
+        } else {
+            self.reschedule(node);
+        }
+    }
+
+    fn reschedule(&mut self, node: NodeId) {
+        let n = &mut self.nodes[node.0 as usize];
+        if !n.alive {
+            return;
+        }
+        let Some(d) = n.core.next_deadline() else {
+            return;
+        };
+        let at = d.max(self.now);
+        if n.wake.is_none_or(|w| w <= self.now || at < w) {
+            n.wake = Some(at);
+            self.schedule(at, Ev::Wake { node });
+        }
+    }
+
+    fn drop_advertisement(&mut self, node: NodeId) {
+        if let Some(ad) = self.ads.remove(&node) {
+            let scanners: Vec<NodeId> = self.scanning.iter().copied().collect();
+            for s in scanners {
+                self.schedule_free(
+                    s,
+                    Input::Discovery(DiscoveryEvent::EndpointLost(ad.route.clone())),
+                );
+            }
+        }
+    }
+
+    fn execute(&mut self, node: NodeId, outputs: Vec<Output>) {
+        for out in outputs {
+            match out {
+                Output::Send { link, frame } => self.send(node, link, frame),
+                Output::Connect(req) => self.connect(node, req),
+                Output::Close { link, .. } => self.close(node, link),
+                Output::Advertise(Some(ad)) => {
+                    self.ads.insert(node, ad.clone());
+                    let scanners: Vec<NodeId> = self
+                        .scanning
+                        .iter()
+                        .copied()
+                        .filter(|s| *s != node)
+                        .collect();
+                    for s in scanners {
+                        if self.reachable(s, node) {
+                            self.schedule_free(
+                                s,
+                                Input::Discovery(DiscoveryEvent::EndpointFound(ad.route.clone())),
+                            );
+                        }
+                    }
+                }
+                Output::Advertise(None) => self.drop_advertisement(node),
+                Output::Discover(Some(_)) => {
+                    self.scanning.insert(node);
+                    let found: Vec<RouteDescriptor> = self
+                        .ads
+                        .iter()
+                        .filter(|(h, _)| **h != node && self.reachable(node, **h))
+                        .map(|(_, ad)| ad.route.clone())
+                        .collect();
+                    for r in found {
+                        self.schedule_free(
+                            node,
+                            Input::Discovery(DiscoveryEvent::EndpointFound(r)),
+                        );
+                    }
+                }
+                Output::Discover(None) => {
+                    self.scanning.remove(&node);
+                }
+                Output::Event(_) => {}
+                Output::Diagnostic(d) => self.nodes[node.0 as usize].diagnostics.push(d),
+            }
+        }
+        self.reschedule(node);
+    }
+
+    fn send(&mut self, node: NodeId, link: LinkId, frame: Bytes) {
+        self.trace.update(&frame);
+        let Some(end) = self.ends.get(&(node, link)).copied() else {
+            return;
+        };
+        let (rn, rl) = end.remote;
+        if !self.ends.contains_key(&(rn, rl)) || self.blackholed.contains(&(node, rn)) {
+            return;
+        }
+        let faults = self
+            .faults
+            .get(&(node, rn))
+            .copied()
+            .unwrap_or(self.default_faults);
+        let copies = if faults.is_none() || rn == RAW {
+            1
+        } else if self.roll(faults.drop_per_mille) {
+            self.frames_dropped += 1;
+            0
+        } else if self.roll(faults.duplicate_per_mille) {
+            self.frames_duplicated += 1;
+            2
+        } else {
+            1
+        };
+        for _ in 0..copies {
+            self.schedule_on_link(
+                rn,
+                rl,
+                Input::Frame {
+                    link: rl,
+                    bytes: frame.clone(),
+                },
+            );
+        }
+    }
+
+    fn close(&mut self, node: NodeId, link: LinkId) {
+        let Some(end) = self.ends.remove(&(node, link)) else {
+            return;
+        };
+        let (rn, rl) = end.remote;
+        if self.ends.contains_key(&(rn, rl)) {
+            // Queued behind any frames already in flight on the same direction.
+            self.schedule_on_link(
+                rn,
+                rl,
+                Input::LinkDown {
+                    link: rl,
+                    reason: LinkDownReason::Closed,
+                },
+            );
+        }
+    }
+
+    fn connect(&mut self, node: NodeId, req: ConnectRequest) {
+        let target = node_of(&req.route).filter(|t| {
+            (t.0 as usize) < self.nodes.len()
+                && self.nodes[t.0 as usize].alive
+                && self.reachable(node, *t)
+        });
+        let Some(target) = target else {
+            return self.schedule_free(node, Input::ConnectFailed { connect: req.id });
+        };
+        let a = LinkId(self.next_link);
+        let b = LinkId(self.next_link + 1);
+        self.next_link += 2;
+        self.ends.insert(
+            (node, a),
+            End {
+                remote: (target, b),
+            },
+        );
+        self.ends.insert((target, b), End { remote: (node, a) });
+        self.schedule_on_link(
+            target,
+            b,
+            Input::LinkUp {
+                link: b,
+                connect: None,
+                observed_identity: identity(node),
+                inbound: true,
+            },
+        );
+        self.schedule_on_link(
+            node,
+            a,
+            Input::LinkUp {
+                link: a,
+                connect: Some(req.id),
+                observed_identity: identity(target),
+                inbound: false,
+            },
+        );
+    }
+}

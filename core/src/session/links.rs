@@ -1,0 +1,406 @@
+//! Link lifecycle, framing, and message dispatch.
+
+use super::core::{Cx, SessionCore};
+use super::dedupe::Dedupe;
+use super::events::Diagnostic;
+use super::types::{CloseReason, ConnectId, ConnectPurpose, LinkId, Millis};
+use crate::ids::{MessageId, PeerId};
+use crate::protocol::{EnvelopeError, FrameDecoder, decode_envelope, pb, pb::envelope::Body};
+use crate::routes::{RouteDescriptor, TransportIdentity, TransportKind};
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub(super) enum DedupeKey {
+    Peer(PeerId),
+    Link(LinkId),
+}
+
+pub(super) struct Link {
+    pub inbound: bool,
+    pub decoder: FrameDecoder,
+    pub observed: TransportIdentity,
+    /// Why we dialed (outbound links only).
+    pub purpose: Option<ConnectPurpose>,
+    pub route: Option<RouteDescriptor>,
+    pub hello_ok: bool,
+    pub bound: Option<PeerId>,
+    /// Unauthenticated links are dropped at this time.
+    pub deadline: Option<Millis>,
+}
+
+impl SessionCore {
+    pub(super) fn on_link_up(
+        &mut self,
+        cx: &mut Cx<'_>,
+        link: LinkId,
+        connect: Option<ConnectId>,
+        observed: TransportIdentity,
+        inbound: bool,
+    ) {
+        if self.links.contains_key(&link) {
+            return cx.diag(Diagnostic::UnknownLink { link });
+        }
+        let (purpose, route) = if inbound {
+            (None, None)
+        } else {
+            match connect.and_then(|c| self.connects.remove(&c)) {
+                Some(req) => (Some(req.purpose), Some(req.route)),
+                None => {
+                    cx.diag(Diagnostic::UnknownConnect);
+                    cx.out.push(super::Output::Close {
+                        link,
+                        reason: CloseReason::Violation,
+                    });
+                    return;
+                }
+            }
+        };
+        if let (Some(r), Some(p)) = (&route, purpose)
+            && r.transport_identity != observed
+        {
+            cx.diag(Diagnostic::HelloIdentityMismatch { link });
+            cx.out.push(super::Output::Close {
+                link,
+                reason: CloseReason::Violation,
+            });
+            self.outbound_failed(cx, p);
+            return;
+        }
+        let cfg = &self.env.config;
+        let deadline = match purpose {
+            Some(ConnectPurpose::Probe) => Some(self.now.saturating_add(cfg.probe_timeout_ms)),
+            Some(ConnectPurpose::Join) => None,
+            Some(ConnectPurpose::Mesh { .. }) | None => {
+                Some(self.now.saturating_add(cfg.join_timeout_ms))
+            }
+        };
+        self.links.insert(
+            link,
+            Link {
+                inbound,
+                decoder: FrameDecoder::new(cfg.frame_limits()),
+                observed,
+                purpose,
+                route,
+                hello_ok: false,
+                bound: None,
+                deadline,
+            },
+        );
+        if !inbound {
+            self.send_hello(cx, link);
+        }
+    }
+
+    fn send_hello(&mut self, cx: &mut Cx<'_>, link: LinkId) {
+        let mut nonce = vec![0u8; 16];
+        self.env.rng.fill_bytes(&mut nonce);
+        let hello = pb::Hello {
+            transport_kind: self.env.local_route.transport_kind.to_pb() as i32,
+            transport_identity: self.env.local_route.transport_identity.0.clone(),
+            capabilities: Some(self.capabilities_pb()),
+            nonce,
+        };
+        self.send_body(cx, link, Body::Hello(hello));
+    }
+
+    pub(super) fn on_link_down(&mut self, cx: &mut Cx<'_>, link: LinkId) {
+        let Some(l) = self.links.remove(&link) else {
+            return cx.diag(Diagnostic::UnknownLink { link });
+        };
+        self.dedupe.remove(&DedupeKey::Link(link));
+        self.link_gone(cx, link, &l);
+    }
+
+    /// Shared cleanup once a link no longer exists.
+    fn link_gone(&mut self, cx: &mut Cx<'_>, link: LinkId, l: &Link) {
+        self.pending_mesh.retain(|m| m.link != link);
+        if let Some(peer) = l.bound {
+            self.peer_link_lost(cx, peer, link);
+        } else if let (false, Some(p)) = (l.inbound, l.purpose) {
+            self.outbound_failed(cx, p);
+        }
+    }
+
+    pub(super) fn on_connect_failed(&mut self, cx: &mut Cx<'_>, connect: ConnectId) {
+        match self.connects.remove(&connect) {
+            Some(req) => {
+                cx.diag(Diagnostic::ConnectFailed {
+                    purpose: purpose_name(req.purpose),
+                });
+                self.outbound_failed(cx, req.purpose);
+            }
+            None => cx.diag(Diagnostic::UnknownConnect),
+        }
+    }
+
+    /// An outbound attempt ended before it was established.
+    pub(super) fn outbound_failed(&mut self, cx: &mut Cx<'_>, purpose: ConnectPurpose) {
+        match purpose {
+            ConnectPurpose::Probe => {}
+            ConnectPurpose::Join => self.join_attempt_failed(cx),
+            ConnectPurpose::Mesh { peer } => self.mesh_attempt_failed(cx, peer),
+        }
+    }
+
+    /// Closes a link we still track and runs failure handling for it.
+    pub(super) fn fail_link(&mut self, cx: &mut Cx<'_>, link: LinkId, reason: CloseReason) {
+        if let Some(l) = self.links.remove(&link) {
+            cx.out.push(super::Output::Close { link, reason });
+            self.dedupe.remove(&DedupeKey::Link(link));
+            self.link_gone(cx, link, &l);
+        }
+    }
+
+    /// Sends a protocol `Error` and closes the link.
+    pub(super) fn violation(
+        &mut self,
+        cx: &mut Cx<'_>,
+        link: LinkId,
+        code: pb::ErrorCode,
+        detail: &str,
+    ) {
+        let body = Body::Error(pb::Error {
+            code: code as i32,
+            detail: detail.to_string(),
+        });
+        self.send_body(cx, link, body);
+        self.fail_link(cx, link, CloseReason::Violation);
+    }
+
+    pub(super) fn on_bytes(&mut self, cx: &mut Cx<'_>, link: LinkId, bytes: &[u8]) {
+        let Some(l) = self.links.get_mut(&link) else {
+            return cx.diag(Diagnostic::UnknownLink { link });
+        };
+        let bodies = match l.decoder.feed(bytes) {
+            Ok(b) => b,
+            Err(e) => {
+                cx.diag(Diagnostic::MalformedFrame {
+                    link,
+                    detail: e.to_string(),
+                });
+                return self.violation(cx, link, pb::ErrorCode::FrameTooLarge, "bad frame");
+            }
+        };
+        let limits = self.env.config.frame_limits();
+        for body in bodies {
+            if !self.links.contains_key(&link) {
+                break;
+            }
+            match decode_envelope(&body, &limits) {
+                Ok(env) => self.process_envelope(cx, link, env),
+                Err(e) => {
+                    cx.diag(Diagnostic::MalformedFrame {
+                        link,
+                        detail: e.to_string(),
+                    });
+                    if let EnvelopeError::ProtocolMismatch { major } = e {
+                        cx.diag(Diagnostic::ProtocolMismatch {
+                            link,
+                            remote_major: major,
+                        });
+                        self.protocol_mismatch(cx, link);
+                    }
+                    self.violation(cx, link, e.wire_code(), "invalid envelope");
+                    break;
+                }
+            }
+        }
+    }
+
+    fn process_envelope(&mut self, cx: &mut Cx<'_>, link: LinkId, mut env: pb::Envelope) {
+        let Some(body) = env.body.take() else { return };
+        let (hello_ok, bound) = match self.links.get(&link) {
+            Some(l) => (l.hello_ok, l.bound),
+            None => return,
+        };
+        // 1. Nothing but Hello (or a complaint) before the hello exchange.
+        if !hello_ok && !matches!(body, Body::Hello(_) | Body::Error(_)) {
+            cx.diag(Diagnostic::UnexpectedMessage {
+                link,
+                detail: "message before hello",
+            });
+            return self.violation(cx, link, pb::ErrorCode::Unauthenticated, "hello first");
+        }
+        // 2. Sender binding.
+        if let Some(b) = bound
+            && env.sender_peer_id != b.as_bytes()
+        {
+            return cx.diag(Diagnostic::SenderMismatch { link });
+        }
+        // 3. Session id.
+        // Probes and join requests may name another session; those handlers answer it.
+        let session_scoped = !matches!(
+            body,
+            Body::Hello(_) | Body::SessionProbe(_) | Body::JoinRequest(_)
+        );
+        if session_scoped
+            && !env.session_id.is_empty()
+            && let Some(s) = &self.session
+            && env.session_id != s.id.as_bytes()
+        {
+            return cx.diag(Diagnostic::WrongSession { link });
+        }
+        // 4. Term (authenticated traffic only).
+        if bound.is_some()
+            && let Some(s) = &self.session
+        {
+            let local = s.chain.term().get();
+            if env.term < local {
+                return cx.diag(Diagnostic::StaleTerm {
+                    link,
+                    remote_term: env.term,
+                    local_term: local,
+                });
+            }
+            if env.term > local {
+                return cx.diag(Diagnostic::UnexpectedMessage {
+                    link,
+                    detail: "higher term",
+                });
+            }
+        }
+        // 5. Message-id dedupe.
+        let key = bound.map_or(DedupeKey::Link(link), DedupeKey::Peer);
+        let Ok(mid) = MessageId::try_from_slice(&env.message_id) else {
+            return;
+        };
+        let cap = self.env.config.message_dedupe_window;
+        if !self
+            .dedupe
+            .entry(key)
+            .or_insert_with(|| Dedupe::new(cap))
+            .insert(mid)
+        {
+            return cx.diag(Diagnostic::DuplicateMessage { link });
+        }
+        if let Some(b) = bound {
+            self.mark_seen(cx, b);
+        }
+        // 6. Dispatch.
+        let needs_bound = matches!(
+            body,
+            Body::Heartbeat(_)
+                | Body::StateCommit(_)
+                | Body::StateAck(_)
+                | Body::PeerRouteUpdate(_)
+                | Body::ActionSubmit(_)
+                | Body::ActionReject(_)
+                | Body::StateSyncRequest(_)
+                | Body::StateSyncResponse(_)
+                | Body::PeerLeft(_)
+        );
+        if needs_bound && bound.is_none() {
+            cx.diag(Diagnostic::UnexpectedMessage {
+                link,
+                detail: "unauthenticated link",
+            });
+            return self.violation(
+                cx,
+                link,
+                pb::ErrorCode::Unauthenticated,
+                "not authenticated",
+            );
+        }
+        match body {
+            Body::Hello(h) => self.on_hello(cx, link, h),
+            Body::SessionProbe(p) => self.on_probe(cx, link, p),
+            Body::SessionAdvertisement(a) => self.on_advertisement(cx, link, a),
+            Body::JoinRequest(r) => self.on_join_request(cx, link, &env, r),
+            Body::JoinAccept(a) => self.on_join_accept(cx, link, &env, a),
+            Body::JoinReject(r) => self.on_join_reject(cx, link, r),
+            Body::ReconnectHello(h) => self.on_reconnect_hello(cx, link, &env, h),
+            Body::ReconnectAccept(a) => self.on_reconnect_accept(cx, link, &env, a),
+            Body::ReconnectReject(r) => self.on_reconnect_reject(cx, link, r),
+            Body::PeerRouteUpdate(u) => self.on_route_update(cx, link, u),
+            Body::Heartbeat(h) => self.on_heartbeat(cx, link, h),
+            Body::StateCommit(c) => self.on_state_commit(cx, link, c),
+            Body::StateAck(a) => self.on_state_ack(cx, link, a),
+            Body::ActionSubmit(a) => self.on_action_submit(cx, link, &env, a),
+            Body::ActionReject(r) => self.on_action_reject(cx, link, &env, r),
+            Body::StateSyncRequest(r) => self.on_state_sync_request(cx, link, r),
+            Body::StateSyncResponse(r) => self.on_state_sync_response(cx, link, r),
+            Body::PeerLeft(p) => self.on_peer_left(cx, link, p),
+            Body::Error(e) => {
+                cx.diag(Diagnostic::UnexpectedMessage {
+                    link,
+                    detail: "remote reported an error",
+                });
+                let _ = e;
+                self.fail_link(cx, link, CloseReason::Violation);
+            }
+            _ => cx.diag(Diagnostic::UnexpectedMessage {
+                link,
+                detail: "not supported yet",
+            }),
+        }
+    }
+
+    fn on_hello(&mut self, cx: &mut Cx<'_>, link: LinkId, hello: pb::Hello) {
+        let Some(l) = self.links.get_mut(&link) else {
+            return;
+        };
+        if l.hello_ok {
+            return cx.diag(Diagnostic::UnexpectedMessage {
+                link,
+                detail: "duplicate hello",
+            });
+        }
+        if hello.transport_identity != l.observed.0
+            || TransportKind::from_pb(hello.transport_kind).is_none()
+        {
+            cx.diag(Diagnostic::HelloIdentityMismatch { link });
+            return self.violation(
+                cx,
+                link,
+                pb::ErrorCode::Unauthenticated,
+                "identity mismatch",
+            );
+        }
+        l.hello_ok = true;
+        let (inbound, purpose) = (l.inbound, l.purpose);
+        if inbound {
+            self.send_hello(cx, link);
+        } else if let Some(p) = purpose {
+            match p {
+                ConnectPurpose::Probe => self.send_probe(cx, link),
+                ConnectPurpose::Join => self.send_join_request(cx, link),
+                ConnectPurpose::Mesh { peer } => self.send_mesh_hello(cx, link, peer),
+            }
+        }
+    }
+
+    /// Records `peer`'s authenticated link and marks it connected.
+    pub(super) fn bind_link(&mut self, cx: &mut Cx<'_>, link: LinkId, peer: PeerId) {
+        if let Some(l) = self.links.get_mut(&link) {
+            l.bound = Some(peer);
+            l.deadline = None;
+        }
+        let old = self.peers.get(&peer).and_then(|p| p.link);
+        if let Some(old) = old
+            && old != link
+        {
+            self.fail_link_quiet(cx, old);
+        }
+        self.pending_mesh.retain(|m| m.link != link);
+        self.set_link(cx, peer, link);
+    }
+
+    /// Closes a superseded link without running failure handling.
+    fn fail_link_quiet(&mut self, cx: &mut Cx<'_>, link: LinkId) {
+        if self.links.remove(&link).is_some() {
+            cx.out.push(super::Output::Close {
+                link,
+                reason: CloseReason::Replaced,
+            });
+            self.dedupe.remove(&DedupeKey::Link(link));
+        }
+    }
+}
+
+pub(super) fn purpose_name(p: ConnectPurpose) -> &'static str {
+    match p {
+        ConnectPurpose::Probe => "probe",
+        ConnectPurpose::Join => "join",
+        ConnectPurpose::Mesh { .. } => "mesh",
+    }
+}
