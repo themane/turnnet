@@ -60,16 +60,16 @@ Source code, protobuf, JSON/YAML configuration, fixtures, images, binary package
 
 Build an engine-agnostic multiplayer networking/session library for casual, low-bandwidth, turn-based games.
 
-The core library must not understand Ludo, chess, cards, quiz answers, rendering, animation, or any specific game engine.
+The core library must not understand Ludo, chess, cards, rendering, animation, or any specific game engine.
 
 The same harness should support:
 
-- board games;
 - card games;
-- chess-like games;
-- quiz/trivia games;
-- party games;
-- other small 2-8 player turn-based games.
+- Ludo and similar board games;
+- tic-tac-toe, chess-like and other small grid games;
+- other small 2-8 player turn-based games very similar to these (small state, one player acts at a time, a few moves a minute).
+
+Quiz/trivia, party, real-time and high-graphics games are not targets. When generality conflicts with simplicity or network speed, simplicity and speed win (Decisions SCOPE-008/SCOPE-009).
 
 Each application includes both host and client capability. Any eligible peer may host initially or after migration.
 
@@ -1059,7 +1059,7 @@ ACTION_SUBMIT
   action_payload
 ```
 
-`expected_*` fields are advisory/concurrency guards. Host may reject stale action context according to policy.
+`expected_*` fields are advisory/concurrency guards. Host may reject stale action context according to policy. Under the default reject policy the context is stale when `expected_state_version` differs from the head's, or when the commit that produced the head's state version has a term above `expected_term`; membership commits and a host change with an unchanged state do not make it stale (Decisions ACT-007).
 
 ## 25.2 Host validation order
 
@@ -1150,7 +1150,7 @@ A candidate must:
 
 1. be in the current committed membership;
 2. be reachable/available under the current migration view;
-3. reconcile to the latest verifiable compatible commit head;
+3. already hold the latest verifiable compatible commit head (the migration base); a behind member is not a candidate and catches up from the new host (Decisions HM-013);
 4. have the current membership epoch;
 5. have `host_capable = true`;
 6. have `migration_eligible = true`.
@@ -1164,6 +1164,8 @@ Among equally eligible candidates, smallest `join_order` wins.
 Candidate proposes `old_term + 1`.
 
 No candidate may use an old term to reclaim authority.
+
+The new term starts at `HOST_ANNOUNCE`, before the new host's first commit, so a peer's authority term can be above its head commit's term; envelopes carry the authority term (Decisions HM-015). After the first term, a host re-sends `HOST_ANNOUNCE` to members that show an older term, recover from `Degraded`, or have not confirmed they follow it (Decisions HM-014).
 
 # 29. Migration barrier
 
@@ -2156,6 +2158,8 @@ The V2 library is acceptable when all of the following are true.
 - account/login service;
 - cloud authoritative game state;
 - spectator mode unless a later game-facing API adds it;
+- library-level turn timers, simultaneous-move rounds, or other time-based game features (game code owns these);
+- quiz/trivia, party, real-time or high-graphics games as design targets;
 - WebRTC DataChannel;
 - ICE/STUN/TURN integration;
 - custom LAN TCP transport;

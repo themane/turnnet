@@ -63,6 +63,13 @@ impl StateRepresentation {
         }
     }
 
+    /// Bytes of state this representation carries: public, private and recovery.
+    pub fn payload_len(&self) -> usize {
+        self.public_state.len()
+            + self.private_state.as_ref().map_or(0, Vec::len)
+            + self.recovery_material.as_ref().map_or(0, Vec::len)
+    }
+
     /// Whether `representation_hash` matches the contents.
     pub fn hash_is_valid(&self) -> bool {
         let expected = hash::representation_hash(

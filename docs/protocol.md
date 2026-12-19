@@ -89,7 +89,7 @@ A link is *bound* once it is authenticated to a `peer_id`. After that `sender_pe
 
 A mesh `RECONNECT_HELLO` from a `peer_id` that is not (yet) in the receiver's roster is held, not rejected: the commit that admits that peer may still be in flight. It is retried whenever the roster changes and dropped when the link times out.
 
-`JOIN_REJECT_REASON_APP_MISMATCH` is returned when `JoinRequest.app_id` differs from the session's `app_id`.
+`JOIN_REJECT_REASON_APP_MISMATCH` is returned when `JoinRequest.app_id` differs from the session's `app_id`. `JOIN_REJECT_REASON_POLICY_MISMATCH` (M5) is returned when `JoinRequest.capabilities.policy_id` is missing or differs from the host's replication policy; the host checks it right after `app_id`.
 
 `JOIN_ACCEPT` also carries `max_players`, `requires_capability` and `joinable`. These are not in the commit chain, and a joiner that arrived by invite never saw an advertisement. A joiner rejects an accept whose `max_players` is outside 2–8 or below the roster's active count.
 
@@ -104,7 +104,7 @@ In a `RequireCapability` session, `JoinRequest.join_capability` must hold the 32
 | 2b | host | `ACTION_REJECT` to the submitter | `action_id` in the envelope; `game_reason_code` for `GAME_RULES` |
 | 2c | host | `STATE_SYNC_RESPONSE` to the submitter | `action_id` already committed: commits from the sender's `envelope.commit_index + 1`, none if it is up to date |
 
-The host validates in the order of Implementation Spec §25.2: bound sender (link layer), active member (`NOT_A_MEMBER`), payload ≤ `max_action_payload` (`PAYLOAD_TOO_LARGE`), `action_id` not yet committed (2c, the game is not called), then context. Context is stale when `expected_term` or `expected_state_version` differs from the head; `expected_commit_index` is informational, because membership commits do not invalidate a move. Stale context gets `STALE_CONTEXT` under `StaleActionPolicy::Reject` (default) and is ignored under `Advisory`. A non-host answers `NOT_AUTHORITY`.
+The host validates in the order of Implementation Spec §25.2: bound sender (link layer), active member (`NOT_A_MEMBER`), payload ≤ `max_action_payload` (`PAYLOAD_TOO_LARGE`), `action_id` not yet committed (2c, the game is not called), then context. Context is stale when `expected_state_version` differs from the head's, or when the commit that produced the head's state version has a term above `expected_term` (M6 D10). So neither a membership commit nor a host change with an unchanged state invalidates a move; a different branch does. `expected_commit_index` is informational. Stale context gets `STALE_CONTEXT` under `StaleActionPolicy::Reject` (default) and is ignored under `Advisory`. A non-host answers `NOT_AUTHORITY`.
 
 A submitter resends an unresolved action every `action_response_timeout` with the same `action_id` and a new `message_id`.
 
@@ -113,7 +113,15 @@ A submitter resends an unresolved action every `action_response_timeout` with th
 - After adopting a commit, a follower sends `STATE_ACK{head, state_version, membership_epoch, representation_hash}` to the host. The host records it per peer if the head is on its chain.
 - A follower sends `STATE_SYNC_REQUEST{from_commit_index = head + 1, local_head}` when a `STATE_COMMIT` skips past `head + 1`, or when a host `HEARTBEAT` shows a higher head. Only one request is outstanding; it is forgotten after `action_response_timeout`.
 - The host answers with `STATE_SYNC_RESPONSE{commits from from_commit_index, roster, head_state}`, the representation built for that follower. It sends nothing if `from_commit_index` is beyond its head, or if `local_head` is not on its chain.
-- The follower verifies the response before adopting any of it: the commits extend its chain (hash links, counters, chain rules), every new commit has the current host as author, the roster hashes to the head's `roster_hash`, and the representation and logical state hashes match the head.
+- The follower verifies the response before adopting any of it: the commits extend its chain (hash links, counters, chain rules), no new commit has a term above the follower's, every new commit of the current term has the current host as author (earlier terms had other hosts), the roster hashes to the head's `roster_hash`, and the representation and logical state hashes match the head (see §3.7 for peers that cannot rebuild the state).
+
+### 3.7 Per-peer representations (M5)
+
+Every `STATE_COMMIT`, `JOIN_ACCEPT`, `STATE_SYNC_RESPONSE` and (M7) `RECONNECT_ACCEPT` carries the representation the policy built **for that recipient**. Under a hidden-information policy these differ per peer, and so does `representation_hash` (and the `representation_hash` in `STATE_ACK`).
+
+Host, before committing: it builds the representation of every active member and checks that each has the policy's `RepresentationKind`, that each member in `migration_eligible_peers` can rebuild exactly the authoritative state from its own representation, and that each fits `max_state_payload` (public + private + recovery bytes). If any check fails, nothing is committed (`Diagnostic::HostCommitFailed`); a join that needed the commit is refused with `NOT_JOINABLE`, an action with `GAME_RULES` code 0.
+
+Follower, on receipt, in order: `policy_id` matches its own, the eligibility digest is valid, `kind` matches its policy, `representation_hash` matches the contents. Then it asks its policy to rebuild the state: if it can, the result must hash to `logical_state_hash`. If it cannot (`Insufficient`), it takes `logical_state_hash` as committed metadata (STATE-004), unless the commit lists it as migration-eligible, which is an error.
 
 ### 3.5 Leaving (M4)
 
@@ -136,6 +144,31 @@ An invite is a `TurnNetInvite` protobuf message, encoded on its own (it is not a
 | `play_profile` | `1` Local LAN, `2` Internet; informational |
 
 The host stores only `join_capability_verifier` (§4.2), an optional expiry measured on the host's clock, an optional use limit, a use count and a revoked flag. Invites are host-local (C-16) and do not survive a host change.
+
+### 3.8 Election, transfer and fencing (M6)
+
+**Terms.** The envelope `term` is the sender's current authority term. It can be above its head commit's term: a new host's term starts with its announcement, before its first commit. Ordinary messages with a lower term are dropped (`StaleTerm`); a host answers the sender with a re-announcement. Ordinary messages with a higher term are dropped. `HOST_SUSPECTED`, `HOST_PROPOSE`, `HOST_ACK`, `HOST_ANNOUNCE`, `HOST_TRANSFER` and `AUTHORITY_CONFLICT` skip the envelope term check; their handlers check `MigrationBase.new_term`. Each still needs a bound link from an active member.
+
+**Election** (Plan §7.6 with D9). Timers: `host_election_after` (8 s), then one `heartbeat_interval` (2 s) of view collection, then `election_round_timeout` (4 s) per round.
+
+| Step | Sender | Message | Rule |
+|---|---|---|---|
+| 1 | each suspecting member | `HOST_SUSPECTED{suspected, head, host_capable, migration_eligible}` to every linked member | A member that hears one and also has not heard the host (`Degraded`/`Unreachable`) joins the election. One that hears a view for the first time sends its own back. |
+| 2 | everyone | — | Base = highest head among the views; all must lie on one chain, otherwise fence. Candidate = lowest `join_order` among members whose head **is** the base, `host_capable`, migration-eligible, not the suspected host, and not excluded. No other member reachable: `Interrupted` (HM-006). Members but no candidate: after the round, `SessionEnded{NoEligibleHost}`. |
+| 3 | candidate | `HOST_PROPOSE{base: new_term = term + 1, candidate, base commit}` | It first checks that it can rebuild the state from its own representation. |
+| 4 | member | `HOST_ACK{base}` | Only if `new_term` > its term, the base is not below its head (and matches it at the same index), the proposer is eligible, no better candidate is in its views, and it has not ACKed a better one for this term. A member ahead of the base answers with its view instead. |
+| 5 | candidate | `HOST_ANNOUNCE{base}` to every linked member | When every member it heard from ACKed, or at the round deadline with at least one ACK. It becomes host; followers adopt the term, send `STATE_ACK`, re-send pending actions, and sync if behind. |
+| 6 | — | — | Round deadline without an announcement: the expected candidate is excluded, `HostMigrationFailed{CandidateUnresponsive}`, new round. |
+
+A heartbeat from the suspected host calls off an election that has not reached a proposal or an ACK.
+
+**Re-announcement.** After the first term, a host re-sends `HOST_ANNOUNCE` with its term's base, at most once per `heartbeat_interval` per member, when the member sends an older term, recovers from `Degraded`, or heartbeats without having confirmed it follows this host (`HOST_ACK` or `STATE_ACK` in this term). A receiver with `new_term` above its own reconciles (Plan §7.8): compatible or behind → follow; an orphan tail it authored and nobody ACKed → sync from the base, drop the tail, `OrphanTailDiscarded` (C-13); anything else → fence. Equal term from its own host → `STATE_ACK`; equal term from another host → fence (`SAME_TERM_DIFFERENT_HOST`).
+
+**Graceful transfer** (Plan §7.7). The leaving host sends `HOST_TRANSFER{base = its head, new_term = term + 1, candidate}` to the lowest-join-order connected, `host_capable`, migration-eligible member and stops committing (actions sent to it are dropped and re-sent by their senders after `HostChanged`). The successor syncs up to the base if behind, sends `HOST_ACK`, announces itself, and commits `MEMBER_LEAVE(old host)` as the first commit of the new term. With no successor the host sends `SESSION_END{NO_ELIGIBLE_HOST}`.
+
+**Fencing** (Spec §30). Triggers: an announcement that does not reconcile; two hosts for one term; the same `commit_index` with different hashes in a `STATE_COMMIT`, sync response, election view or heartbeat (heartbeats only when the head's term is the current term); a member's head in the host's own term beyond the host's head. The device enters `AUTHORITY_CONFLICT`, rejects its pending actions (`SESSION_PAUSED`), stops advertising, and sends `AUTHORITY_CONFLICT{kind, local_head, remote_head, local_host, remote_host}` (metadata only) on every bound link; a member that receives one fences too. A fenced device processes only `HELLO` and `ERROR`.
+
+**Ending.** `SESSION_END{reason}` from the current host ends the session on each member: `HOST_ENDED` → `SessionEnded{Ended}`, `NO_ELIGIBLE_HOST` → `SessionEnded{NoEligibleHost}`.
 
 Enum fields decode as `i32`. `0` (`*_UNSPECIFIED`) and unknown values are rejected wherever a value is required.
 

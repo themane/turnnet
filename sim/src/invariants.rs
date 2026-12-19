@@ -1,20 +1,56 @@
 //! Safety checks run after every simulator step (plan §8).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use crate::world::SimNode;
+use turnnet_core::session::{Diagnostic, SessionState};
 
-/// Highest values a node has shown; they must never go down.
+use crate::world::{NodeId, SimNode};
+
+/// Highest values a node has shown; they must never go down, except through
+/// an orphan-tail discard the node reported (C-13).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Watermark {
     pub commit_index: u64,
     pub state_version: u64,
     pub membership_epoch: u64,
+    pub term: u64,
+    /// `OrphanTailDiscarded` diagnostics seen so far.
+    pub discards: usize,
 }
 
-pub fn check(nodes: &mut [SimNode]) -> Result<(), String> {
+/// What the checker may relax: nodes on different sides of a split may
+/// disagree until the split is forgotten.
+#[derive(Debug, Default, Clone)]
+pub struct Scope {
+    pub sides: BTreeMap<NodeId, u32>,
+}
+
+impl Scope {
+    fn apart(&self, a: NodeId, b: NodeId) -> bool {
+        self.sides.get(&a) != self.sides.get(&b)
+    }
+}
+
+/// States in which a node claims a consistent view of its host's chain.
+fn settled(n: &SimNode) -> bool {
+    n.alive
+        && matches!(
+            n.core.state(),
+            SessionState::Hosting
+                | SessionState::ConnectedHost
+                | SessionState::ConnectedClient
+                | SessionState::Leaving
+        )
+}
+
+pub fn check(nodes: &mut [SimNode], scope: &Scope) -> Result<(), String> {
     // Monotonic counters, per node.
     for n in nodes.iter_mut() {
+        let discards = n
+            .diagnostics
+            .iter()
+            .filter(|d| matches!(d, Diagnostic::OrphanTailDiscarded { .. }))
+            .count();
         let Some(chain) = n.core.commit_chain() else {
             continue;
         };
@@ -24,12 +60,20 @@ pub fn check(nodes: &mut [SimNode]) -> Result<(), String> {
             commit_index: h.commit_index.get(),
             state_version: h.state_version.get(),
             membership_epoch: h.membership_epoch.get(),
+            term: n.core.term().map_or(0, |t| t.get()),
+            discards,
         };
-        if now.commit_index < w.commit_index
+        let regressed = now.commit_index < w.commit_index
             || now.state_version < w.state_version
-            || now.membership_epoch < w.membership_epoch
-        {
+            || now.membership_epoch < w.membership_epoch;
+        if now.term < w.term || (regressed && discards == w.discards) {
             return Err(format!("node {} went backwards: {w:?} -> {now:?}", n.id.0));
+        }
+        if n.core.term().is_some_and(|t| chain.term() > t) {
+            return Err(format!(
+                "node {}: head commit above the session term",
+                n.id.0
+            ));
         }
         *w = now;
 
@@ -64,10 +108,12 @@ pub fn check(nodes: &mut [SimNode]) -> Result<(), String> {
         }
     }
 
-    // Chains agree on their common prefix; at most one host per session.
+    // Followers of one host in one term agree with it and each other on
+    // their common prefix; at most one host per term. Nodes that are
+    // electing, fenced, dead, or on different sides of a split are exempt.
     let live: Vec<&SimNode> = nodes
         .iter()
-        .filter(|n| n.core.commit_chain().is_some())
+        .filter(|n| n.core.commit_chain().is_some() && settled(n))
         .collect();
     for (i, a) in live.iter().enumerate() {
         for b in &live[i + 1..] {
@@ -75,7 +121,9 @@ pub fn check(nodes: &mut [SimNode]) -> Result<(), String> {
                 a.core.commit_chain().ok_or("")?,
                 b.core.commit_chain().ok_or("")?,
             );
-            if ca.session_id() != cb.session_id() {
+            let same_authority =
+                a.core.term() == b.core.term() && a.core.current_host() == b.core.current_host();
+            if ca.session_id() != cb.session_id() || !same_authority || scope.apart(a.id, b.id) {
                 continue;
             }
             let common = ca.head_index().min(cb.head_index());
@@ -87,10 +135,20 @@ pub fn check(nodes: &mut [SimNode]) -> Result<(), String> {
             }
         }
     }
-    let mut hosts = BTreeSet::new();
-    for n in &live {
-        if n.core.is_host() && !hosts.insert(n.core.commit_chain().map(|c| c.session_id())) {
-            return Err("two hosts in one session".into());
+    for (i, a) in live.iter().enumerate() {
+        for b in &live[i + 1..] {
+            let both_host = a.core.is_host() && b.core.is_host();
+            let same = a.core.commit_chain().map(|c| c.session_id())
+                == b.core.commit_chain().map(|c| c.session_id())
+                && a.core.term() == b.core.term();
+            if both_host && same && !scope.apart(a.id, b.id) {
+                return Err(format!(
+                    "nodes {} and {} both host term {:?}",
+                    a.id.0,
+                    b.id.0,
+                    a.core.term()
+                ));
+            }
         }
     }
     Ok(())

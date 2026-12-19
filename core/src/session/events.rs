@@ -5,7 +5,8 @@ use thiserror::Error;
 use super::{LinkId, SessionState};
 use crate::commit::CommitKind;
 use crate::ids::{
-    ActionId, CommitIndex, JoinOrder, MembershipEpoch, PeerId, SessionId, StateVersion,
+    ActionId, CommitIndex, Hash32, JoinOrder, MembershipEpoch, PeerId, SessionId, StateVersion,
+    Term,
 };
 use crate::invite::TurnNetInvite;
 use crate::routes::RouteDescriptor;
@@ -41,6 +42,9 @@ pub enum JoinRejectReason {
     SessionEnded,
     #[error("app_id does not match the session")]
     AppMismatch,
+    /// This device's `StateReplicationPolicy` differs from the session's.
+    #[error("state replication policy does not match the session")]
+    PolicyMismatch,
     #[error("protocol version not supported")]
     ProtocolMismatch,
     #[error("host did not answer in time")]
@@ -89,6 +93,51 @@ pub enum SessionEndReason {
     Left,
     /// The host removed this device.
     Removed,
+    /// The host ended the session (`Command::End`), or this device ended it.
+    Ended,
+    /// No member can take over as host: the host left with no eligible
+    /// successor, or an election found none (test 32).
+    NoEligibleHost,
+}
+
+/// A commit head as diagnostics show it: metadata only, never state.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct CommitHead {
+    pub term: Term,
+    pub commit_index: CommitIndex,
+    pub commit_hash: Hash32,
+}
+
+/// How two authorities disagree (Spec §30.1).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum ConflictKind {
+    SameTermDifferentHost,
+    SameIndexDifferentHash,
+    IncompatibleHigherTerm,
+    DivergentBranches,
+}
+
+/// Redacted description of a split-brain conflict. The session is fenced:
+/// no further commits, no host switching, no merge. Only `Command::End` leaves it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ConflictReport {
+    pub kind: ConflictKind,
+    pub local_head: CommitHead,
+    pub local_host: PeerId,
+    /// The other side, when known.
+    pub remote_head: Option<CommitHead>,
+    pub remote_host: Option<PeerId>,
+}
+
+/// Why an election round did not produce a host.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum MigrationFailure {
+    /// The expected candidate did not complete the round in time.
+    CandidateUnresponsive,
+    /// No other member answered; this device is `Interrupted`.
+    NoReachablePeers,
+    /// This device was the candidate but could not rebuild the state.
+    CannotReconstruct,
 }
 
 /// A session found by discovery, sanitized by the host.
@@ -157,6 +206,23 @@ pub enum SessionEvent {
     },
     /// Host only: an invite to share. It is bearer material.
     InviteCreated(TurnNetInvite),
+    /// This device stopped hearing from the host and started an election.
+    /// Gameplay commits pause until `HostChanged`.
+    HostSuspected {
+        host: PeerId,
+    },
+    /// A new host holds authority for `term`. Pending actions are re-sent to it.
+    HostChanged {
+        host: PeerId,
+        term: Term,
+    },
+    /// An election round failed; another round follows unless the session ends.
+    HostMigrationFailed {
+        round: u32,
+        reason: MigrationFailure,
+    },
+    /// Split-brain detected; the session is fenced (Spec §30.2).
+    AuthorityConflict(ConflictReport),
     /// This device is no longer in the session. Terminal.
     SessionEnded {
         reason: SessionEndReason,
@@ -251,4 +317,15 @@ pub enum Diagnostic {
         purpose: &'static str,
     },
     ClockWentBackwards,
+    /// This device, a returning former host, dropped commits it authored that
+    /// no other peer held, and adopted the new host's chain instead (C-13).
+    OrphanTailDiscarded {
+        base: CommitIndex,
+        discarded: u64,
+    },
+    /// An election message was ignored.
+    ElectionIgnored {
+        link: LinkId,
+        detail: &'static str,
+    },
 }

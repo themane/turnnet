@@ -605,10 +605,12 @@ Extra tests:
 | M2 ✅ | CommitChain, roster, `reconcile()` (pure, unit-tested exhaustively) | chain/reconcile tests |
 | M3 ✅ | SessionCore skeleton, sim crate, create/discover/join, mesh, heartbeats | tests 1–2, every count from 2 to 8 |
 | M4 ✅ | Actions, dedupe, commits, ACK, sync, leave/remove, joinable, invites | tests 4–6, 9–11, 31 |
-| M5 | Visibility policy, eligibility, hidden-state fixture | tests 28–30 |
-| M6 | Election, barrier, transfer, conflict fencing, orphan tail | tests 3, 7, 12–23, 32 |
+| M5 ✅ | Visibility policy, eligibility, hidden-state fixture | tests 28–30 |
+| M6 ✅ | Election, barrier, transfer, conflict fencing, orphan tail | tests 3, 7, 12–23, 32 |
 | M7 | Reconnect auth, route rebinding, recovery blob, lifecycle | tests 8, 24–27 |
 | M8 | Seed sweep, invariant checker, docs, Decisions update | definition of done |
+
+After M8, before any Phase 2 work: raise Docker multi-process simulation with the owner (Decisions TEST-006). Every milestone follows PROC-001 (ask before deciding) and PROC-002 (tests are the review).
 
 ### M3 as built: deviations from this plan
 
@@ -644,9 +646,70 @@ Connectivity states in M3 are `Connected`, `Degraded` (silent for `peer_suspect_
 | Host `Leave` transfers authority | a host alone ends its session; a host with members is refused (`CommandError::Unsupported`) until M6 | Transfer belongs with election (M6). |
 | `Leave` | the client enters `Leaving`, sends `PEER_LEFT`, and ends on its `MEMBER_LEAVE` commit or after `action_response_timeout` | A lost answer must not leave the client stuck. |
 | `End(EndReason)` in M4's command set | not yet; M6 | `SESSION_END` and `SessionEnded` reasons other than `Left`/`Removed` come with lifecycle work. |
-| `ActionOutcome::Accepted.event` | not delivered yet | It needs a field on `StateCommit` and a decision on sync; revisit with M5. |
+| `ActionOutcome::Accepted.event` | not delivered yet | It needs a field on `StateCommit` and a decision on sync; revisited in M5 and deferred again (M5 D1). |
 | Sim faults: loss, duplication, reorder, bandwidth | per-direction frame loss and duplication (`Faults`), a delivery trace recorder, `Rules::{Counter, Alternating, RejectAll}` | Reordering is outside the `PeerLink` contract; bandwidth is not needed yet. |
 | Test 10 "client reconnects and syncs" | covered as a member that missed commits on a live link (blackhole, frame loss); redial after a lost link is M7 | Reconnect authentication and route rebinding are M7. |
+
+### M5 as built: decisions and deviations
+
+Decisions taken before M5:
+
+| ID | Topic | Decision |
+|---|---|---|
+| D1 | `ActionOutcome::Accepted.event` | **Deferred.** Not delivered. Under a hidden-information policy an event would need per-peer shaping like the state; designing that (and whether events are bound into the commit hash) waits until a game needs it. |
+| D2 | `POLICY_METADATA_CHANGE` commits, `policy_metadata_digest` | **Deferred.** The digest stays `None`. |
+| D3 | Test 30 before election exists | **Implemented** through the committed `migration_eligible_peers`, the heartbeat `migration_eligible` flag, and reconstruction from recovery material. "Election skips an ineligible peer" stays test 17 in M6. |
+| D4 | Encrypted recovery material | **Deferred** (Phase 1 scope). The fixture policy sends recovery material in plaintext to its backups. |
+
+| Plan | As built | Why |
+|---|---|---|
+| Followers check `logical_state_hash` | only when the policy can rebuild the state; otherwise it is accepted as metadata, unless the commit lists the follower as migration-eligible | STATE-004: hidden-information peers cannot recompute it. An eligible peer that cannot rebuild the state would be elected into a dead end. |
+| Representation checked by hash | also by `kind` against the follower's policy | A mismatched shape would otherwise pass until reconstruction. |
+| Host builds each recipient's representation while sending | `visibility::build_checked` builds every active member's representation **before** the commit, checks kind, eligible ⇒ rebuilds exactly the state, and `max_state_payload` over public + private + recovery bytes; failure is `HostCommitFailed` and nothing is committed | An inconsistent policy must not produce commits that eligible followers reject. |
+| `create` returns `CreateError::Overflow` on failure | adds `CreateError::Policy(PolicyError)` | Same check for the initial state. |
+| Host admission checks (§7.2 step 6) | adds the joiner's `Capabilities.policy_id` after `app_id`; new `JOIN_REJECT_REASON_POLICY_MISMATCH = 10`, `JoinRejectReason::PolicyMismatch` | Without it a mismatch only surfaced as the joiner refusing its first state. |
+| `HiddenCardGame` fixture | `Rules::HiddenCards` on `RecordingGame`; cards are app bytes so tests can search frames for them | One recording adapter for every rule set; byte markers make the delivery-boundary check exact. |
+| `PublicPrivatePolicy` grants recovery to "a configurable subset" | the first `backups` active members by join order; `overclaim` makes a deliberately broken policy | Deterministic from `CommitContext`; eligibility moves when a backup leaves. |
+| Trace recorder | `Delivered` also keeps the decoded `body` and the raw `frame`; `RecordingGame::representations` keeps every head representation; `SimWorld::set_default_policy(SimPolicy)` | Delivery-boundary assertions (test 28) and per-node policy choice. |
+| Tests 28–30 over the seed sweep | 4 seeds per player count (2, 4, 8; test 30 at 3, 4, 8) | The full sweep is M8. |
+
+### M6 decisions (agreed 2026-12-19, before implementation)
+
+| ID | Topic | Decision |
+|---|---|---|
+| D5 | Branch | M6 is built on `m6-migration`, branched from `m5-visibility` after the scope/process docs were committed there. |
+| D6 | Split tests (19, 22, 23) before redial exists | **Silent split in M6.** The simulator drops frames between groups while links stay up, then restores delivery, so fencing and orphan-tail discard are tested now. M7 adds the same scenarios with cut links and redial. |
+| D7 | C-7 solo survivor | **Moved wholly to M7**, with reconnect acceptance. M6 test 32 covers a clean end when the policy cannot continue. Until M7, a lone survivor after host loss goes `Interrupted`, keeps its state and queued actions, follows any host that later announces itself, and does not end on its own. |
+| D8 | Public API | **As in the spec:** an `End` command; host `Leave` transfers authority (§7.7) instead of `Unsupported`; events `HostSuspected`, `HostChanged`, `HostMigrationFailed`, `AuthorityConflict`; `SessionEnded` reasons for no successor and app end; diagnostic `OrphanTailDiscarded`; pending actions are re-sent to the new host with the same `action_id`. |
+
+| D9 | Election candidate (changes §7.6 steps 2–3) | **A candidate must already hold the base** (the highest compatible head). Among reachable, active, `host_capable`, migration-eligible members at the base, the lowest `join_order` wins. No candidate fetches state before proposing; behind peers catch up from the new host after activation. Reason: under hidden-state policies no other peer can hand a behind candidate the state without leaking private data, and it saves a round trip. |
+| D10 | Stale action context (refines C-8) | Under `StaleActionPolicy::Reject`, an action is fresh when `expected_state_version` equals the head's `state_version` and the commit that produced that state version has a term no higher than `expected_term`. Membership commits and a term change with an unchanged state no longer make an action stale; a different branch still does. |
+
+Consequence of C-13, no question needed: the invariant "per-peer `commit_index` is monotonic" (§8) allows one exception, an orphan-tail discard that the node reported with `OrphanTailDiscarded` and that removed only commits it authored and nobody else ACKed.
+
+### M6 as built: deviations from this plan
+
+| Plan | As built | Why |
+|---|---|---|
+| §7.6 step 2–3: lowest eligible member wins and fetches state if behind | Candidate must hold the base (D9, HM-013) | Hidden-state safety; one round trip less. |
+| C-8 staleness: `expected_term` or `expected_state_version` differs | D10 (ACT-007): state version, and the term of the commit that produced it | A host handover alone must not reject moves. |
+| Term = the head commit's term | `SessionCore::term()` is the authority term; it starts at `HOST_ANNOUNCE`, before the new host's first commit (HM-015). `SessionInfo.term` reports it. Envelopes carry it; election and fencing messages skip the envelope term check and check `MigrationBase.new_term` | Spec §21.1: migration fabricates no commit. |
+| Plan §7.8: returning host learns of the new term somehow | HM-014: hosts after term 1 re-announce on an older term, on recovery from `Degraded`, and to members that have not confirmed (`HOST_ACK` or `STATE_ACK`) they follow; at most once per heartbeat per member. A follower sends `STATE_ACK` when it accepts an announcement | An edge-triggered re-announcement was lost to its own rate limit after a heal (found by test 21). |
+| §7.6 activation: at least one ACK | Activates when every member it heard from this round ACKed, or at the round deadline with at least one ACK (HM-006) | Avoids two candidates of one term both activating during a view race. |
+| Orphan tail: "truncate to base" | The tail is dropped only when the new host's sync arrives (the follower needs the base's roster and state, which it no longer holds); meanwhile the node is `Migrating` and ignores `STATE_COMMIT`s | A node keeps only the head state (C-10). |
+| Event names `HostMigrationStarted`, `SessionInterrupted` | `HostSuspected { host }`; `Interrupted` is reported as `HostMigrationFailed { reason: NoReachablePeers }` plus the state | `SessionInterrupted` belongs to lifecycle (M7). |
+| `End(EndReason)` | `Command::End` with no argument; `SessionEndReason` gains `Ended` and `NoEligibleHost` | The app has no other reason to pass. `NoSurvivors` comes with C-7 (M7). |
+| Host `Leave` | Transfer as §7.7; the old host stops committing and drops actions (their senders re-send after `HostChanged`); it ends on its own `MEMBER_LEAVE` or after `election_round_timeout`. A client may `Leave` during an election (ends locally). | |
+| Election while the host is alive for some members | A member joins an election only if it also has not heard the host (`Degraded` or worse). A host heartbeat calls off an election that has not reached a proposal or ACK, also from `Interrupted`. Retries of pending actions still go to the old host during an election | Asymmetric loss (one direction blocked) must not strand a member; found by the M4 retry test. |
+| Fencing triggers (Spec §30.1) | also: a heartbeat head that differs at the same index (only when the head's term is the current term), and a member ahead of its host in the host's own term; a fenced device passes `AUTHORITY_CONFLICT` on and processes only `HELLO`/`ERROR` | Detects dual hosts once either commits. |
+| Test 32 "clean end when the policy cannot continue (incl. C-7)" | `SessionEnded{NoEligibleHost}` when members answered but none can host (`host_capable = false`, or hidden policy with no backup among survivors). C-7 is M7 (D7) | |
+| Sim: `partition`, `heal` | adds `silent_split(groups)` (links stay up, frames between groups vanish, no new cross-group dials) and `forget_split()`; `PublicPrivatePolicy::skipping(skip, backups)` | D6; test 17 needs an ineligible lowest-join-order member. |
+| Invariants (§8) | Prefix agreement is checked between alive nodes in a settled state that follow the same host in the same term; at most one settled host per term; nodes on different sides of the latest split are exempt until `forget_split`; a node's authority term never decreases and is at least its head's term; counters may go back only with an `OrphanTailDiscarded` diagnostic | Split-brain is allowed to exist until healed and fenced; electing nodes hold unreconciled chains. |
+| Existing tests | `dedupe.rs` test 6 is unchanged and passes (its 21 s one-way loss now also starts an election on the client, which goes `Interrupted` and is called off by the host's heartbeat). `membership.rs` no longer expects host `Leave` to be refused. | |
+
+Tested (all in `sim/tests/`, 4 seeds per player count unless noted): `migration.rs` tests 3, 7, 12, 13–14, 18, 19 (follow, and orphan tail), reroute of pending actions, lone survivor `Interrupted` (2 players), host transfer (2, 4, 8), D10 across a transfer, transfer with no successor; `election.rs` tests 15 (3–8 players), 16, 17 (hidden cards), unresponsive candidate; `conflict.rs` tests 20 (5, 8), 21 (5, 7, 8), 22–23 (4, 6, 8) plus refusal of actions and `Leave` while fenced, and no false fencing under 10% duplication; `lifecycle.rs` test 32 (two forms), `End`, migration under 2% loss and 5% duplication. A one-off sweep of 32 seeds × {3, 4, 5, 8} players over host death, return with an orphan tail and split fencing passed with the invariant checker on every step; it is not kept (the sweep is M8).
+
+Not tested in M6: real transports and devices; cut-link splits and redial (M7, D6); C-7 grace expiry (M7); election under asymmetric partitions beyond one blocked direction (risk below); more than 8 players (out of scope).
 
 ---
 
@@ -656,6 +719,8 @@ Connectivity states in M3 are `Connected`, `Degraded` (silent for `peer_suspect_
 - **Canonical encodings** (§6) must be frozen before the first cross-platform interop release. After that, changing them needs a protocol minor/major decision.
 - **Full chain retention (C-10)** grows linearly with the number of turns. This is fine for casual sessions (~250 B per commit). Revisit if a game exceeds ~10⁵ commits, and any compaction must satisfy ACT-004.
 - **Invites are host-local (C-16).** If apps need invites to survive migration, Phase 4 can replicate invite verifiers in policy metadata.
-- **A member whose link drops stays disconnected until M7.** M4 syncs a member that missed commits while its links stayed up, but nothing redials a lost link yet.
+- **A member whose link drops stays disconnected until M7.** M4 syncs a member that missed commits while its links stayed up, but nothing redials a lost link yet. M6 elections and fencing work only over links that stay up.
+- **A peer that holds a commit no reachable member had at election time** (it got the dying host's last commit but was unreachable) fences when it returns (C-13: a commit another peer holds is never discarded). Correct, but harsh for that case; revisit with M7 reconnect.
+- **A failed round excludes its candidate**, so a lost `HOST_PROPOSE` can hand the term to the next member in line. Safe, but the host may not be the lowest join order.
 - **Join retries use the same candidate `peer_id`.** If a `JOIN_ACCEPT` is lost after the host committed, the retry is refused with `PEER_ID_CONFLICT` and the host holds a member that never arrived. M7 reconnect (`RECONNECT_HELLO` with the secret) is the recovery path; until then the host would have to `remove_peer` it.
 - **Reconnect secret over the sim transport** is fine in Phase 1. Real transports must be encrypted (Iroh is; Nearby/Wi-Fi Aware must use secure modes, per §50.2).

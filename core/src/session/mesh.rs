@@ -183,7 +183,7 @@ impl SessionCore {
         let (host, term) = self
             .session
             .as_ref()
-            .map(|s| (s.host.as_bytes().to_vec(), s.chain.term().get()))
+            .map(|s| (s.host.as_bytes().to_vec(), s.term.get()))
             .unwrap_or_default();
         let body = Body::ReconnectReject(pb::ReconnectReject {
             reason: reason as i32,
@@ -317,6 +317,8 @@ impl SessionCore {
         p.last_seen = now;
         if p.connectivity == PeerConnectivity::Degraded {
             self.set_connectivity(cx, peer, PeerConnectivity::Connected);
+            // After a silent split heals, the other side learns our authority.
+            self.reannounce(cx, peer);
         }
     }
 
@@ -349,6 +351,9 @@ impl SessionCore {
         self.tick_leave(cx);
         if self.state == super::types::SessionState::Ended {
             return;
+        }
+        if self.conflict.is_none() {
+            self.tick_election(cx);
         }
 
         let due: Vec<PeerId> = self

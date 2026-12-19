@@ -21,7 +21,7 @@ recovery — with no backend server.
 design your game state and rules, the session lifecycle, events, hidden
 information, recovery, invites, configuration, testing, and a checklist.
 
-> The session API is still being built (Phase 1, milestones M1 to M4 done). The guide
+> The session API is still being built (Phase 1, milestones M1 to M6 done). The guide
 > marks planned APIs explicitly; its game-design guidance applies today.
 
 ## Building
@@ -34,6 +34,7 @@ cargo test --workspace
 
 ## Documentation
 
+- [CLAUDE.md](CLAUDE.md) — working rules for coding agents (scope, ask-before-deciding, testing)
 - [V2 Decisions](docs/Turn_Based_Multiplayer_Harness_V2_Decisions.md) — canonical architecture decisions
 - [V2 Implementation Spec](docs/Turn_Based_Multiplayer_Harness_V2_Implementation_Spec.md)
 - [V2 AI Context](docs/Turn_Based_Multiplayer_Harness_V2_AI_Context.md)

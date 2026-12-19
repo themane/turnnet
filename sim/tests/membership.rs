@@ -212,13 +212,8 @@ fn remove_and_leave_are_checked() {
     );
     assert_eq!(last_rejection(&w, host), Some(CommandError::UnknownPeer));
 
-    // A host with members cannot leave until host transfer exists.
-    w.command(host, Command::Leave);
-    assert!(matches!(
-        last_rejection(&w, host),
-        Some(CommandError::Unsupported(_))
-    ));
-    assert_eq!(w.node(host).core.state(), SessionState::ConnectedHost);
+    // A host with members hands over instead of leaving at once: see
+    // `migration.rs` (graceful transfer).
 
     // An idle device has nothing to leave.
     let idle = w.add_client(client_opts());

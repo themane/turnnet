@@ -60,6 +60,8 @@ enum JoinRejectReason {
   JOIN_REJECT_REASON_NOT_AUTHORITY = 7;
   JOIN_REJECT_REASON_SESSION_ENDED = 8;
   JOIN_REJECT_REASON_APP_MISMATCH = 9;
+  // The joiner runs a different state replication policy (Capabilities.policy_id).
+  JOIN_REJECT_REASON_POLICY_MISMATCH = 10;
 }
 
 enum ReconnectRejectReason {

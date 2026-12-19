@@ -265,6 +265,8 @@ V2 keeps the V1 session model—authoritative host, deterministic host migration
 - Event sourcing/delta-only replication as the default state model.
 - Rollback netcode.
 - Real-time action/FPS latency semantics.
+- Library-level turn timers, simultaneous-move rounds, or other time-based game features.
+- Quiz/trivia, party, real-time or high-graphics games as design targets.
 - Serious malicious-host cheat prevention.
 - Cryptographically fair randomness protocol.
 - Automatic cross-family racing between Nearby/Wi-Fi Aware and Iroh.
@@ -343,3 +345,27 @@ These decisions resolve points the V2 baseline left open. They were agreed befor
 | PRIV-008 | Commit metadata carries the sorted migration-eligible peer list; `migration_eligibility_digest` is its hash. [C-15] | **Required** |
 | REC-006 | The admitting host issues each peer a random 256-bit reconnect secret; the committed roster stores only its `reconnect_verifier`, so any later host can authenticate reconnects. [C-11] | **Required** |
 | INV-007 | Join capabilities are host-local and are not replicated; invites issued by a previous host are invalid after migration. [C-16] | **Required** |
+
+## 25. Scope and process clarifications (2026-12-19)
+
+Agreed with the project owner. `CLAUDE.md` at the repository root carries the working rules for coding agents.
+
+| ID | Decision | Status |
+|---|---|---|
+| SCOPE-008 | Reference games are card games, Ludo, tic-tac-toe, chess-like games, and turn-based games very similar to them. Quiz/trivia, party, real-time and high-graphics games are not targets. Where generality costs simplicity or network speed, choose simplicity and speed. | **Required** |
+| SCOPE-009 | TurnNet has no turn timers, simultaneous-move rounds, or other time-based game features. Games that want them implement them in game code. | **Required** |
+| SCOPE-010 | Confirmed owner decisions, not candidates for removal: the three play profiles (MODE-001 to MODE-003); host migration including split-brain fencing and hidden-state recovery (SCOPE-006, HM-*, PRIV-*); state payload limits of 1 MiB default and 16 MiB hard cap. | **Required** |
+| PROC-001 | Before implementing, ask the project owner, with options and a recommendation, about any choice that adds, removes or narrows a feature, genre, transport or platform; changes the public API, wire protocol or an architecture decision; trades simplicity against generality; adds a dependency or infrastructure; or deviates from the milestone plan. Record the answer in these docs in the same change. | **Required** |
+| PROC-002 | The owner reviews through tests and docs, not code. Every behavior change ships with tests (simulator at 2, 4 and 8 players over several seeds, failure paths included), and each change summary states what was and was not tested. | **Required** |
+| TEST-006 | When Phase 1 is complete, raise Docker-based multi-process simulation (one container per peer at 2, 4 and 8 peers, network faults via `tc netem`, container kill/restart) with the owner before Phase 2 transport work. It needs owner approval per PROC-001. | **Required** |
+
+## 26. Host migration clarifications (2026-12-19, M6)
+
+Agreed with the project owner before M6 was implemented; detail in `Phase1_Implementation_Plan.md` ("M6 decisions", D9–D10) and `protocol.md` §3.8.
+
+| ID | Decision | Status |
+|---|---|---|
+| HM-013 | An election candidate must already hold the migration base (the highest compatible head among the reachable members' views). Among reachable, active, `host_capable`, migration-eligible members at the base, the lowest `join_order` wins. Candidates never fetch state before proposing; behind members catch up from the new host after activation. Reason: under hidden-information policies no other member can hand a behind candidate the state without leaking private data. [D9] | **Required** |
+| ACT-007 | Refines ACT-005. Under the reject policy an action is stale when `expected_state_version` differs from the head's, or when the commit that produced the head's state version has a term above `expected_term`. Membership commits and a host change with an unchanged game state do not make an action stale. [D10] | **Required** |
+| HM-014 | A host after the session's first term re-sends `HOST_ANNOUNCE` with its term's base to a member that sends an older term, recovers from `Degraded`, or has not confirmed (`HOST_ACK` or `STATE_ACK`) that it follows this host; at most once per heartbeat interval per member. This is how a returning former host and the sides of a healed split meet the current authority and follow or fence (HM-007, HM-008, HM-012). | **Required** |
+| HM-015 | A peer's authority term can be above its head commit's term: a new host's term starts at its announcement, with no fabricated commit (Spec §21.1). Envelopes carry the current authority term. | **Required** |

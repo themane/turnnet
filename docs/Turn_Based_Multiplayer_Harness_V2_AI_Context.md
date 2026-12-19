@@ -47,7 +47,7 @@ If documents conflict, the Decisions file wins on architecture. The Implementati
 
 TurnNet is an engine-agnostic multiplayer networking/session library for casual, low-bandwidth, turn-based games. It is not a Ludo library and must not contain game-specific logic.
 
-Target games include board games, card games, chess-like games, quiz games, party games, and similar turn-based experiences.
+Target games are card games, Ludo, tic-tac-toe, chess-like games, and turn-based games very similar to them. Quiz/trivia, party, real-time and high-graphics games are not targets. Prefer simpler code and faster network handling over generality (Decisions SCOPE-008/SCOPE-009).
 
 V2 supports 2-8 players. Every participating application includes both host and client capability. One peer is authoritative at a time, but authority can migrate when the host disappears or leaves.
 
@@ -516,14 +516,17 @@ Default election for a suspected/dead host:
 
 1. start from committed members known in the latest membership epoch;
 2. reconcile to the highest verifiable compatible committed head;
-3. require candidate to possess/reconstruct that head;
+3. require the candidate to already hold that head (no state fetch before proposing; behind members sync from the new host afterwards; Decisions HM-013);
 4. require `host_capable = true`;
 5. require `migration_eligible = true`;
 6. choose the smallest `join_order` among equally eligible reachable candidates;
 7. proposed new host uses `term + 1` and references the exact base commit index/hash;
 8. peers acknowledge the migration barrier;
 9. default casual policy may resume with at least two mutually reachable session members including the new host;
-10. new host publishes `HOST_ANNOUNCE` and resumes commits.
+10. new host publishes `HOST_ANNOUNCE` and resumes commits; its term starts there, before its first commit (HM-015);
+11. after the first term, a host re-announces to members that show an older term, recover from `Degraded`, or have not confirmed they follow it (HM-014), so a returning old host or a healed split follows or fences.
+
+Stale action context (default reject) means the head's state version differs from `expected_state_version`, or was produced in a term above `expected_term`; membership commits and host changes alone do not make a move stale (ACT-007).
 
 No Raft/Paxos implementation is required.
 
@@ -1129,6 +1132,8 @@ V2 is acceptable when:
 - Custom LAN TCP.
 - Iroh unstable custom transports.
 - Real-time FPS/action netcode.
+- Library-level turn timers, simultaneous-move rounds, or other time-based game features.
+- Quiz/trivia, party, real-time or high-graphics games as design targets.
 - Delta-only replication/event sourcing.
 - Rollback netcode.
 - Malicious-host prevention/fair dice.
@@ -1157,7 +1162,10 @@ When modifying V2:
 - keep relay configuration injectable and non-authoritative;
 - keep Local LAN usable with no Internet;
 - preserve deterministic simulated tests before transport-specific debugging;
-- update Decisions + Implementation Spec + AI Context together for architecture changes.
+- update Decisions + Implementation Spec + AI Context together for architecture changes;
+- ask the project owner before deciding anything that changes scope, the public API, the wire protocol, architecture, dependencies, infrastructure, or the milestone plan (PROC-001);
+- ship every behavior change with tests; the owner reviews through tests, not code (PROC-002);
+- when Phase 1 is complete, raise Docker multi-container simulation with the owner before Phase 2 transport work (TEST-006).
 
 ## 40. External Iroh reference baseline
 

@@ -240,17 +240,31 @@ impl SessionCore {
         {
             return cx.diag(Diagnostic::WrongSession { link });
         }
-        // 4. Term (authenticated traffic only).
-        if bound.is_some()
+        // 4. Term (authenticated traffic only). Election and fencing
+        // messages carry their own term rules and are checked by their handlers.
+        let authority_msg = matches!(
+            body,
+            Body::HostSuspected(_)
+                | Body::HostPropose(_)
+                | Body::HostAck(_)
+                | Body::HostAnnounce(_)
+                | Body::HostTransfer(_)
+                | Body::AuthorityConflict(_)
+        );
+        if let Some(peer) = bound
+            && !authority_msg
             && let Some(s) = &self.session
         {
-            let local = s.chain.term().get();
+            let local = s.term.get();
             if env.term < local {
-                return cx.diag(Diagnostic::StaleTerm {
+                cx.diag(Diagnostic::StaleTerm {
                     link,
                     remote_term: env.term,
                     local_term: local,
                 });
+                // A member still in an older term missed our announcement.
+                self.mark_seen(cx, peer);
+                return self.reannounce(cx, peer);
             }
             if env.term > local {
                 return cx.diag(Diagnostic::UnexpectedMessage {
@@ -288,7 +302,8 @@ impl SessionCore {
                 | Body::StateSyncRequest(_)
                 | Body::StateSyncResponse(_)
                 | Body::PeerLeft(_)
-        );
+                | Body::SessionEnd(_)
+        ) || authority_msg;
         if needs_bound && bound.is_none() {
             cx.diag(Diagnostic::UnexpectedMessage {
                 link,
@@ -300,6 +315,10 @@ impl SessionCore {
                 pb::ErrorCode::Unauthenticated,
                 "not authenticated",
             );
+        }
+        // A fenced session only keeps links alive (Spec §30.2).
+        if self.conflict.is_some() && !matches!(body, Body::Hello(_) | Body::Error(_)) {
+            return;
         }
         match body {
             Body::Hello(h) => self.on_hello(cx, link, h),
@@ -320,6 +339,13 @@ impl SessionCore {
             Body::StateSyncRequest(r) => self.on_state_sync_request(cx, link, r),
             Body::StateSyncResponse(r) => self.on_state_sync_response(cx, link, r),
             Body::PeerLeft(p) => self.on_peer_left(cx, link, p),
+            Body::SessionEnd(e) => self.on_session_end(cx, link, e),
+            Body::HostSuspected(m) => self.on_host_suspected(cx, link, m),
+            Body::HostPropose(m) => self.on_host_propose(cx, link, m),
+            Body::HostAck(m) => self.on_host_ack(cx, link, m),
+            Body::HostAnnounce(m) => self.on_host_announce(cx, link, m),
+            Body::HostTransfer(m) => self.on_host_transfer(cx, link, m),
+            Body::AuthorityConflict(m) => self.on_authority_conflict(cx, link, m),
             Body::Error(e) => {
                 cx.diag(Diagnostic::UnexpectedMessage {
                     link,
