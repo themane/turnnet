@@ -34,30 +34,30 @@ macro_rules! counter {
     };
 }
 
-counter!(
+counter! {
     /// Host generation. The first host uses term 1; each migration/transfer advances it.
     Term(u64), INITIAL = 1
-);
-counter!(
+}
+counter! {
     /// Game-state version. The initial state is version 0; each accepted action adds one.
     StateVersion(u64), INITIAL = 0
-);
-counter!(
+}
+counter! {
     /// Committed roster generation. Starts at 1; advances only on committed roster changes.
     MembershipEpoch(u64), INITIAL = 1
-);
-counter!(
+}
+counter! {
     /// Total-order authoritative commit sequence. The initial commit is index 1.
     CommitIndex(u64), FIRST = 1
-);
-counter!(
+}
+counter! {
     /// Session-monotonic admission order. The creating host is 0; values are never reused.
     JoinOrder(u32), FIRST_HOST = 0
-);
-counter!(
+}
+counter! {
     /// Per-peer route binding generation; increases on every authenticated route change.
     RouteGeneration(u64)
-);
+}
 
 #[cfg(test)]
 mod tests {
