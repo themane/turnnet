@@ -78,7 +78,7 @@ Derived design choices (no question needed, listed so reviewers can see them):
 | C-18 | Non-host reconnect target | A non-host that receives `RECONNECT_HELLO` answers `RECONNECT_REJECT{NOT_AUTHORITY}` with the current host's `peer_id`, term and route. The reconnecting peer then dials the host. |
 | C-19 | Envelope body | The protobuf `oneof body` replaces the conceptual `message_type` + `payload` pair. An unset or unknown `oneof` is treated as an unknown message type. |
 
-**Doc sync (DOC-003):** these clarifications are recorded in V2 Decisions §24 (PROTO-007/008, ARCH-010, JOIN-001, REL-005, HM-011/012, ACT-005/006, STATE-009, PRIV-008, REC-006, INV-007).
+**Doc sync (DOC-003):** these clarifications are recorded in V2 Decisions §24 (PROTO-007/008, ARCH-010, JOIN-001, REL-005, HM-011/012, ACT-005/006, STATE-009, PRIV-008, REC-006, INV-007). C-17 is recorded in §28 (PROTO-009, M8); C-18 is REC-010 (§27). C-1, C-4, C-9 and C-12 are project setup and stay here.
 
 ---
 
@@ -608,7 +608,7 @@ Extra tests:
 | M5 ✅ | Visibility policy, eligibility, hidden-state fixture | tests 28–30 |
 | M6 ✅ | Election, barrier, transfer, conflict fencing, orphan tail | tests 3, 7, 12–23, 32 |
 | M7 ✅ | Reconnect auth, route rebinding, recovery blob, lifecycle, C-7, cut-link splits (D6), idempotent re-accept (D14) | tests 8, 24–27, 9–10 with redial |
-| M8 | Seed sweep, invariant checker, docs, Decisions update | definition of done |
+| M8 ✅ | Seed sweep, invariant checker, docs, Decisions update | definition of done |
 
 After M8, before any Phase 2 work: raise Docker multi-process simulation with the owner (Decisions TEST-006). Every milestone follows PROC-001 (ask before deciding) and PROC-002 (tests are the review).
 
@@ -764,6 +764,50 @@ Tested (all in `sim/tests/`, 4 seeds per player count unless noted, invariant ch
 
 Not tested in M7: real transports, devices, Nearby and Wi-Fi Aware; real mobile backgrounding (only the reported lifecycle is simulated); route changes of a running process; reordering (outside the `PeerLink` contract); the 1 000-seed soak (M8).
 
+### M8 decisions (agreed 2026-12-20, before implementation)
+
+| ID | Topic | Decision |
+|---|---|---|
+| D16 | Branch | M8 is built on `m8-soak-docs`, branched from `main` after M7 was merged (PR #4). |
+| D17 | 1 000-seed soak | **Local `--ignored` tests only.** Soak tests are `#[ignore]` and run in release mode before M8 is reported done; the result is recorded in "M8 as built". No new CI job. |
+| D18 | Randomized fault schedule | **Added.** For each seed, a generated schedule of moves, host and member kills, restarts from the recovery blob, partitions, cut links and lifecycle flips at 2–8 players. The invariant checker runs on every step, and every live member must converge after the faults heal. Each failing seed found becomes a fixed regression case in the normal test run. |
+| D19 | Guide §12 `Scenario` builder | **Not built.** The guide documents the real `SimWorld` API instead. No new public API. |
+| D20 | Frame reordering (§8 adversarial mode) | **Built and tested.** A per-direction reorder fault is added to the sim links. Reordering is outside the `PeerLink` contract, so these tests check safety (the invariant checker never fires, no double commit, no divergence), not that play always continues. |
+| D21 | Two elections won the same term (found by the soak, seed 81213) | **Term floor** (owner's choice, 2026-12-20). Each device remembers the highest term seen on an authenticated member link; a candidate proposes above it. No wire change. Decisions HM-016. |
+
+Also required by the definition of done (no question needed): `docs/state_commit_model.md`, `docs/host_migration.md` and `docs/recovery.md`; *planned* markers removed from the Game Integration Guide and Session API for shipped features; C-items and M6–M8 decisions checked against the V2 Decisions file (DOC-003).
+
+### M8 as built: deviations from this plan
+
+Found by the soak and fixed without a question (they complete M6 rules; no wire or API change). Recorded as Decisions HM-017 and HM-018.
+
+| ID | Topic | As built | Why |
+|---|---|---|---|
+| D22 | Lost conflict notice (seed 81751) | A fenced device repeats `AUTHORITY_CONFLICT` to every linked member once per heartbeat interval, instead of the heartbeat. | The notice was sent once. Lost in a silent split, it left members following a fenced host forever, heard as alive by its heartbeats. |
+| D23 | Divergent sync request (seed 81805) | A host that gets `STATE_SYNC_REQUEST` from a member whose head is not on its chain fences (`SameIndexDifferentHash`). | The host only logged it (a leftover "fencing arrives with M6" note). A member that returned on another branch and followed a host whose base was ahead of it retried its sync forever. |
+
+Other deviations:
+
+| Plan | As built | Why |
+|---|---|---|
+| §8 invariant "at most one active host per non-conflicted term" | Still immediate, except for two hosts elected on two sides of an earlier split (the sim now remembers every split since `forget_split`): they must fence within 20 s of meeting. | Seed 81953: two sides of one split each elected a legitimate term-2 host, then a new split put both on one side before they met. |
+| §8 invariant "every adopted chain is a prefix of the authoritative chain" | Followers of one host in one term may disagree on a commit for at most 20 s; then the session must be fenced. | A member returning behind its host on another branch follows it at once and learns of the fork at its first sync (D23). It never adopts the other branch's commits meanwhile. Before D23 the disagreement lasted forever; the checker now catches that. |
+| `restart_chain.rs` | Cut-off length is `3 s + (seed mod 32) × 0.5 s`. | The 1 000-run sweep reached seeds whose cut-off passed the 60 s grace period, a test artifact. |
+| Guide §12 | Documents the real `SimWorld`. The simulator runs only TurnNet's fixture games, not an app's `GameAdapter`. | D19. The guide example is a test (`guide_example.rs`). |
+| Decisions numbering | The M7 lifecycle decision is now REL-007 (REL-005 was used twice). | Found while checking DOC-003. |
+
+Tested (all in `sim/tests/`, invariant checker after every step):
+
+- `reorder.rs` (D20): 30% of frames held back up to 400 ms plus 5% duplicated. Concurrent play at every count from 2 to 8: every action resolves exactly once, counters match the number of commits, one host after reordering stops. Host death mid-play (3, 4, 8): survivors elect, nothing commits twice. Member and host restarts from the blob (2, 4, 8). 4 seeds each; 1 001 runs under `--ignored`. In these scenarios play also continued, but D20 promises only safety.
+- `chaos.rs` (D18): random schedules of 6–14 events at 2–8 players (players = 2 + seed mod 7), reject or advisory stale-action policy. At the end every fault heals and every killed device restarts from its last blob. Checks: at most one outcome per action and no double commit; every device still in the session follows one host and holds its head, unless fenced after a split long enough to elect (fencing without one fails), and fenced devices reported it; a device ends only with `NoSurvivors` or `ReconnectFailed` and only if it was cut off or restarted; the host group can still play. 48 seeds plus the 4 regression seeds in the normal run. **The 1 000-seed soak passed**: 5 927 moves, 1 019 kills, 1 894 splits; 515 device-outcomes fenced, 134 ended, the rest converged.
+- `soak_findings.rs`: D21 (5, 6, 8), D22 (4, 6, 8), D23 (5, 6, 8), 4 seeds each. Each test was run with its fix removed and failed, and passes with it.
+- `restart_chain.rs`: the sweep is now 200 seeds × {2, 3, 4, 5, 8} (1 000 runs) under `--ignored`; it passed.
+- `guide_example.rs`: the Guide §12 example over 8 seeds.
+
+Docs: `state_commit_model.md`, `host_migration.md` and `recovery.md` written; Guide and Session API status updated, Guide §12 and §14 rewritten; protocol §3.8, Spec §28.4 and §30.2, AI Context §17 and Decisions §28 (TEST-007..009, HM-016..018) updated.
+
+Not tested in M8: real transports, devices, Nearby and Wi-Fi Aware; real mobile backgrounding; route changes of a running process; multi-process runs (TEST-006, Docker: to be raised with the owner before Phase 2).
+
 ---
 
 ## 11. Risks and items to revisit
@@ -777,4 +821,5 @@ Not tested in M7: real transports, devices, Nearby and Wi-Fi Aware; real mobile 
 - **Join retries use the same candidate `peer_id`.** Fixed in M7 (D14) for a retry from the same transport. A joiner that never retries (it gave up, or its app died) still leaves a member the host must remove after `PeerReconnectGraceExpired`.
 - **Redial traffic.** A member that stays an active member but never returns is redialed every four heartbeat intervals (8 s) by each newer member, for as long as the app does not remove it. Cheap for 2–8 players; the app should remove members after `PeerReconnectGraceExpired`.
 - **A restarted former host triggers an election at once** (REC-008), even if its blob is current. One extra term per host restart; play pauses for about one election round.
+- **Two lone survivors in different terms do not elect together** (found by M8 while scripting D23). Each follows a different dead host, so each ignores the other's `HOST_SUSPECTED` ("suspects another host"), and both end with `NoSurvivors` after the grace period. Safe, but the session ends. Needs overlapping splits plus two host deaths, so rare; revisit if it shows up in practice.
 - **Reconnect secret over the sim transport** is fine in Phase 1. Real transports must be encrypted (Iroh is; Nearby/Wi-Fi Aware must use secure modes, per §50.2).

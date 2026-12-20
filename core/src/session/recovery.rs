@@ -224,6 +224,7 @@ impl SessionCore {
             auth_state: None,
             host,
             term,
+            term_floor: term,
             term_base: None,
             joinable: b.joinable,
             invites: InviteStore::default(),

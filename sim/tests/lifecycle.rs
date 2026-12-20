@@ -106,6 +106,7 @@ fn migration_survives_frame_loss() {
             w.set_default_faults(Faults {
                 drop_per_mille: 20,
                 duplicate_per_mille: 50,
+                ..Default::default()
             });
             let survivors = without(&nodes, &[nodes[0]]);
             w.kill(nodes[0]);

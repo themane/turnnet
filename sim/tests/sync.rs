@@ -139,6 +139,7 @@ fn seed_sweep_under_frame_loss_converges() {
         w.set_default_faults(Faults {
             drop_per_mille: 150,
             duplicate_per_mille: 50,
+            ..Default::default()
         });
         let mut ids = Vec::new();
         for round in 0..3u8 {

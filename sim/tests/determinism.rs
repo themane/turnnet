@@ -29,6 +29,7 @@ fn same_seed_with_play_and_faults_gives_identical_traces() {
         w.set_default_faults(turnnet_sim::Faults {
             drop_per_mille: 100,
             duplicate_per_mille: 100,
+            ..Default::default()
         });
         for round in 0..3u8 {
             for &n in &nodes {

@@ -310,11 +310,25 @@ impl SessionCore {
         if let Some(h) = &r.local_head {
             let ours = s.chain.get(CommitIndex::new(h.commit_index));
             if ours.is_some_and(|m| m.commit_hash.as_bytes()[..] != h.commit_hash[..]) {
-                // Divergent history; fencing arrives with M6.
-                return cx.diag(Diagnostic::SyncFailed {
+                // A member holds a different commit at an index we hold: the
+                // branches diverged (plan §7.8). Fence, and pass it on.
+                cx.diag(Diagnostic::SyncFailed {
                     link,
                     detail: "requester's head is not on our chain".into(),
                 });
+                let remote = convert::hash(&h.commit_hash).ok().map(|commit_hash| {
+                    super::events::CommitHead {
+                        term: crate::ids::Term::new(h.term),
+                        commit_index: CommitIndex::new(h.commit_index),
+                        commit_hash,
+                    }
+                });
+                return self.enter_conflict(
+                    cx,
+                    super::events::ConflictKind::SameIndexDifferentHash,
+                    remote,
+                    None,
+                );
             }
         }
         let from = CommitIndex::new(r.from_commit_index.max(1));

@@ -14,7 +14,7 @@ source_of_truth: core/src/session/ (this file follows the code; Phase1_Implement
 
 Reference for the sans-IO `SessionCore`. The tutorial view is the [Game Integration Guide](Game_Integration_Guide.md) §5.
 
-> **Status: draft.** Everything marked *(M3)* to *(M7)* exists and is tested. Items marked *planned* do not exist yet. Pre-1.0: signatures may still change.
+> **Status: draft, Phase 1 complete.** Everything marked *(M3)* to *(M7)* exists and is tested; M8 added no API (only internal fixes found by the soak, see the Phase 1 Plan's "M8 as built"). Items marked *planned* do not exist yet. Pre-1.0: signatures may still change.
 
 | Area | Milestone |
 |---|---|

@@ -218,6 +218,7 @@ fn submit_needs_a_session_and_a_free_action_id() {
         turnnet_sim::Faults {
             drop_per_mille: 1000,
             duplicate_per_mille: 0,
+            ..Default::default()
         },
     );
     let cmd = Command::SubmitAction {

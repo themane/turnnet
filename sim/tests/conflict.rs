@@ -186,6 +186,7 @@ fn ordinary_migration_does_not_fence() {
             w.set_default_faults(turnnet_sim::Faults {
                 drop_per_mille: 0,
                 duplicate_per_mille: 100,
+                ..Default::default()
             });
             assert!(play(&mut w, nodes[1], &[1]).is_ok());
             w.run_for(100);

@@ -323,6 +323,9 @@ impl SessionCore {
     }
 
     fn send_heartbeats(&mut self, cx: &mut Cx<'_>) {
+        if self.conflict.is_some() {
+            return self.send_conflict_notice(cx);
+        }
         let (Some(head), Some(me), Some(s)) = (self.head_pb(), self.my_peer_id(), &self.session)
         else {
             return;

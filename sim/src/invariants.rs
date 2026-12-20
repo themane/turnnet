@@ -4,7 +4,16 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use turnnet_core::session::{Diagnostic, SessionState};
 
+use turnnet_core::session::Millis;
+
 use crate::world::{NodeId, SimNode};
+
+/// How long two followers of one host in one term may disagree on a commit
+/// before the session must have fenced (M8). A device that returns behind
+/// its host follows it at once and learns that its own branch differs only
+/// when its first sync is refused, within a heartbeat or a sync retry. It
+/// never adopts the other branch's commits meanwhile.
+pub const DIVERGENCE_GRACE_MS: u64 = 20_000;
 
 /// Highest values a node has shown; they must never go down, except through
 /// an orphan-tail discard the node reported (C-13).
@@ -23,11 +32,23 @@ pub struct Watermark {
 #[derive(Debug, Default, Clone)]
 pub struct Scope {
     pub sides: BTreeMap<NodeId, u32>,
+    /// Sides of earlier splits since the last `forget_split`. Two hosts
+    /// elected on different sides of an earlier split may end up on the
+    /// same side of a later one before they have met and fenced.
+    pub earlier: Vec<BTreeMap<NodeId, u32>>,
+    /// Pairs whose chains differ, and since when.
+    pub diverged_since: BTreeMap<(NodeId, NodeId), Millis>,
+    /// Pairs hosting the same term, and since when.
+    pub dual_since: BTreeMap<(NodeId, NodeId), Millis>,
 }
 
 impl Scope {
     fn apart(&self, a: NodeId, b: NodeId) -> bool {
         self.sides.get(&a) != self.sides.get(&b)
+    }
+
+    fn were_apart(&self, a: NodeId, b: NodeId) -> bool {
+        self.earlier.iter().any(|s| s.get(&a) != s.get(&b))
     }
 }
 
@@ -43,7 +64,7 @@ fn settled(n: &SimNode) -> bool {
         )
 }
 
-pub fn check(nodes: &mut [SimNode], scope: &Scope) -> Result<(), String> {
+pub fn check(nodes: &mut [SimNode], scope: &mut Scope, now: Millis) -> Result<(), String> {
     // Monotonic counters, per node.
     for n in nodes.iter_mut() {
         let discards = n
@@ -115,6 +136,7 @@ pub fn check(nodes: &mut [SimNode], scope: &Scope) -> Result<(), String> {
         .iter()
         .filter(|n| n.core.commit_chain().is_some() && settled(n))
         .collect();
+    let mut diverged = BTreeMap::new();
     for (i, a) in live.iter().enumerate() {
         for b in &live[i + 1..] {
             let (ca, cb) = (
@@ -128,20 +150,37 @@ pub fn check(nodes: &mut [SimNode], scope: &Scope) -> Result<(), String> {
             }
             let common = ca.head_index().min(cb.head_index());
             if ca.get(common).map(|m| m.commit_hash) != cb.get(common).map(|m| m.commit_hash) {
-                return Err(format!(
-                    "nodes {} and {} diverged at commit {}",
-                    a.id.0, b.id.0, common
-                ));
+                let key = (a.id, b.id);
+                let since = scope.diverged_since.get(&key).copied().unwrap_or(now);
+                if now.since(since) > DIVERGENCE_GRACE_MS {
+                    return Err(format!(
+                        "nodes {} and {} diverged at commit {} for {} ms without fencing",
+                        a.id.0,
+                        b.id.0,
+                        common,
+                        now.since(since)
+                    ));
+                }
+                diverged.insert(key, since);
             }
         }
     }
+    scope.diverged_since = diverged;
+    let mut dual = BTreeMap::new();
     for (i, a) in live.iter().enumerate() {
         for b in &live[i + 1..] {
             let both_host = a.core.is_host() && b.core.is_host();
             let same = a.core.commit_chain().map(|c| c.session_id())
                 == b.core.commit_chain().map(|c| c.session_id())
                 && a.core.term() == b.core.term();
-            if both_host && same && !scope.apart(a.id, b.id) {
+            if !both_host || !same || scope.apart(a.id, b.id) {
+                continue;
+            }
+            // Elected on two sides of an earlier split: they must fence
+            // once they meet. Otherwise one term never has two hosts.
+            let key = (a.id, b.id);
+            let since = scope.dual_since.get(&key).copied().unwrap_or(now);
+            if !scope.were_apart(a.id, b.id) || now.since(since) > DIVERGENCE_GRACE_MS {
                 return Err(format!(
                     "nodes {} and {} both host term {:?}",
                     a.id.0,
@@ -149,7 +188,9 @@ pub fn check(nodes: &mut [SimNode], scope: &Scope) -> Result<(), String> {
                     a.core.term()
                 ));
             }
+            dual.insert(key, since);
         }
     }
+    scope.dual_since = dual;
     Ok(())
 }

@@ -64,6 +64,10 @@ pub(super) struct Session {
     /// The current authority term. At least the head commit's term: a new
     /// host's term starts at its announcement, before its first commit.
     pub term: Term,
+    /// The highest term seen on an authenticated member link (M8 D21). A
+    /// candidate proposes above it, so two elections that did not hear of
+    /// each other cannot both win the same term. Never below `term`.
+    pub term_floor: Term,
     /// Host only: what this term builds on, re-sent in `HOST_ANNOUNCE`.
     pub term_base: Option<super::election::Base>,
     pub joinable: bool,
@@ -396,6 +400,7 @@ impl SessionCore {
             auth_state: Some(opts.initial_game_state),
             host: peer_id,
             term: Term::INITIAL,
+            term_floor: Term::INITIAL,
             term_base: Some(base),
             joinable: true,
             invites: InviteStore::default(),

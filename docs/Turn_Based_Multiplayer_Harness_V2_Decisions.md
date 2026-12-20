@@ -376,7 +376,7 @@ Agreed with the project owner before M7 was implemented; detail in `Phase1_Imple
 
 | ID | Decision | Status |
 |---|---|---|
-| REL-005 | `Lifecycle::Background` makes the device not `host_capable`. A backgrounded host keeps its role; if it goes silent the members elect a successor and it follows on return. `SessionInterrupted` is raised when a backgrounded device has no links left. [D12] | **Required** |
+| REL-007 | `Lifecycle::Background` makes the device not `host_capable`. A backgrounded host keeps its role; if it goes silent the members elect a successor and it follows on return. `SessionInterrupted` is raised when a backgrounded device has no links left. [D12] | **Required** |
 | REL-006 | A device that cannot get back to a working host ends after `reconnect_grace_period`: `SessionEnded{NoSurvivors}` if it is `Interrupted` (an election found no other member, C-7), `SessionEnded{ReconnectFailed}` if it is still `Reconnecting` or its host refused its reconnect secret. The app may restore from a saved blob later. [D13] | **Required** |
 | JOIN-002 | A `JOIN_REQUEST` retry for a candidate the host admitted but never heard from, from the same transport identity, gets the same `JOIN_ACCEPT` again (same secret and join order) instead of `PEER_ID_CONFLICT`. The host keeps that secret in memory only until the member is first heard from. [D14] | **Required** |
 | REC-007 | The app gets the recovery blob on demand (`export_recovery_blob`); there is no blob-changed event. [D15] | **Required** |
@@ -390,3 +390,19 @@ Derived during M7 without a question, then accepted by the owner on 2026-12-20 (
 | REC-010 | `RECONNECT_HELLO{mesh=false}` asks to be taken back by the host. The host accepts and rebinds the route (`route_generation` + 1, `PEER_ROUTE_UPDATE` to all); a member following a linked host answers `NOT_AUTHORITY` with that host's route (C-18); any other member accepts it as a member link so the two can elect (C-7). `RECONNECT_ACCEPT` carries no commits; catch-up uses `HOST_ANNOUNCE` and `STATE_SYNC_RESPONSE`. | **Required** |
 | REC-011 | `PEER_ROUTE_UPDATE` is accepted from the current host or from the peer itself, and replaces a stored route only with a higher generation. A route proven by an authenticated link also replaces it. | **Required** |
 | ACT-008 | A client that gets `ACTION_REJECT{NOT_AUTHORITY}` keeps the action pending; it goes to the real host after `HostChanged`. The app never sees `ActionRejected{NotAuthority}`. | **Required** |
+
+## 28. Soak findings and test clarifications (2026-12-20, M8)
+
+Agreed with the project owner before or during M8; detail in `Phase1_Implementation_Plan.md` ("M8 decisions", D16–D23) and `protocol.md` §3.8. **Renumbering:** the M7 lifecycle decision was listed as REL-005 in §27, an ID already used in §24 (grace expiry, C-6); it is now **REL-007**. Nothing else changed.
+
+| ID | Decision | Status |
+|---|---|---|
+| TEST-007 | The Phase 1 soak is a set of `--ignored` simulator tests run in release mode before a milestone is reported done (1 000 randomized fault schedules, 1 000 restart chains, 1 001 reordering runs); no CI job. [D17] | **Required** |
+| TEST-008 | The simulator generates random fault schedules per seed (moves, kills, restarts from the blob, partitions, silent splits, lifecycle flips, loss/duplication/reordering). Every failing seed becomes a regression case in the normal run. [D18] | **Required** |
+| TEST-009 | The simulator can reorder frames (`Faults::reorder_per_mille`). Reordering is outside the `PeerLink` contract; tests with it check safety, not liveness. [D20] | **Required** |
+| HM-016 | Each device remembers the highest term seen on any authenticated member link (the term floor). An election candidate proposes a term above both its own term and that floor, so two elections that never heard of each other cannot both win the same term. No wire change. [D21, owner-approved] | **Required** |
+| HM-017 | A fenced device repeats its `AUTHORITY_CONFLICT` notice to every linked member once per heartbeat interval, in place of the heartbeat, so a notice lost in a split is sent again. [D22] | **Required** |
+| HM-018 | A host that receives `STATE_SYNC_REQUEST` from a member whose head is not on the host's chain fences the session (`SameIndexDifferentHash`) instead of ignoring the request. [D23] | **Required** |
+| PROTO-009 | Each receiver keeps a bounded window of recent `message_id`s per sender (default 4 096) and drops repeats. Correctness never depends on it: exactly-once actions come from the commit chain (ACT-006). Recorded late in M8 from the Plan's derived choices. [C-17] | **Required** |
+
+Plan clarifications C-1 (Phase 1 scope), C-4 (toolchain), C-9 (repository layout) and C-12 (edition and licence) are project setup, not product or protocol decisions, and stay in the Plan only. Every other C-item is recorded here (§24, §28) or in protocol.md (C-18: REC-010).
