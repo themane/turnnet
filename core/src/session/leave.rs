@@ -24,9 +24,10 @@ impl SessionCore {
             SessionState::ConnectedHost => self.host_leave(cx),
             // No host to tell during an election; the next host keeps us as a
             // member until it removes us.
-            SessionState::HostSuspected | SessionState::Migrating | SessionState::Interrupted => {
-                self.finish_session(cx, SessionEndReason::Left)
-            }
+            SessionState::HostSuspected
+            | SessionState::Migrating
+            | SessionState::Interrupted
+            | SessionState::Reconnecting => self.finish_session(cx, SessionEndReason::Left),
             SessionState::ConnectedClient => {
                 let (Some(me), Some(host)) = (self.my_peer_id(), self.current_host()) else {
                     return;
@@ -140,6 +141,8 @@ impl SessionCore {
         }
         self.dedupe.remove(&DedupeKey::Peer(peer));
         self.routes.remove(&peer);
+        self.route_gen.remove(&peer);
+        self.pending_accept.remove(&peer);
         self.mesh_retry.remove(&peer);
     }
 
@@ -169,6 +172,8 @@ impl SessionCore {
         self.election = None;
         self.transfer = None;
         self.pending_discard = None;
+        self.pending_accept.clear();
+        self.lost_since = None;
         if was_host {
             cx.out.push(Output::Advertise(None));
         }

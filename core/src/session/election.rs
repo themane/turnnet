@@ -53,7 +53,7 @@ impl Base {
         }
     }
 
-    fn at(new_term: Term, candidate: PeerId, head: &CommitMeta) -> Self {
+    pub(super) fn at(new_term: Term, candidate: PeerId, head: &CommitMeta) -> Self {
         Self {
             new_term,
             candidate,
@@ -136,6 +136,9 @@ pub(super) struct Election {
     pub acked: Option<Base>,
     /// Members answered but none can host.
     pub no_candidate: bool,
+    /// The suspected host restarted and gave up its authority (it came back
+    /// with `RECONNECT_HELLO`); its heartbeats no longer call this off.
+    pub host_returned: bool,
 }
 
 /// A graceful host handover in progress (plan §7.7).
@@ -172,7 +175,7 @@ impl SessionCore {
         let head = s.chain.head();
         Some(View {
             head: head_of(head),
-            host_capable: self.env.config.host_capable,
+            host_capable: self.host_capable(),
             eligible: head.migration_eligible_peers.binary_search(&me).is_ok(),
         })
     }
@@ -225,7 +228,11 @@ impl SessionCore {
         if let Some(e) = &self.election {
             return Some(e.decide_at.map_or(e.deadline, |d| d.min(e.deadline)));
         }
-        if self.state != SessionState::ConnectedClient || self.transfer.is_some() {
+        let following = matches!(
+            self.state,
+            SessionState::ConnectedClient | SessionState::Reconnecting
+        );
+        if !following || self.transfer.is_some() || self.abdicated {
             return None;
         }
         let host = self.current_host()?;
@@ -273,8 +280,10 @@ impl SessionCore {
             proposal: None,
             acked: None,
             no_candidate: false,
+            host_returned: false,
         });
         self.state = SessionState::HostSuspected;
+        self.lost_since.get_or_insert(self.now);
         self.sync_requested_at = None;
         cx.event(SessionEvent::HostSuspected { host: suspected });
         self.broadcast_view(cx);
@@ -295,13 +304,12 @@ impl SessionCore {
         }))
     }
 
+    /// Sends our view to every linked member. A live suspected host ignores
+    /// it; a restarted one joins the election with it.
     fn broadcast_view(&mut self, cx: &mut Cx<'_>) {
         let Some(body) = self.view_body() else { return };
-        let suspected = self.election.as_ref().map(|e| e.suspected);
         for p in self.linked_members() {
-            if Some(p) != suspected {
-                self.send_to_peer(cx, p, body.clone());
-            }
+            self.send_to_peer(cx, p, body.clone());
         }
     }
 
@@ -328,7 +336,11 @@ impl SessionCore {
                 .peers
                 .get(&suspected)
                 .is_none_or(|p| p.connectivity != PeerConnectivity::Connected);
-            if self.state != SessionState::ConnectedClient || !host_silent {
+            let following = matches!(
+                self.state,
+                SessionState::ConnectedClient | SessionState::Reconnecting
+            );
+            if !following || !host_silent {
                 return self.ignore(cx, link, "host is alive here");
             }
             self.start_election(cx, suspected);
@@ -361,10 +373,12 @@ impl SessionCore {
         else {
             return;
         };
+        // Only members that sent a view are in `views`; a live suspected host
+        // never does, a restarted one does and may be elected again.
         let views: Vec<(PeerId, View)> = e
             .views
             .iter()
-            .filter(|(p, _)| **p != e.suspected && (**p == me || self.linked(**p)))
+            .filter(|(p, _)| **p == me || self.linked(**p))
             .map(|(p, v)| (*p, *v))
             .collect();
         // All heads must lie on one chain.
@@ -419,7 +433,8 @@ impl SessionCore {
             candidates = all;
         }
         e.decide_at = None;
-        // HM-006: a host needs at least one other member; alone, wait (C-7 is M7).
+        // HM-006: a host needs at least one other member; alone, wait for a
+        // member to reconnect, or end after the grace period (C-7).
         let choice = if others {
             candidates.first().copied()
         } else {
@@ -487,15 +502,12 @@ impl SessionCore {
             acks: BTreeSet::new(),
         });
         e.deadline = now.saturating_add(timeout);
-        let suspected = e.suspected;
         self.state = SessionState::Migrating;
         let body = Body::HostPropose(pb::HostPropose {
             base: Some(base.to_pb()),
         });
         for p in self.linked_members() {
-            if p != suspected {
-                self.send_to_peer(cx, p, body.clone());
-            }
+            self.send_to_peer(cx, p, body.clone());
         }
     }
 
@@ -532,8 +544,12 @@ impl SessionCore {
             let host_silent = host
                 .and_then(|h| self.peers.get(&h))
                 .is_none_or(|p| p.connectivity != PeerConnectivity::Connected);
+            let following = matches!(
+                self.state,
+                SessionState::ConnectedClient | SessionState::Reconnecting
+            );
             match host {
-                Some(h) if self.state == SessionState::ConnectedClient && host_silent => {
+                Some(h) if following && host_silent => {
                     self.start_election(cx, h);
                 }
                 _ => return self.ignore(cx, link, "no election here"),
@@ -574,7 +590,6 @@ impl SessionCore {
         let jo = self.join_order_of(sender);
         let better = e.views.iter().any(|(p, v)| {
             *p != sender
-                && *p != e.suspected
                 && !e.excluded.contains(p)
                 && (Some(*p) == self.my_peer_id() || self.linked(*p))
                 && base.holds(&v.head)
@@ -648,13 +663,10 @@ impl SessionCore {
         if p.acks.is_empty() {
             return;
         }
-        let waiting = e.views.keys().any(|q| {
-            *q != me
-                && *q != e.suspected
-                && !e.excluded.contains(q)
-                && self.linked(*q)
-                && !p.acks.contains(q)
-        });
+        let waiting = e
+            .views
+            .keys()
+            .any(|q| *q != me && !e.excluded.contains(q) && self.linked(*q) && !p.acks.contains(q));
         if waiting && !at_deadline {
             return;
         }
@@ -687,6 +699,9 @@ impl SessionCore {
         s.term_base = Some(base);
         s.auth_state = Some(auth);
         let term = s.term;
+        self.abdicated = false;
+        self.lost_since = None;
+        self.dial_all = false;
         self.transfer = None;
         self.sync_requested_at = None;
         let now = self.now;
@@ -861,6 +876,7 @@ impl SessionCore {
     /// our unacked tail above it waits for the host's state (C-13).
     fn follow(&mut self, cx: &mut Cx<'_>, host: PeerId, base: Base, discard: Option<CommitIndex>) {
         let was_host = self.is_host();
+        self.abdicated = false;
         let Some(s) = self.session.as_mut() else {
             return;
         };
@@ -893,6 +909,10 @@ impl SessionCore {
             host,
             term: base.new_term,
         });
+        if self.linked(host) && self.lost_since.take().is_some() {
+            self.dial_all = false;
+            cx.event(SessionEvent::ConnectionRestored);
+        }
         self.sync_requested_at = None;
         if let Some(b) = discard {
             self.pending_discard = Some(b);
@@ -971,7 +991,7 @@ impl SessionCore {
             || self.state != SessionState::ConnectedClient
             || base.candidate != me
             || Some(base.new_term) != s.term.next()
-            || !self.env.config.host_capable
+            || !self.host_capable()
         {
             return self.ignore(cx, link, "transfer not for us");
         }
@@ -1063,7 +1083,11 @@ impl SessionCore {
     /// not gone past suspicion here.
     pub(super) fn host_heard(&mut self, _cx: &mut Cx<'_>) {
         let cancel = self.election.as_ref().is_some_and(|e| {
-            e.proposal.is_none() && e.acked.is_none() && Some(e.suspected) == self.current_host()
+            e.proposal.is_none()
+                && e.acked.is_none()
+                && Some(e.suspected) == self.current_host()
+                && !e.host_returned
+                && !e.views.contains_key(&e.suspected)
         }) && matches!(
             self.state,
             SessionState::HostSuspected | SessionState::Interrupted
@@ -1071,6 +1095,51 @@ impl SessionCore {
         if cancel {
             self.election = None;
             self.state = SessionState::ConnectedClient;
+        }
+    }
+
+    /// Whether heartbeats from the host should be ignored: it restarted and
+    /// is a voter in our election, not our authority.
+    pub(super) fn host_is_returning(&self) -> bool {
+        self.election
+            .as_ref()
+            .is_some_and(|e| e.host_returned || e.views.contains_key(&e.suspected))
+    }
+
+    /// Our host came back with a reconnect hello: it lost its authority when
+    /// its process restarted, so elect now instead of waiting for silence.
+    pub(super) fn host_returned(&mut self, cx: &mut Cx<'_>, host: PeerId) {
+        if self.election.is_none() {
+            self.start_election(cx, host);
+        }
+        if let Some(e) = self.election.as_mut().filter(|e| e.suspected == host) {
+            e.host_returned = true;
+        }
+    }
+
+    /// A member link came up during an election: let that member hear our
+    /// view, and decide again with it (C-7: a survivor accepts reconnects).
+    pub(super) fn election_peer_linked(&mut self, cx: &mut Cx<'_>, peer: PeerId) {
+        let open = self
+            .election
+            .as_ref()
+            .is_some_and(|e| e.proposal.is_none() && e.acked.is_none());
+        if !open {
+            return;
+        }
+        if let Some(body) = self.view_body() {
+            self.send_to_peer(cx, peer, body);
+        }
+        let (now, cfg) = (self.now, &self.env.config);
+        let (hb, timeout) = (cfg.heartbeat_interval_ms, cfg.election_round_timeout_ms);
+        let stuck = self.state == SessionState::Interrupted;
+        if let Some(e) = self.election.as_mut()
+            && e.decide_at.is_none()
+            && (stuck || e.no_candidate)
+        {
+            let decide = now.saturating_add(hb);
+            e.decide_at = Some(decide);
+            e.deadline = decide.saturating_add(timeout);
         }
     }
 }

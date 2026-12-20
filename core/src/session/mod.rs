@@ -15,6 +15,8 @@ mod host;
 mod leave;
 mod links;
 mod mesh;
+mod reconnect;
+mod recovery;
 mod sync;
 mod types;
 
@@ -27,9 +29,10 @@ pub use self::events::{
     DiscoveredSession, JoinRejectReason, LeaveReason, MigrationFailure, PeerConnectivity,
     SessionEndReason, SessionEvent,
 };
+pub use self::recovery::RestoreError;
 pub use self::types::{
-    CloseReason, ConnectId, ConnectPurpose, ConnectRequest, LinkDownReason, LinkId, Millis,
-    SessionState,
+    CloseReason, ConnectId, ConnectPurpose, ConnectRequest, Lifecycle, LinkDownReason, LinkId,
+    Millis, SessionState,
 };
 use crate::config::{OptionsError, SessionConfig};
 use crate::ids::{ActionId, InviteId, PeerId, SessionId};
@@ -98,6 +101,8 @@ pub enum Command {
     /// Host only: end the session for everyone (`SESSION_END`). In
     /// `AuthorityConflict`, any device may end its own copy.
     End,
+    /// The app moved to the foreground or background (Spec §48, D12).
+    SetLifecycle(Lifecycle),
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]

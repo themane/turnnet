@@ -475,3 +475,44 @@ message Envelope {
     StateTransferBegin state_transfer_begin = 47;
   }
 }
+
+// ---------------------------------------------------------------------------
+// Recovery blob (plan §7.10, REC-001..005). Stored by the app, never sent on
+// the wire. Contains the reconnect secret: the app must keep it in secure
+// platform storage (REC-003). TurnNet does not encrypt it.
+// ---------------------------------------------------------------------------
+
+message PendingActionRecord {
+  bytes action_id = 1;
+  bytes payload = 2;
+  uint64 expected_term = 3;
+  uint64 expected_commit_index = 4;
+  uint64 expected_state_version = 5;
+}
+
+message RecoveryBlobV1 {
+  // Always 1 for this message.
+  uint32 version = 1;
+  bytes session_id = 2;
+  bytes app_id = 3;
+  uint32 max_players = 4;
+  bool requires_capability = 5;
+  bool joinable = 6;
+  bytes peer_id = 7;
+  bytes reconnect_secret = 8;
+  // The full commit chain (C-10), the roster and this peer's head state.
+  repeated CommitMeta commits = 9;
+  Roster roster = 10;
+  StateRepresentation head_state = 11;
+  bytes host_peer_id = 12;
+  uint64 term = 13;
+  // Last-known routes of the other members, the host's included.
+  repeated PeerRoute routes = 14;
+  repeated PendingActionRecord pending_actions = 15;
+  uint32 policy_id = 16;
+  bytes display_metadata = 17;
+  // 1 = local LAN, 2 = Internet (as in TurnNetInvite).
+  uint32 play_profile = 18;
+  // Highest commit another peer acknowledged (C-13 orphan-tail rule).
+  optional uint64 acked_through = 19;
+}

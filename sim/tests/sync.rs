@@ -1,7 +1,7 @@
 //! Catching up with missed commits (Spec §55 test 10, plan §7.4).
 //!
 //! In M4 a member that misses commits while its links stay up catches up
-//! through state sync. Redialing a dropped link is M7.
+//! through state sync. Redialing a dropped link is in `reconnect.rs`.
 
 mod common;
 

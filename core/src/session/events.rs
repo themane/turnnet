@@ -17,7 +17,8 @@ pub enum PeerConnectivity {
     Connected,
     /// No frames for `peer_suspect_after`.
     Degraded,
-    /// The link is down and has not been re-established (redial arrives in M7).
+    /// The link is down and has not been re-established yet. The core keeps
+    /// redialing while the peer is an active member.
     Unreachable,
 }
 
@@ -98,6 +99,12 @@ pub enum SessionEndReason {
     /// No member can take over as host: the host left with no eligible
     /// successor, or an election found none (test 32).
     NoEligibleHost,
+    /// This device found no other member for `reconnect_grace_period` after
+    /// losing its host (C-7). The app may `restore` from a saved blob later.
+    NoSurvivors,
+    /// Reconnecting failed: the grace period ran out while still redialing,
+    /// or the host refused this device's reconnect secret (D13).
+    ReconnectFailed,
 }
 
 /// A commit head as diagnostics show it: metadata only, never state.
@@ -223,6 +230,23 @@ pub enum SessionEvent {
     },
     /// Split-brain detected; the session is fenced (Spec §30.2).
     AuthorityConflict(ConflictReport),
+    /// Host only: `peer_id` has been unreachable for `reconnect_grace_period`
+    /// (C-6). It stays a member until the app removes it.
+    PeerReconnectGraceExpired {
+        peer_id: PeerId,
+    },
+    /// A member reconnected from a new transport identity (route rebinding,
+    /// REC-004). Membership is unchanged.
+    PeerRouteChanged {
+        peer_id: PeerId,
+        route_generation: u64,
+    },
+    /// This device is linked to its host again after `Reconnecting`, a
+    /// restore, or an election that found nobody.
+    ConnectionRestored,
+    /// The app reported `Lifecycle::Background` and this device has no links
+    /// left (Spec §48, REL-003). It reconnects after `Foreground`.
+    SessionInterrupted,
     /// This device is no longer in the session. Terminal.
     SessionEnded {
         reason: SessionEndReason,
@@ -322,6 +346,11 @@ pub enum Diagnostic {
     OrphanTailDiscarded {
         base: CommitIndex,
         discarded: u64,
+    },
+    /// A reconnect or mesh hello was refused, by us or by the remote.
+    ReconnectRejected {
+        link: LinkId,
+        reason: &'static str,
     },
     /// An election message was ignored.
     ElectionIgnored {

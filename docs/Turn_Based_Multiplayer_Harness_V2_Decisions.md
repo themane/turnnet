@@ -369,3 +369,24 @@ Agreed with the project owner before M6 was implemented; detail in `Phase1_Imple
 | ACT-007 | Refines ACT-005. Under the reject policy an action is stale when `expected_state_version` differs from the head's, or when the commit that produced the head's state version has a term above `expected_term`. Membership commits and a host change with an unchanged game state do not make an action stale. [D10] | **Required** |
 | HM-014 | A host after the session's first term re-sends `HOST_ANNOUNCE` with its term's base to a member that sends an older term, recovers from `Degraded`, or has not confirmed (`HOST_ACK` or `STATE_ACK`) that it follows this host; at most once per heartbeat interval per member. This is how a returning former host and the sides of a healed split meet the current authority and follow or fence (HM-007, HM-008, HM-012). | **Required** |
 | HM-015 | A peer's authority term can be above its head commit's term: a new host's term starts at its announcement, with no fabricated commit (Spec §21.1). Envelopes carry the current authority term. | **Required** |
+
+## 27. Reconnect, recovery and lifecycle clarifications (2026-12-20, M7)
+
+Agreed with the project owner before M7 was implemented; detail in `Phase1_Implementation_Plan.md` ("M7 decisions", D11–D15) and `protocol.md` §3.9.
+
+| ID | Decision | Status |
+|---|---|---|
+| REL-005 | `Lifecycle::Background` makes the device not `host_capable`. A backgrounded host keeps its role; if it goes silent the members elect a successor and it follows on return. `SessionInterrupted` is raised when a backgrounded device has no links left. [D12] | **Required** |
+| REL-006 | A device that cannot get back to a working host ends after `reconnect_grace_period`: `SessionEnded{NoSurvivors}` if it is `Interrupted` (an election found no other member, C-7), `SessionEnded{ReconnectFailed}` if it is still `Reconnecting` or its host refused its reconnect secret. The app may restore from a saved blob later. [D13] | **Required** |
+| JOIN-002 | A `JOIN_REQUEST` retry for a candidate the host admitted but never heard from, from the same transport identity, gets the same `JOIN_ACCEPT` again (same secret and join order) instead of `PEER_ID_CONFLICT`. The host keeps that secret in memory only until the member is first heard from. [D14] | **Required** |
+| REC-007 | The app gets the recovery blob on demand (`export_recovery_blob`); there is no blob-changed event. [D15] | **Required** |
+
+Derived during M7 without a question, then accepted by the owner on 2026-12-20 (see the Plan's "M7 as built"):
+
+| ID | Decision | Status |
+|---|---|---|
+| REC-008 | A former host restored from its blob while other members are active does not resume authority: its blob may be older than what it last committed. It reconnects with `RECONNECT_HELLO{mesh=false}` to every member. A member whose own host sends that elects at once, with the restarted host as a voter (it may win again, in a new term). A former host that was alone resumes hosting in its term. | **Required** |
+| REC-009 | Lost member links are redialed by the newer member of the pair (higher `join_order`), at once and then every one to four heartbeat intervals, for as long as the other is an active member. A restored device dials everyone until it is linked to its host. If both links of a simultaneous dial authenticate to the same transport identity, both sides keep the one dialed by the lower `peer_id`. | **Required** |
+| REC-010 | `RECONNECT_HELLO{mesh=false}` asks to be taken back by the host. The host accepts and rebinds the route (`route_generation` + 1, `PEER_ROUTE_UPDATE` to all); a member following a linked host answers `NOT_AUTHORITY` with that host's route (C-18); any other member accepts it as a member link so the two can elect (C-7). `RECONNECT_ACCEPT` carries no commits; catch-up uses `HOST_ANNOUNCE` and `STATE_SYNC_RESPONSE`. | **Required** |
+| REC-011 | `PEER_ROUTE_UPDATE` is accepted from the current host or from the peer itself, and replaces a stored route only with a higher generation. A route proven by an authenticated link also replaces it. | **Required** |
+| ACT-008 | A client that gets `ACTION_REJECT{NOT_AUTHORITY}` keeps the action pending; it goes to the real host after `HostChanged`. The app never sees `ActionRejected{NotAuthority}`. | **Required** |

@@ -25,24 +25,91 @@ pub(super) struct MeshRetry {
     pub due: Option<Millis>,
 }
 
-enum MeshAuth {
-    Accepted,
-    Rejected,
-    Deferred,
+/// The result of checking a member hello.
+pub(super) enum MemberAuth {
+    Member(PeerId),
+    Refused(pb::ReconnectRejectReason),
+    /// The roster does not know the peer yet (its admission is in flight).
+    Unknown,
 }
 
 impl SessionCore {
     // ---- dialing ----
 
-    /// Dials `peer` to complete the mesh.
+    /// Whether this device should dial `peer` now, and how (plan §7.9).
+    ///
+    /// The newer member of a pair dials the older one, so two members never
+    /// dial each other at once. After a restore the device dials everyone
+    /// (they hold its old route). A former host restored with company
+    /// reconnects to every member, since it no longer knows who hosts.
+    pub(super) fn dial_purpose(&self, peer: PeerId) -> Option<ConnectPurpose> {
+        let s = self.session.as_ref()?;
+        let me = self.my_peer_id()?;
+        let live = !matches!(
+            self.state,
+            super::types::SessionState::Ended | super::types::SessionState::Leaving
+        );
+        if peer == me || !live || self.conflict.is_some() || !s.roster.is_active(peer) {
+            return None;
+        }
+        if self.peers.get(&peer).is_some_and(|p| p.link.is_some()) {
+            return None;
+        }
+        let older = |p: PeerId| s.roster.get(p).map(|m| m.join_order);
+        let mine = older(me)?;
+        if !self.dial_all && older(peer)? >= mine {
+            return None;
+        }
+        Some(if self.abdicated || (peer == s.host && !self.is_host()) {
+            ConnectPurpose::Reconnect { peer }
+        } else {
+            ConnectPurpose::Mesh { peer }
+        })
+    }
+
+    /// A dial to `peer` is outstanding or its link is still authenticating.
+    fn dial_in_flight(&self, peer: PeerId) -> bool {
+        let to = |p: &ConnectPurpose| matches!(p, ConnectPurpose::Mesh { peer: q } | ConnectPurpose::Reconnect { peer: q } if *q == peer);
+        self.connects.values().any(|c| to(&c.purpose))
+            || self
+                .links
+                .values()
+                .any(|l| l.bound.is_none() && l.purpose.as_ref().is_some_and(to))
+    }
+
+    /// Dials `peer` if this device should and no dial is outstanding.
     pub(super) fn start_mesh_dial(&mut self, cx: &mut Cx<'_>, peer: PeerId) {
+        let Some(purpose) = self.dial_purpose(peer) else {
+            self.mesh_retry.remove(&peer);
+            return;
+        };
+        if self.dial_in_flight(peer) {
+            // That attempt's failure schedules the next one.
+            if let Some(r) = self.mesh_retry.get_mut(&peer) {
+                r.due = None;
+            }
+            return;
+        }
         let Some(route) = self.routes.get(&peer).cloned() else {
+            self.mesh_retry.remove(&peer);
             return cx.diag(Diagnostic::ConnectFailed {
                 purpose: "mesh: no route",
             });
         };
         self.mesh_retry.entry(peer).or_default().due = None;
-        self.request_connect(cx, route, ConnectPurpose::Mesh { peer });
+        self.request_connect(cx, route, purpose);
+    }
+
+    /// Dials now every member this device should be linked to.
+    pub(super) fn dial_everyone(&mut self, cx: &mut Cx<'_>) {
+        let Some(s) = &self.session else { return };
+        let peers: Vec<PeerId> = s.roster.active().map(|m| m.peer_id).collect();
+        for p in peers {
+            if let Some(r) = self.mesh_retry.get_mut(&p) {
+                r.attempts = 0;
+            }
+            self.start_mesh_dial(cx, p);
+        }
     }
 
     pub(super) fn request_connect(
@@ -59,7 +126,8 @@ impl SessionCore {
         id
     }
 
-    pub(super) fn send_mesh_hello(&mut self, cx: &mut Cx<'_>, link: LinkId, _peer: PeerId) {
+    /// First message of a member link: proves our `peer_id` with the secret.
+    pub(super) fn send_member_hello(&mut self, cx: &mut Cx<'_>, link: LinkId, mesh: bool) {
         let (Some(i), Some(head)) = (&self.ident, self.head_pb()) else {
             return;
         };
@@ -68,131 +136,60 @@ impl SessionCore {
             reconnect_secret: i.secret.expose().to_vec(),
             head: Some(head),
             route: Some(self.env.local_route.to_pb()),
-            mesh: true,
+            mesh,
         };
         self.send_body(cx, link, Body::ReconnectHello(hello));
     }
 
+    /// A dial to `peer` ended without a link: try again later, slower each
+    /// time (one to four heartbeat intervals), for as long as it is a member.
     pub(super) fn mesh_attempt_failed(&mut self, _cx: &mut Cx<'_>, peer: PeerId) {
-        let Some(s) = &self.session else { return };
-        if !s.roster.is_active(peer) || self.peers.get(&peer).is_some_and(|p| p.link.is_some()) {
+        if self.dial_purpose(peer).is_none() {
+            self.mesh_retry.remove(&peer);
             return;
         }
-        let limit = 1 + self.env.config.max_join_retries;
+        let every = self.env.config.heartbeat_interval_ms;
         let retry = self.mesh_retry.entry(peer).or_default();
-        retry.attempts += 1;
-        if retry.attempts >= limit {
-            // Give up for now; reconnect handling arrives with M7.
-            self.mesh_retry.remove(&peer);
-        } else {
-            retry.due = Some(
-                self.now
-                    .saturating_add(self.env.config.heartbeat_interval_ms),
-            );
+        retry.attempts = retry.attempts.saturating_add(1);
+        let wait = every.saturating_mul(u64::from(retry.attempts.min(4)));
+        retry.due = Some(self.now.saturating_add(wait));
+    }
+
+    /// Schedules a dial to `peer` at `at` unless one is already planned sooner.
+    pub(super) fn schedule_dial(&mut self, peer: PeerId, at: Millis) {
+        if self.dial_purpose(peer).is_none() {
+            return;
+        }
+        let r = self.mesh_retry.entry(peer).or_default();
+        if r.due.is_none_or(|d| at < d) {
+            r.due = Some(at);
         }
     }
 
     // ---- accepting ----
 
-    pub(super) fn on_reconnect_hello(
-        &mut self,
-        cx: &mut Cx<'_>,
-        link: LinkId,
-        env: &pb::Envelope,
-        h: pb::ReconnectHello,
-    ) {
-        let usable = self
-            .links
-            .get(&link)
-            .is_some_and(|l| l.inbound && l.bound.is_none());
-        if !usable {
-            return cx.diag(Diagnostic::UnexpectedMessage {
-                link,
-                detail: "reconnect hello on a bound or outbound link",
-            });
-        }
-        if h.peer_id != env.sender_peer_id || h.peer_id.len() != 16 {
-            return self.violation(cx, link, pb::ErrorCode::Unauthenticated, "sender mismatch");
-        }
-        if !h.mesh {
-            // Reconnect to the host is milestone M7.
-            return self.reject_reconnect(cx, link, pb::ReconnectRejectReason::NotAuthority);
-        }
-        match self.try_auth_mesh(cx, link, &h) {
-            MeshAuth::Accepted | MeshAuth::Rejected => {}
-            MeshAuth::Deferred => {
-                let deadline = self
-                    .links
-                    .get(&link)
-                    .and_then(|l| l.deadline)
-                    .unwrap_or(self.now.saturating_add(self.env.config.join_timeout_ms));
-                self.pending_mesh.push(PendingMesh {
-                    link,
-                    hello: h,
-                    deadline,
-                });
-            }
-        }
-    }
-
-    fn try_auth_mesh(&mut self, cx: &mut Cx<'_>, link: LinkId, h: &pb::ReconnectHello) -> MeshAuth {
-        let (Some(s), Some(_)) = (&self.session, &self.ident) else {
-            return MeshAuth::Deferred;
+    /// Checks a member hello against the committed roster.
+    pub(super) fn auth_member(&self, h: &pb::ReconnectHello) -> MemberAuth {
+        let Some(s) = &self.session else {
+            return MemberAuth::Unknown;
         };
         let Ok(peer) = convert::peer(&h.peer_id) else {
-            self.reject_reconnect(cx, link, pb::ReconnectRejectReason::AuthFailed);
-            return MeshAuth::Rejected;
+            return MemberAuth::Refused(pb::ReconnectRejectReason::AuthFailed);
         };
         let Some(m) = s.roster.get(peer) else {
-            return MeshAuth::Deferred;
-        };
-        let reject = |this: &mut Self, cx: &mut Cx<'_>, r| {
-            cx.diag(Diagnostic::MeshAuthFailed { link });
-            this.reject_reconnect(cx, link, r);
-            MeshAuth::Rejected
+            return MemberAuth::Unknown;
         };
         if !m.is_active() {
-            return reject(self, cx, pb::ReconnectRejectReason::NotAMember);
+            return MemberAuth::Refused(pb::ReconnectRejectReason::NotAMember);
         }
         let Ok(secret) = ReconnectSecret::try_from_slice(&h.reconnect_secret) else {
-            return reject(self, cx, pb::ReconnectRejectReason::AuthFailed);
+            return MemberAuth::Refused(pb::ReconnectRejectReason::AuthFailed);
         };
         let verifier = hash::reconnect_verifier(s.id, peer, &secret);
         if !verifier.ct_eq(&m.reconnect_verifier) {
-            return reject(self, cx, pb::ReconnectRejectReason::AuthFailed);
+            return MemberAuth::Refused(pb::ReconnectRejectReason::AuthFailed);
         }
-        let accept = pb::ReconnectAccept {
-            roster: Some(convert::roster_to_pb(&s.roster)),
-            commits: Vec::new(),
-            head_state: None,
-            current_host_peer_id: s.host.as_bytes().to_vec(),
-            routes: Vec::new(),
-            assigned_route_generation: 0,
-        };
-        self.send_body(cx, link, Body::ReconnectAccept(accept));
-        self.bind_link(cx, link, peer);
-        MeshAuth::Accepted
-    }
-
-    fn reject_reconnect(
-        &mut self,
-        cx: &mut Cx<'_>,
-        link: LinkId,
-        reason: pb::ReconnectRejectReason,
-    ) {
-        let (host, term) = self
-            .session
-            .as_ref()
-            .map(|s| (s.host.as_bytes().to_vec(), s.term.get()))
-            .unwrap_or_default();
-        let body = Body::ReconnectReject(pb::ReconnectReject {
-            reason: reason as i32,
-            current_host_peer_id: host,
-            current_term: term,
-            host_route: None,
-        });
-        self.send_body(cx, link, body);
-        self.fail_link(cx, link, CloseReason::Violation);
+        MemberAuth::Member(peer)
     }
 
     /// Retries deferred mesh hellos; call after the roster changes.
@@ -202,83 +199,9 @@ impl SessionCore {
             if !self.links.contains_key(&p.link) {
                 continue;
             }
-            if let MeshAuth::Deferred = self.try_auth_mesh(cx, p.link, &p.hello) {
+            if !self.accept_member_hello(cx, p.link, &p.hello) {
                 self.pending_mesh.push(p);
             }
-        }
-    }
-
-    pub(super) fn on_reconnect_accept(
-        &mut self,
-        cx: &mut Cx<'_>,
-        link: LinkId,
-        env: &pb::Envelope,
-        _a: pb::ReconnectAccept,
-    ) {
-        let target = self
-            .links
-            .get(&link)
-            .and_then(|l| match (l.inbound, l.bound, l.purpose) {
-                (false, None, Some(ConnectPurpose::Mesh { peer })) => Some(peer),
-                _ => None,
-            });
-        let Some(peer) = target else {
-            return cx.diag(Diagnostic::UnexpectedMessage {
-                link,
-                detail: "unsolicited reconnect accept",
-            });
-        };
-        if env.sender_peer_id != peer.as_bytes() {
-            cx.diag(Diagnostic::MeshAuthFailed { link });
-            return self.fail_link(cx, link, CloseReason::Violation);
-        }
-        self.bind_link(cx, link, peer);
-    }
-
-    pub(super) fn on_reconnect_reject(
-        &mut self,
-        cx: &mut Cx<'_>,
-        link: LinkId,
-        _r: pb::ReconnectReject,
-    ) {
-        cx.diag(Diagnostic::MeshAuthFailed { link });
-        self.fail_link(cx, link, CloseReason::Violation);
-    }
-
-    pub(super) fn on_route_update(
-        &mut self,
-        cx: &mut Cx<'_>,
-        link: LinkId,
-        u: pb::PeerRouteUpdate,
-    ) {
-        let from_host = self
-            .links
-            .get(&link)
-            .and_then(|l| l.bound)
-            .zip(self.session.as_ref().map(|s| s.host))
-            .is_some_and(|(b, h)| b == h);
-        if !from_host {
-            return cx.diag(Diagnostic::UnexpectedMessage {
-                link,
-                detail: "route update from a non-host",
-            });
-        }
-        let Some(pr) = u.route else { return };
-        let (Ok(peer), Some(route)) = (
-            convert::peer(&pr.peer_id),
-            pr.route.as_ref().and_then(RouteDescriptor::from_pb),
-        ) else {
-            return cx.diag(Diagnostic::MalformedFrame {
-                link,
-                detail: "route update".into(),
-            });
-        };
-        if self
-            .session
-            .as_ref()
-            .is_some_and(|s| s.roster.is_active(peer))
-        {
-            self.routes.insert(peer, route);
         }
     }
 
@@ -292,8 +215,12 @@ impl SessionCore {
             .or_insert_with(|| PeerState::new(now));
         p.link = Some(link);
         p.last_seen = now;
+        p.lost_at = None;
+        p.grace_reported = false;
         self.mesh_retry.remove(&peer);
+        self.interrupted_reported = false;
         self.set_connectivity(cx, peer, PeerConnectivity::Connected);
+        self.member_linked(cx, peer);
     }
 
     pub(super) fn set_connectivity(&mut self, cx: &mut Cx<'_>, peer: PeerId, c: PeerConnectivity) {
@@ -315,6 +242,13 @@ impl SessionCore {
             return;
         };
         p.last_seen = now;
+        if !p.heard {
+            p.heard = true;
+            self.pending_accept.remove(&peer);
+        }
+        let Some(p) = self.peers.get_mut(&peer) else {
+            return;
+        };
         if p.connectivity == PeerConnectivity::Degraded {
             self.set_connectivity(cx, peer, PeerConnectivity::Connected);
             // After a silent split heals, the other side learns our authority.
@@ -328,7 +262,9 @@ impl SessionCore {
         };
         if p.link == Some(link) {
             p.link = None;
+            p.lost_at = Some(self.now);
             self.set_connectivity(cx, peer, PeerConnectivity::Unreachable);
+            self.member_unlinked(cx, peer);
         }
     }
 
@@ -349,6 +285,7 @@ impl SessionCore {
         self.tick_actions(cx);
         self.tick_sync();
         self.tick_leave(cx);
+        self.tick_grace(cx);
         if self.state == super::types::SessionState::Ended {
             return;
         }
@@ -393,7 +330,7 @@ impl SessionCore {
         let eligible = s.chain.head().migration_eligible_peers.contains(&me);
         let hb = pb::Heartbeat {
             head: Some(head),
-            host_capable: self.env.config.host_capable,
+            host_capable: self.host_capable(),
             migration_eligible: eligible,
         };
         let links: Vec<LinkId> = self

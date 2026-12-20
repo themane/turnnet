@@ -86,6 +86,12 @@ pub(super) struct PeerState {
     /// Host only: this peer confirmed it follows us in our term (`HOST_ACK`
     /// or `STATE_ACK`). Until then its heartbeats trigger re-announcements.
     pub follows: bool,
+    /// When its link went down; `None` while linked.
+    pub lost_at: Option<Millis>,
+    /// Host only: `PeerReconnectGraceExpired` was raised for this outage.
+    pub grace_reported: bool,
+    /// Any authenticated message arrived from it since it was admitted.
+    pub heard: bool,
 }
 
 impl PeerState {
@@ -99,6 +105,9 @@ impl PeerState {
             migration_eligible: false,
             announced_at: None,
             follows: false,
+            lost_at: Some(now),
+            grace_reported: false,
+            heard: false,
         }
     }
 }
@@ -134,6 +143,23 @@ pub struct SessionCore {
     /// A returning former host's unacked tail waits for the new host's
     /// state before it is dropped (C-13).
     pub(super) pending_discard: Option<CommitIndex>,
+    /// Restored from a former host's blob with other members: this device
+    /// no longer acts as host and waits for an election (plan §7.10).
+    pub(super) abdicated: bool,
+    /// Since when this device has had no working host; drives the grace
+    /// period (C-7, D13). `None` while following a linked host or hosting.
+    pub(super) lost_since: Option<Millis>,
+    pub(super) lifecycle: super::types::Lifecycle,
+    /// `SessionInterrupted` was raised for the current background period.
+    pub(super) interrupted_reported: bool,
+    /// After a restore: dial every unlinked member, not only older ones,
+    /// until the host link is back (others still hold our old route).
+    pub(super) dial_all: bool,
+    /// Route generation per member (Spec §37).
+    pub(super) route_gen: BTreeMap<PeerId, u64>,
+    /// Host only: secrets of admitted members not heard from yet, so a lost
+    /// `JOIN_ACCEPT` can be sent again (D14).
+    pub(super) pending_accept: BTreeMap<PeerId, ReconnectSecret>,
 }
 
 /// Read-only summary of the session.
@@ -265,7 +291,7 @@ impl std::fmt::Debug for SessionCore {
 }
 
 impl SessionCore {
-    fn blank(env: Env, client: ClientOptions, now: Millis) -> Self {
+    pub(super) fn blank(env: Env, client: ClientOptions, now: Millis) -> Self {
         let next_heartbeat = now.saturating_add(env.config.heartbeat_interval_ms);
         Self {
             env,
@@ -292,6 +318,13 @@ impl SessionCore {
             transfer: None,
             conflict: None,
             pending_discard: None,
+            abdicated: false,
+            lost_since: None,
+            lifecycle: super::types::Lifecycle::Foreground,
+            interrupted_reported: false,
+            dial_all: false,
+            route_gen: BTreeMap::new(),
+            pending_accept: BTreeMap::new(),
         }
     }
 
@@ -435,6 +468,7 @@ impl SessionCore {
             Command::RemovePeer(peer) => self.remove_peer(cx, peer),
             Command::Leave => self.leave(cx),
             Command::End => self.end_session(cx),
+            Command::SetLifecycle(l) => self.set_lifecycle(cx, l),
         }
     }
 
@@ -494,9 +528,14 @@ impl SessionCore {
 
     pub fn is_host(&self) -> bool {
         match (&self.ident, &self.session) {
-            (Some(i), Some(s)) => s.host == i.peer_id,
+            (Some(i), Some(s)) => s.host == i.peer_id && !self.abdicated,
             _ => false,
         }
+    }
+
+    /// Configured `host_capable`, and in the foreground (D12).
+    pub(super) fn host_capable(&self) -> bool {
+        self.env.config.host_capable && self.lifecycle == super::types::Lifecycle::Foreground
     }
 
     pub fn current_host(&self) -> Option<PeerId> {
@@ -610,6 +649,9 @@ impl SessionCore {
         if let Some(t) = self.election_deadline() {
             consider(t);
         }
+        if let Some(t) = self.grace_deadline() {
+            consider(t);
+        }
         best
     }
 
@@ -671,7 +713,7 @@ impl SessionCore {
 
     pub(super) fn capabilities_pb(&self) -> pb::Capabilities {
         pb::Capabilities {
-            host_capable: self.env.config.host_capable,
+            host_capable: self.host_capable(),
             policy_id: self.env.policy.policy_id(),
             max_state_payload_bytes: self.env.config.max_state_payload as u64,
         }

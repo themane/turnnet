@@ -607,7 +607,7 @@ Extra tests:
 | M4 ✅ | Actions, dedupe, commits, ACK, sync, leave/remove, joinable, invites | tests 4–6, 9–11, 31 |
 | M5 ✅ | Visibility policy, eligibility, hidden-state fixture | tests 28–30 |
 | M6 ✅ | Election, barrier, transfer, conflict fencing, orphan tail | tests 3, 7, 12–23, 32 |
-| M7 | Reconnect auth, route rebinding, recovery blob, lifecycle | tests 8, 24–27 |
+| M7 ✅ | Reconnect auth, route rebinding, recovery blob, lifecycle, C-7, cut-link splits (D6), idempotent re-accept (D14) | tests 8, 24–27, 9–10 with redial |
 | M8 | Seed sweep, invariant checker, docs, Decisions update | definition of done |
 
 After M8, before any Phase 2 work: raise Docker multi-process simulation with the owner (Decisions TEST-006). Every milestone follows PROC-001 (ask before deciding) and PROC-002 (tests are the review).
@@ -711,6 +711,59 @@ Tested (all in `sim/tests/`, 4 seeds per player count unless noted): `migration.
 
 Not tested in M6: real transports and devices; cut-link splits and redial (M7, D6); C-7 grace expiry (M7); election under asymmetric partitions beyond one blocked direction (risk below); more than 8 players (out of scope).
 
+### M7 decisions (agreed 2026-12-20, before implementation)
+
+| ID | Topic | Decision |
+|---|---|---|
+| D11 | Branch | M7 is built on `m7-reconnect`, branched from `m6-migration` (M6 is not yet merged to `main`). |
+| D12 | Host goes to background (Spec §48) | **Flip `host_capable` only.** A lifecycle `Background` report sets `host_capable = false` and raises `SessionInterrupted` if networking stops. A backgrounded host does not hand over on its own: if it goes silent, the M6 election replaces it, and on return it follows the new host (C-13). No new protocol. |
+| D13 | Client redial after `reconnect_grace_period` | **End with `SessionEnded { ReconnectFailed }`** (new `SessionEndReason`). The client stops redialing. The app may still `restore()` from a saved recovery blob to try again. Host side is unchanged (C-6 `PeerReconnectGraceExpired`). |
+| D14 | Lost `JOIN_ACCEPT` (ghost member, §11) | **Fixed in M7 by idempotent re-accept.** A `JOIN_REQUEST` retry with the same candidate `peer_id` from the same transport identity, for a member that has not yet bound a link, gets the same `JOIN_ACCEPT` again (same secret and join order), not `PEER_ID_CONFLICT`. Any other repeat is still refused. Tested with a dropped `JOIN_ACCEPT`. |
+| D15 | When the app saves the recovery blob | **On-demand query only:** `export_recovery_blob() -> Vec<u8>`. No blob output or event. The Game Integration Guide tells apps to save it after `StateCommitted` and membership/route events. |
+
+Already decided for M7 elsewhere: cut-link versions of the split tests 19, 22, 23 (D6); C-7 solo survivor with reconnect acceptance and `NoSurvivors` (D7); non-host answers `NOT_AUTHORITY` with host info (C-18); replicated reconnect verifier (C-11); blob is not encrypted by TurnNet (REC-003, D4).
+
+Gaps found while preparing M7 (no question needed): test 8 (stale-term action/control rejected) has no test yet; test 25 needs the proptest decoder fuzz (`proptest` is already a dev-dependency of `turnnet-core`); test 24 exists in `security.rs` and will be re-checked. The simulator still lacks `restart_from_blob`, `set_lifecycle` and `change_route` (§8).
+
+
+### M7 as built: deviations from this plan
+
+Decided during implementation without asking (derived; recorded as Decisions REC-008 to REC-011 and ACT-008). **The owner accepted all five on 2026-12-20.**
+
+| Topic | As built | Why |
+|---|---|---|
+| Restored former host (§7.10) | With other members active it does **not** resume authority. It sends `RECONNECT_HELLO{mesh=false}` to every member; a member whose own host sends that starts an election at once, with the restarted host as a voter (REC-008). Alone, it resumes hosting. | Its blob may be older than its last commit; resuming the same term could fork the chain and fence everyone. An election for a new term reuses M6 safely. |
+| Who redials (§7.9 step 1) | The newer member of each pair redials the older one; a restored device dials everyone until linked to its host; simultaneous dials keep the link dialed by the lower `peer_id`. No retry limit while the peer is an active member; one to four heartbeat intervals apart (REC-009). | Two sides that both redial can each close the other's link. One rule, no extra messages. |
+| `RECONNECT_ACCEPT` (§7.9 step 4) | Carries roster, host, routes and route generation, but no commits or state. The host catches the peer up with `HOST_ANNOUNCE` and `STATE_SYNC_RESPONSE` (REC-010). | One catch-up path (the M4 sync) instead of two. The proto fields stay for later. |
+| Non-host receiver (C-18) | Answers `NOT_AUTHORITY` only if it follows a linked host. Without one (electing, `Interrupted`) it accepts the link as a member link. | C-7: a survivor must accept reconnects, and the two must be able to elect. |
+| `ACTION_REJECT{NOT_AUTHORITY}` | Keeps the action pending (ACT-008). | Found by test: a survivor sent its queued move to the restarted former host, which is no longer host. The move must wait for the real host, not fail. |
+| Election rules from M6 | Elections can start from `Reconnecting`. Views also go to the suspected host, and a suspected host that sent its own view is a candidate (only a restarted one does). A member link that comes up during an `Interrupted` election triggers a new decision. | Needed for C-7 and REC-008. A live suspected host never sends a view, so M6 behavior is unchanged. |
+| `PEER_ROUTE_UPDATE` (§7.9) | Accepted from the host or the peer itself, increasing generation only (REC-011). The host bumps the generation when a member reconnects from a new transport identity. | The plan said "only from a link bound to that peer"; route updates in M3 already come from the host. |
+
+Other deviations:
+
+| Plan | As built | Why |
+|---|---|---|
+| §7.10 blob holds a config fingerprint | Not stored. `restore` uses the `Env::config` it is given. | Config is local policy (REL-001), not part of the session. |
+| §8 `change_route(node)` | Not built. A new transport identity only comes with `restart_from_blob`. There is no input for a running process whose own route changes. | Iroh's route watcher is Phase 2; restart covers REC-004 rebinding. |
+| §8 `set_lifecycle(node, ..)` | Plain `Command::SetLifecycle` through `SimWorld::command`. | No sim support needed. |
+| `restore() -> RecoveryResult` (Spec §36) | `SessionCore::restore(blob, env, now, game) -> Result<(SessionCore, Vec<Output>), RestoreError>`, like `create`. `export_recovery_blob() -> Option<Vec<u8>>`. | Same shape as the other constructors. |
+| Events | Added `ConnectionRestored`, `PeerRouteChanged`, `PeerReconnectGraceExpired`, `SessionInterrupted`; `SessionEndReason::{NoSurvivors, ReconnectFailed}`; `ConnectPurpose::Reconnect`; `Diagnostic::ReconnectRejected`. No "connection lost" event: `PeerConnectionChanged` for the host plus state `Reconnecting` says it. | Names from the spec (§7.9, §48, C-6, C-7, D13). |
+| D13 `ReconnectFailed` | Raised when the grace period ends while `Reconnecting`, or when the host refuses the secret. A device cut off from everyone runs an election first and so normally ends with `NoSurvivors` (C-7). In practice `ReconnectFailed` is seen mostly for a restored former host that reaches nobody. `NOT_A_MEMBER` from the host ends the session with `Removed`. | Inside one device, "everyone else died" and "my network died" look the same. |
+| Test 25 decoder fuzz | Already in `core/tests/protocol_props.rs` since M1. M7 adds the session-level part: malformed and oversized frames on a live member link. | |
+| Sim | Adds `save_blob`, `restart_from_blob` (new node id, new transport identity), `set_saved_blob`, `drop_next(from, to, MessageType)`, `link_between`, and a busy-loop guard: a node woken 1 000 times at one instant fails the run. | The guard found a real bug: a redial that was due while a dial was in flight woke the node forever. |
+
+Tested (all in `sim/tests/`, 4 seeds per player count unless noted, invariant checker on every step):
+
+- `reconnect.rs`: tests 9–10 with cut links (2, 4, 8); a member cut off past the election timeout comes back after `Interrupted` (3, 4, 8); mesh links redial (3, 4, 8); test 19 with cut links, follow and orphan tail (3, 4, 8); C-6 grace expiry once per outage, and no report when the member returns in time; a member removed while away ends `Removed` on reconnect (2, 4, 8); D14 lost `JOIN_ACCEPT` re-sent, no ghost (2, 4, 8); D12 a backgrounded member is not elected and a backgrounded host keeps hosting (3, 4, 8); `SessionInterrupted` once in the background, then reconnect in the foreground (2, 4, 8).
+- `recovery.rs`: tests 26–27, identity kept and route rebound with generation 1, mesh complete again (2, 4, 8); restore from an old blob catches up (2, 4, 8); a pending action survives a restart and commits exactly once, whether or not the host had committed it before the crash (2, 4, 8); a restarted host rejoins, a term-2 host is elected, an in-flight action commits at most once (2, 3, 4, 8); a restarted host after migration is redirected by `NOT_AUTHORITY` and follows (3, 4, 8); C-7 lone survivor ends with `NoSurvivors` and its queued action is rejected; C-7 lone survivor accepts the restarted host, they elect term 2, the queued action commits once; a lone host resumes hosting; a restored device that reaches nobody ends (`ReconnectFailed` for a former host at 2, 4, 8; `NoSurvivors` for a client at 4); bad blobs refused (not protobuf, version 2, wrong secret, broken chain hash, tampered state, stranger peer id, other policy); no blob without a live session.
+- `term.rs`: test 8, term-1 `ACTION_SUBMIT`, `STATE_COMMIT` and `HOST_ANNOUNCE` injected on authenticated links after a migration are refused with `StaleTerm`; the same action in term 2 commits (3, 4, 8).
+- `conflict.rs`: tests 21 and 22–23 with cut links (`partition`): every member fences, no merge (21 at 5, 7, 8; 22–23 at 4, 6, 8).
+- `security.rs`: test 24 (existing, passes); test 25 on a live member link, the link is closed and the member redials (2, 4, 8); reconnect to the host with a wrong secret refused, no route rebinding; unknown peer refused `NOT_A_MEMBER`; a D14 re-accept needs the same transport (`PEER_ID_CONFLICT` otherwise).
+- `restart_chain.rs`: one session through a cut-off, a member restart, a quick host restart, and a host restart after migration, plus a lost `JOIN_ACCEPT`; 5 fixed cases in the normal run (including seed 53002, which found the busy loop) and 32 seeds × {2, 3, 4, 5, 8} under `--ignored`. The `--ignored` sweep passed.
+
+Not tested in M7: real transports, devices, Nearby and Wi-Fi Aware; real mobile backgrounding (only the reported lifecycle is simulated); route changes of a running process; reordering (outside the `PeerLink` contract); the 1 000-seed soak (M8).
+
 ---
 
 ## 11. Risks and items to revisit
@@ -719,8 +772,9 @@ Not tested in M6: real transports and devices; cut-link splits and redial (M7, D
 - **Canonical encodings** (§6) must be frozen before the first cross-platform interop release. After that, changing them needs a protocol minor/major decision.
 - **Full chain retention (C-10)** grows linearly with the number of turns. This is fine for casual sessions (~250 B per commit). Revisit if a game exceeds ~10⁵ commits, and any compaction must satisfy ACT-004.
 - **Invites are host-local (C-16).** If apps need invites to survive migration, Phase 4 can replicate invite verifiers in policy metadata.
-- **A member whose link drops stays disconnected until M7.** M4 syncs a member that missed commits while its links stayed up, but nothing redials a lost link yet. M6 elections and fencing work only over links that stay up.
-- **A peer that holds a commit no reachable member had at election time** (it got the dying host's last commit but was unreachable) fences when it returns (C-13: a commit another peer holds is never discarded). Correct, but harsh for that case; revisit with M7 reconnect.
+- **A peer that holds a commit no reachable member had at election time** (it got the dying host's last commit but was unreachable) fences when it returns (C-13: a commit another peer holds is never discarded). Correct, but harsh for that case. Still true after M7; revisit if it shows up in practice.
 - **A failed round excludes its candidate**, so a lost `HOST_PROPOSE` can hand the term to the next member in line. Safe, but the host may not be the lowest join order.
-- **Join retries use the same candidate `peer_id`.** If a `JOIN_ACCEPT` is lost after the host committed, the retry is refused with `PEER_ID_CONFLICT` and the host holds a member that never arrived. M7 reconnect (`RECONNECT_HELLO` with the secret) is the recovery path; until then the host would have to `remove_peer` it.
+- **Join retries use the same candidate `peer_id`.** Fixed in M7 (D14) for a retry from the same transport. A joiner that never retries (it gave up, or its app died) still leaves a member the host must remove after `PeerReconnectGraceExpired`.
+- **Redial traffic.** A member that stays an active member but never returns is redialed every four heartbeat intervals (8 s) by each newer member, for as long as the app does not remove it. Cheap for 2–8 players; the app should remove members after `PeerReconnectGraceExpired`.
+- **A restarted former host triggers an election at once** (REC-008), even if its blob is current. One extra term per host restart; play pauses for about one election round.
 - **Reconnect secret over the sim transport** is fine in Phase 1. Real transports must be encrypted (Iroh is; Nearby/Wi-Fi Aware must use secure modes, per §50.2).
