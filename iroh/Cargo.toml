@@ -15,9 +15,12 @@ tokio.workspace = true
 prost.workspace = true
 bytes.workspace = true
 thiserror.workspace = true
+# OsRng for ids, reconnect secrets and invite capabilities.
+rand_core = { workspace = true, features = ["os_rng"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread"] }
+turnnet-sim = { path = "../sim" }
 
 [lints]
 workspace = true

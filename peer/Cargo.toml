@@ -1,0 +1,18 @@
+[package]
+name = "turnnet-peer"
+description = "Test peer for the Docker multi-process harness: plays a scripted turn-based counter game over turnnet-iroh (dev/test only)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+turnnet-core = { path = "../core" }
+turnnet-iroh = { path = "../iroh" }
+turnnet-sim = { path = "../sim" }
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[lints]
+workspace = true

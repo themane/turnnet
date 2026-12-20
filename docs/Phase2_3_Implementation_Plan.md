@@ -201,7 +201,7 @@ Not tested in Phases 2–3: phones, real Wi-Fi routers, multicast-blocking route
 | M | Content | Exit check |
 |---|---|---|
 | M9 ✅ | Workspace: `rust-version` 1.91, `iroh` 1.7 pinned, `turnnet-iroh` crate, endpoint with ALPN `turnnet/2` and relay disabled, `IrohAddress` codec (P-2) with golden vectors, `protocol.md` updated | endpoint starts with no Internet; wrong ALPN refused; route codec round-trip and rejects malformed input |
-| M10 | Connection manager, control stream, driver loop, `SessionHandle` (P-1); `turnnet-peer` and the first Docker scenario (P-6) | in-process create/join-by-invite/actions/leave at every count 2–8; failure paths of §7; Docker join-and-play at 2, 4, 8 |
+| M10 ✅ | Connection manager, control stream, driver loop, `SessionHandle` (P-1); `turnnet-peer` and the first Docker scenario (P-6) | in-process create/join-by-invite/actions/leave at every count 2–8; failure paths of §7; Docker join-and-play at 2, 4, 8 |
 | M11 | Full mesh over Iroh, route book, `LocalRouteChanged` (P-3), host death and reconnect over Iroh | sim tests for P-3; in-process and Docker host kill → migration, kill + restart → reconnect, partition + heal, at 2, 4, 8 |
 | M12 | State transfer streams (P-4): core and sim first, then Iroh streams | sim suite of §6 at 2, 4, 8 over seeds; in-process 1 MiB and 16 MiB; Docker large state under a bandwidth limit with no false host suspicion |
 | M13 | Diagnostics and path events (step 22): path type, connection-loss reasons, redaction; Phase 2 docs sync and "as built" | diagnostics tests incl. redaction; full Docker suite; **Phase 2 done** |
@@ -232,3 +232,25 @@ Built on branch `m9-iroh-endpoint` (2026-12-20).
 - **Real sockets in `cargo test`.** In-process Iroh tests use loopback and random ports; they are kept short and seeded so failures can be rerun. Timing-sensitive checks belong in the simulator, not here.
 - **Held frames during a state transfer** (P-4) delay actions behind a large state. Intended: order matters more than speed for turn-based games.
 - **Docker is not a phone.** It proves multi-process behaviour, faults and no-Internet operation, not Wi-Fi radios, multicast-blocking routers or Android background limits. Those are the Android plan's device tests (TEST-011).
+
+### M10 as built: deviations from this plan
+
+Built on branch `m10-driver` (2026-12-20).
+
+- **What exists:** the session driver (`iroh/src/driver.rs`): one task per session runs `SessionCore`, its timers, the game adapter and every link, in order. Links (`iroh/src/conn.rs`) are one QUIC connection with one control stream each, a reader task and a writer task with a bounded queue. `TurnNetRuntime` gained `create_session`, `join_invite`, `idle_session` and `restore`. `SessionHandle` (`iroh/src/handle.rs`) gives commands, events, diagnostics and a snapshot. The test peer `turnnet-peer` (crate `peer/`) and `docker/play.sh` run the first multi-process scenario. `protocol.md` §5.3–5.4 documents the close codes and the control stream.
+- **API shape, differs from the P-1 sketch (smaller, same meaning):**
+  - `command()` is a plain call, not `async`: commands go on an unbounded queue and their results arrive as events.
+  - Events come from `next_event().await` / `try_next_event()`, not a `Stream`, so no `futures` dependency is needed.
+  - `info()`, `peers()` and `state()` read a `Snapshot` the driver publishes after every step; it also holds the head state. `export_recovery_blob()` is `async`, because the blob is made on the driver's task.
+  - Added: `idle_session` (join or discover later), `wait_for`, `snapshot()`, `abort()` (stop like a process death), `stopped()`, and a separate diagnostics queue (`RuntimeDiagnostic`: the core's diagnostics plus dial failures and queue overflows).
+  - Dropping a `SessionHandle` stops the session like a process death; `Command::Leave` is the clean way out.
+- **Guarantee added (derived, D-12):** the snapshot is updated before the step's events are handed out, so an app that reads an event finds it in the snapshot already. Found by the Docker peer: without it, the host read the old counter right after its own move committed and moved twice, which the core then refused as stale. A test covers it (`the_snapshot_already_shows_what_an_event_reports`).
+- **Fix found by the multi-process test (D-13):** a session that ends now reports "stopped" only after its last frames (such as `SESSION_END`) are flushed, at most 2 s per link. Before, an app that shut its runtime down right after the end cut the goodbye off, and a member waited for a host that had gone.
+- **Timeouts (derived, D-14):** an accepted connection must open its control stream within 10 s or is closed (code 1); a graceful close waits up to 2 s for the peer's acknowledgement.
+- **Outbound limit (D-8 as built):** at least 4 MiB per link, and at least two maximum frames, so a 16 MiB state still fits until M12 moves big states to their own streams. It is a method on `RuntimeConfig`, not a setting.
+- **Randomness:** sessions use the operating system's random source (`rand_core` `OsRng`, a feature of an existing dependency) for ids, reconnect secrets and invite capabilities.
+- **Docker image:** the TurnNet peer image is Ubuntu 24.04, not Alpine, so the binary built on the dev machine runs unchanged (same glibc). The Alpine image stays for the smoke test. `TN_INTERNAL=1` puts the test network on `--internal`, with no Internet route.
+- **Moved earlier than planned:** the Docker scenario already runs every count with `netem delay 40ms loss 2%` (planned with the fault scenarios of M11), and it runs on a network with no Internet route.
+- **Checks run (2026-12-20):** `cargo fmt --check`, clippy with `-D warnings`, `cargo test --workspace` (268 passed) and with `unredacted-debug` (267), the Phase 1 release soak (4 sweeps), `iroh/offline-test.sh` (all 43 `turnnet-iroh` tests with no network), the crate's tests five times in a row (no flakes), and `docker/play.sh` at 2, 4 and 8 peers, clean and with delay and loss, plus its negative control. `iroh/offline-test.sh` now runs the session tests too, not only the unit tests.
+- **Not done in M10, as planned:** host death and migration over Iroh, restart from the blob, partitions and route changes (M11); state streams (M12); path diagnostics (M13); discovery (M14). `Output::Advertise` and `Output::Discover` are ignored until M14.
+

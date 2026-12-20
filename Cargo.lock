@@ -3208,9 +3208,21 @@ dependencies = [
  "bytes",
  "iroh",
  "prost",
+ "rand_core 0.9.5",
  "thiserror 2.0.21",
  "tokio",
  "turnnet-core",
+ "turnnet-sim",
+]
+
+[[package]]
+name = "turnnet-peer"
+version = "0.1.0"
+dependencies = [
+ "tokio",
+ "turnnet-core",
+ "turnnet-iroh",
+ "turnnet-sim",
 ]
 
 [[package]]

@@ -305,6 +305,16 @@ Golden vectors (in `iroh/src/route/tests.rs`):
 | Code | Meaning |
 |---|---|
 | 0 | Normal close. |
-| 1 | Refused: the runtime could not take the connection (its accept queue of 16 is full, or it is shutting down), or the ALPN was wrong. |
+| 1 | Refused: the runtime could not take the connection (no session is running, its accept queue of 16 is full, it is shutting down, or the connection opened no control stream within 10 s), or the ALPN was wrong. |
+| 2 | Violation: the core closed the link because the remote broke the protocol (bad framing, bad message, failed authentication). *(M10)* |
+| 3 | Timeout: the core closed the link after one of its timeouts (for example an unbound link past `join_timeout`). *(M10)* |
+| 4 | Overflow: the link's outbound queue went over its limit (at least 4 MiB, and at least two maximum frames). *(M10)* |
+| 5 | Aborted: the session stopped without a goodbye (the app dropped or aborted it). *(M10)* |
 
-A dial that gets no answer fails after 5 s (`DIAL_TIMEOUT`); the core retries on its own schedule (REC-009).
+A dial that gets no answer fails after 5 s (`DIAL_TIMEOUT`); the core retries on its own schedule (REC-009). A peer that closes with code 0 is reported to the core as `LinkDown{Closed}`; any other end of a link is `LinkDown{Failed}`.
+
+### 5.4 Control stream *(M10)*
+
+- Each link is one QUIC connection with one long-lived bidirectional stream, opened by the dialer (Spec §12.1). QUIC announces a stream only once data is sent on it; the dialer's `HELLO` (§3.2) is that first data.
+- The stream carries TurnNet frames (§2) back to back, in both directions. Chunk boundaries mean nothing; the core reassembles frames.
+- A graceful close finishes the stream after the last queued frame, waits up to 2 s for the peer to acknowledge it, then closes the connection with code 0.

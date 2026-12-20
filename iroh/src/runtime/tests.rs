@@ -14,9 +14,17 @@ async fn start() -> TurnNetRuntime {
     TurnNetRuntime::start(RuntimeConfig {
         profile: Profile::LocalLan,
         bind: Some(LOOPBACK.parse().unwrap()),
+        ..Default::default()
     })
     .await
     .expect("runtime starts")
+}
+
+/// A runtime whose accept loop queues connections (a session slot is held).
+async fn start_holding() -> TurnNetRuntime {
+    let rt = start().await;
+    rt.hold_slot_for_test();
+    rt
 }
 
 /// A plain Iroh endpoint (not TurnNet) with relays off, for hostile-client tests.
@@ -60,14 +68,14 @@ async fn starts_fast_with_no_relay_and_a_dialable_route() {
         r.direct_addrs,
         bound
     );
-    assert!(rt.endpoint.addr().relay_urls().next().is_none());
+    assert!(rt.endpoint().addr().relay_urls().next().is_none());
     rt.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn turnnet_peers_connect_and_are_authenticated() {
     let a = start().await;
-    let b = start().await;
+    let b = start_holding().await;
     let b_route = b.local_route();
     let (out, inc) = within(10, async {
         tokio::join!(a.dial(&b_route), b.next_incoming())
@@ -97,7 +105,7 @@ async fn turnnet_peers_connect_and_are_authenticated() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn other_alpns_are_refused() {
-    let b = start().await;
+    let b = start_holding().await;
     let addr = IrohRoute::from_descriptor(&b.local_route())
         .unwrap()
         .to_endpoint_addr();
@@ -112,6 +120,7 @@ async fn other_alpns_are_refused() {
     // The right ALPN from the same foreign endpoint still works.
     let ok = within(10, foreign.connect(addr, ALPN)).await;
     assert!(ok.is_ok());
+    assert!(within(5, b.next_incoming()).await.is_some());
     foreign.close().await;
     b.shutdown().await;
 }
@@ -181,7 +190,7 @@ async fn dialing_a_stopped_runtime_fails() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_full_accept_queue_refuses_with_a_close_code() {
-    let b = start().await;
+    let b = start_holding().await;
     let addr = IrohRoute::from_descriptor(&b.local_route())
         .unwrap()
         .to_endpoint_addr();
@@ -224,4 +233,23 @@ async fn binds_every_interface_by_default() {
     // Every advertised address must be dialable by another device.
     assert!(r.direct_addrs.iter().all(crate::route::is_dialable));
     rt.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_session_connections_are_refused() {
+    let b = start().await;
+    assert!(!b.has_session());
+    let addr = IrohRoute::from_descriptor(&b.local_route())
+        .unwrap()
+        .to_endpoint_addr();
+    let foreign = foreign_endpoint().await;
+    let c = within(10, foreign.connect(addr, ALPN)).await.unwrap();
+    match within(10, c.closed()).await {
+        ConnectionError::ApplicationClosed(c) => {
+            assert_eq!(c.error_code, VarInt::from_u32(close_code::REFUSED));
+        }
+        other => panic!("expected REFUSED, got {other:?}"),
+    }
+    foreign.close().await;
+    b.shutdown().await;
 }

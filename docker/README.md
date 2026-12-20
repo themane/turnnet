@@ -4,16 +4,21 @@ One container per peer on one Docker network, with network faults and process
 death, for testing TurnNet as separate processes (Decisions TEST-006, TEST-010).
 
 **Status:** the harness is built and its smoke test passes at every count from
-2 to 8. No TurnNet peer runs in it yet: the containers hold only network tools.
-The first Phase 2 step that links peers over Iroh replaces the image with a
-TurnNet peer binary (`TN_IMAGE`) and adds the real multi-process tests.
+2 to 8. Since M10 a real TurnNet peer runs in it: `turnnet-peer` (crate
+`peer/`), a test program that plays a scripted turn-based counter game over
+`turnnet-iroh` and prints one line per milestone (see `peer/src/main.rs`).
 
 ## Run
 
 ```bash
-docker/smoke.sh          # 2, 4 and 8 peers, about one minute
+docker/smoke.sh          # the harness itself: 2, 4 and 8 peers, about one minute
 docker/smoke.sh 3 5 6 7  # any counts from 2 to 8
+docker/play.sh           # TurnNet peers play: 2, 4 and 8 peers, about 40 seconds
+docker/play.sh 3 5       # any counts from 2 to 8
 ```
+
+These scripts are not part of `cargo test` and not in CI. They run before a
+milestone is reported done (Decisions PLAN-P2-001, P-6).
 
 Your user must be in the `docker` group. Until you log out and back in after
 joining it, run through `sg docker -c "docker/smoke.sh"`.
@@ -22,7 +27,10 @@ joining it, run through `sg docker -c "docker/smoke.sh"`.
 
 | Function | Effect |
 |---|---|
-| `tn_build` | Builds the peer image (`peer.Dockerfile`, Alpine with `iproute2`). |
+| `tn_build` | Builds the placeholder image (`peer.Dockerfile`, Alpine with `iproute2`), used by the smoke test. |
+| `tn_build_peer` | Release-builds `turnnet-peer` and the TurnNet peer image (`turnnet-peer.Dockerfile`, Ubuntu 24.04 to match the dev machine's glibc); sets `TN_IMAGE` to it. |
+| `tn_peer_run i ARGS` | Starts `turnnet-peer ARGS` in peer i in the background; output goes to `/tmp/peer.log` in the container. |
+| `tn_peer_log i` / `tn_peer_wait i SECS WORD` | Reads that log / waits for a line starting with `WORD`. |
 | `tn_up N` | Network `turnnet-test` (`10.231.0.0/24`) and peers 1..N; refuses N outside 2–8. Peer i is `tn-peer-i` at `10.231.0.(10+i)`. |
 | `tn_down` | Removes every harness container and the network. |
 | `tn_netem i ARGS` / `tn_netem_clear i` | `tc netem` on peer i's outgoing traffic, e.g. `delay 100ms loss 10%`. |
@@ -32,7 +40,7 @@ joining it, run through `sg docker -c "docker/smoke.sh"`.
 | `tn_kill i` / `tn_restart i` | Process death and restart. The address stays the same; faults are cleared, as in a real restart. |
 | `tn_reach i j`, `tn_rtt_ms i j` | Reachability and average round trip. |
 
-Settings: `TN_IMAGE`, `TN_NET`, `TN_PREFIX` (change it if `10.231.0.0/24` is used on your network).
+Settings: `TN_IMAGE`, `TN_NET`, `TN_PREFIX` (change it if `10.231.0.0/24` is used on your network), `TN_INTERNAL=1` (the network gets no route to the Internet, like a Wi-Fi router with its uplink unplugged; `play.sh` always sets it).
 
 ## What the smoke test proves
 
@@ -44,3 +52,19 @@ address, and has its faults cleared; teardown leaves no containers or network.
 
 Not tested: partial loss rates and jitter (random, so not checked exactly);
 asymmetric one-way cuts; anything about TurnNet itself.
+
+## What the play test proves (M10)
+
+On a network with no Internet route (checked with a ping that must fail), at
+each count: the host creates a session and an invite; every other peer joins
+by invite; all play 3 moves each in turn order; the host ends the session.
+Every peer must end with `ENDED Ended` and all must print the same `DONE` line
+(counter, commit index, state version, commit hash). Each count runs twice:
+on a clean network and with `netem delay 40ms loss 2%` on every peer.
+
+A negative control runs first: a peer is killed mid-game, so the game cannot
+finish; the host must report `FAIL` and the agreement check must not pass.
+
+Not tested yet: host death and migration, restart from the recovery blob,
+partitions (M11); large states (M12); discovery without an invite (M14).
+

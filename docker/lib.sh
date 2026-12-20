@@ -6,6 +6,8 @@
 #   TN_IMAGE   peer image            (default turnnet-netpeer:dev)
 #   TN_NET     Docker network name   (default turnnet-test)
 #   TN_PREFIX  first three octets    (default 10.231.0, subnet $TN_PREFIX.0/24)
+#   TN_INTERNAL=1  make the network --internal: no route to the Internet,
+#                  like a Wi-Fi router with its uplink unplugged (LAN-002)
 #
 # Peer i is container tn-peer-i at $TN_PREFIX.(10+i). Fixed addresses survive
 # a kill and restart, like a device that comes back on the same Wi-Fi.
@@ -27,11 +29,29 @@ tn_build() {
   docker build -q -t "$TN_IMAGE" -f "$TN_DIR/peer.Dockerfile" "$TN_DIR" >/dev/null
 }
 
+# Build the TurnNet peer image from a release build of turnnet-peer and use
+# it for this run (sets TN_IMAGE).
+TN_PEER_IMAGE=${TN_PEER_IMAGE:-turnnet-peer:dev}
+tn_build_peer() {
+  local root ctx
+  root=$(cd "$TN_DIR/.." && pwd)
+  (cd "$root" && cargo build -q --release -p turnnet-peer) || return 1
+  ctx=$(mktemp -d)
+  cp "$root/target/release/turnnet-peer" "$ctx/"
+  cp "$TN_DIR/turnnet-peer.Dockerfile" "$ctx/Dockerfile"
+  docker build -q -t "$TN_PEER_IMAGE" "$ctx" >/dev/null 2>&1
+  local rc=$?
+  rm -r "$ctx"
+  TN_IMAGE=$TN_PEER_IMAGE
+  return $rc
+}
+
 # Start a network and peers 1..N (2..8).
 tn_up() {
-  local n=$1 i
+  local n=$1 i internal=()
   if (( n < 2 || n > 8 )); then echo "tn_up: players must be 2..8, got $n" >&2; return 1; fi
-  docker network create --subnet "$TN_PREFIX.0/24" --label "$TN_LABEL" "$TN_NET" >/dev/null
+  [[ ${TN_INTERNAL:-0} == 1 ]] && internal=(--internal)
+  docker network create "${internal[@]}" --subnet "$TN_PREFIX.0/24" --label "$TN_LABEL" "$TN_NET" >/dev/null
   for ((i = 1; i <= n; i++)); do
     docker run -d --name "$(tn_name "$i")" --hostname "$(tn_name "$i")" \
       --network "$TN_NET" --ip "$(tn_ip "$i")" --cap-add NET_ADMIN \
@@ -84,3 +104,26 @@ tn_rtt_ms() {
   tn_exec "$1" ping -c3 -i0.2 -W2 "$(tn_ip "$2")" |
     awk -F'/' '/^rtt|^round-trip/ { split($5, a, "."); print a[1] }'
 }
+
+# Start turnnet-peer in peer i in the background; its output goes to
+# /tmp/peer.log inside the container. tn_peer_run 1 host --players 4 ...
+tn_peer_run() {
+  local i=$1; shift
+  local args
+  printf -v args '%q ' "$@"
+  docker exec -d "$(tn_name "$i")" sh -c "turnnet-peer $args >/tmp/peer.log 2>&1"
+}
+
+# Peer i's turnnet-peer output so far.
+tn_peer_log() { tn_exec "$1" cat /tmp/peer.log 2>/dev/null || true; }
+
+# Wait up to $2 seconds until peer i's log has a line starting with $3.
+tn_peer_wait() {
+  local i=$1 secs=$2 word=$3 t
+  for ((t = 0; t < secs * 5; t++)); do
+    tn_peer_log "$i" | grep -q "^$word" && return 0
+    sleep 0.2
+  done
+  return 1
+}
+
