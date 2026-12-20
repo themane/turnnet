@@ -176,7 +176,7 @@ impl SessionCore {
             }
             return;
         }
-        if !self.link_is_host(link) {
+        if !self.link_is_host(link) || self.host_is_returning() {
             return;
         }
         self.host_heard(cx);

@@ -103,6 +103,24 @@ impl SessionCore {
         if req.display_metadata.len() > crate::membership::MAX_DISPLAY_METADATA {
             return self.violation(cx, link, pb::ErrorCode::Malformed, "metadata too long");
         }
+        // D14: a retry after a lost JOIN_ACCEPT, from the same transport,
+        // before the member was ever heard from, gets the same answer again.
+        if let Some(secret) = self.pending_accept.get(&candidate).cloned() {
+            let same_transport = self
+                .routes
+                .get(&candidate)
+                .zip(self.links.get(&link))
+                .is_some_and(|(r, l)| r.transport_identity == l.observed);
+            let active = self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.roster.is_active(candidate));
+            if same_transport && active {
+                self.bind_link(cx, link, candidate);
+                self.send_join_accept(cx, link, candidate, &secret);
+                return;
+            }
+        }
         // Admission checks, in the order of plan §7.2.
         let s = self.session.as_ref().expect("checked above");
         let mut invite = None;
@@ -323,13 +341,38 @@ impl SessionCore {
             self.send_body(cx, plink, Body::PeerRouteUpdate(update));
         }
         self.bind_link(cx, link, candidate);
+        self.pending_accept.insert(candidate, secret.clone());
+        self.send_join_accept(cx, link, candidate, &secret);
 
-        // The new member: everything it needs to be a full participant.
+        let _ = (meta, ctx);
+        cx.event(SessionEvent::PeerJoined {
+            peer_id: candidate,
+            join_order,
+        });
+        self.announce_head(cx);
+        self.refresh_advertisement(cx);
+        self.retry_pending_mesh(cx);
+        true
+    }
+
+    /// Everything a new member needs to be a full participant: the chain,
+    /// roster, its head representation, routes and its reconnect secret.
+    fn send_join_accept(
+        &mut self,
+        cx: &mut Cx<'_>,
+        link: LinkId,
+        candidate: PeerId,
+        secret: &ReconnectSecret,
+    ) {
         let Some(s) = self.session.as_ref() else {
-            return false;
+            return;
+        };
+        let Some(join_order) = s.roster.get(candidate).map(|m| m.join_order) else {
+            return;
         };
         let host = s.host;
         let auth = s.auth_state.clone().unwrap_or_default();
+        let ctx = super::core::context_for(s.chain.head(), &s.roster);
         let rep = self.env.policy.build_representation(candidate, &auth, &ctx);
         let routes: Vec<pb::PeerRoute> = s
             .roster
@@ -343,7 +386,7 @@ impl SessionCore {
                 }?;
                 Some(pb::PeerRoute {
                     peer_id: m.peer_id.as_bytes().to_vec(),
-                    route_generation: 0,
+                    route_generation: self.route_gen.get(&m.peer_id).copied().unwrap_or(0),
                     route: Some(r.to_pb()),
                     updated_at_ms: self.now.0,
                 })
@@ -362,16 +405,6 @@ impl SessionCore {
             joinable: s.joinable,
         };
         self.send_body(cx, link, Body::JoinAccept(accept));
-
-        let _ = meta;
-        cx.event(SessionEvent::PeerJoined {
-            peer_id: candidate,
-            join_order,
-        });
-        self.announce_head(cx);
-        self.refresh_advertisement(cx);
-        self.retry_pending_mesh(cx);
-        true
     }
 
     pub(super) fn on_state_ack(&mut self, cx: &mut Cx<'_>, link: LinkId, a: pb::StateAck) {

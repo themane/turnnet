@@ -11,7 +11,7 @@ audience:
 
 How to build a 2–8 player turn-based multiplayer game on TurnNet.
 
-> **Status: preview.** TurnNet is in Phase 1. Milestones M1 to M6 are implemented: identities, protocol, commit chain, the session core with create, discover, join, member mesh, heartbeats, actions and commits, catch-up sync, leave/remove and invites, hidden-information replication policies, host migration, graceful host transfer and split-brain fencing. Reconnect (M7) and everything after are still **planned**. The session API in this guide follows from [Phase1_Implementation_Plan.md](Phase1_Implementation_Plan.md) §4. Names and signatures may change before release. Code marked *planned* will not compile yet.
+> **Status: preview.** TurnNet is in Phase 1. Milestones M1 to M7 are implemented: identities, protocol, commit chain, the session core with create, discover, join, member mesh, heartbeats, actions and commits, catch-up sync, leave/remove and invites, hidden-information replication policies, host migration, graceful host transfer, split-brain fencing, reconnect and redial, route rebinding, the recovery blob and lifecycle reports. M8 (the long seed sweep and final docs) and everything after are still **planned**. The session API in this guide follows from [Phase1_Implementation_Plan.md](Phase1_Implementation_Plan.md) §4. Names and signatures may change before release. Code marked *planned* will not compile yet.
 >
 > Sections 1–4 and the checklist (§16) describe how the library works and how to design your game. They don't depend on API details and are safe to follow now.
 
@@ -22,9 +22,9 @@ How to build a 2–8 player turn-based multiplayer game on TurnNet.
 | Session core: create, discover, join, mesh, heartbeats | ✅ M3 |
 | Actions, commits, ACKs, sync, leave/remove, invites | ✅ M4 |
 | Hidden-information policies | ✅ M5 |
-| Host migration, host transfer, conflict fencing, `End` | ✅ M6 (a lone survivor waits; grace-period end and reconnect: M7) |
-| Reconnect and recovery blob | Planned: M7 |
-| In-process simulator for testing games (`turnnet-sim`) | ✅ M4 (frame loss and duplication), M6 (silent split) |
+| Host migration, host transfer, conflict fencing, `End` | ✅ M6 |
+| Reconnect, route rebinding, recovery blob, lifecycle, grace periods | ✅ M7 |
+| In-process simulator for testing games (`turnnet-sim`) | ✅ M4 (frame loss and duplication), M6 (silent split), M7 (restart from blob) |
 | Iroh transport (`LOCAL_LAN`, `INTERNET`) | Phases 2–4 |
 | Android (Kotlin) / iOS (Swift) SDKs | Phase 5 |
 | Same-room (Google Nearby, Wi-Fi Aware) | Phase 6 |
@@ -439,10 +439,11 @@ Rules:
 | `HostSuspected` | Show "switching host…". Moves the player makes now are kept and sent to the new host. |
 | `HostChanged` | Hide the indicator. |
 | `HostMigrationFailed` | Keep waiting; another round runs automatically. `NoReachablePeers` means this device is alone: show "waiting for players". |
-| `ConnectionLost` / `ConnectionRestored` | Show or hide a connection banner for this device. |
-| `SessionInterrupted` | Networking is paused (for example, the app is backgrounded). Show "paused". |
+| `PeerConnectionChanged` for the host, `Unreachable` (state `Reconnecting`) / `ConnectionRestored` | Show or hide a "reconnecting…" banner for this device. Moves made meanwhile are kept and sent when the host is back. |
+| `PeerRouteChanged` | Nothing to show: a player came back from a new network address after a restart. Save a fresh recovery blob. |
+| `SessionInterrupted` | Networking is paused (the app is backgrounded and lost its links). Show "paused". |
 | `AuthorityConflict` | The group split and both halves kept playing. TurnNet stops play rather than silently losing moves. Offer "end game" or "start a new game". |
-| `SessionEnded` | Go to the results or menu screen. |
+| `SessionEnded` | Go to the results or menu screen. `NoSurvivors` / `ReconnectFailed`: this device could not reach anyone for the grace period. You may offer "try again", which restores from the saved blob. |
 | `NetworkPathChanged` / `DiagnosticEvent` | Developer diagnostics only; no user action. |
 
 ---
@@ -451,27 +452,43 @@ Rules:
 
 ### 9.1 Backgrounding
 
-Mobile operating systems may suspend networking. TurnNet reports `SessionInterrupted` and reconnects when the app returns. If the host is backgrounded for long, another player may become host. That is expected.
-
-### 9.2 Process death and app restart *(planned)*
-
-Save a recovery blob regularly, for example after every `StateCommitted` and when the app goes to the background:
+Mobile operating systems may suspend networking. Tell TurnNet when the app moves:
 
 ```rust
-let blob = session.export_recovery_blob();   // opaque bytes; contains a reconnect SECRET
-secure_storage.put("turnnet.recovery", blob); // Android Keystore / iOS Keychain-backed storage
+session.handle(now, Input::Command(Command::SetLifecycle(Lifecycle::Background)), &mut game);
+// ... later
+session.handle(now, Input::Command(Command::SetLifecycle(Lifecycle::Foreground)), &mut game);
+```
+
+In the background the device is no longer a candidate for host, so if the host fails another player takes over. A host that goes to the background keeps hosting while its links work; if the OS cuts them, the others elect a new host and the old one follows it when it returns. If the device has no links left while in the background, TurnNet reports `SessionInterrupted`. Back in the foreground it redials at once.
+
+### 9.2 Lost connections
+
+When a link drops, TurnNet redials it by itself and keeps the player in the session. A player whose link to the host dropped is `Reconnecting`: moves are queued and sent when the host is back (`ConnectionRestored`). If the host itself is gone, the others elect a new one after `host_election_after`. A device that can reach nobody for `reconnect_grace_period` (60 s) ends with `NoSurvivors` or `ReconnectFailed`. On the host, a player missing that long raises `PeerReconnectGraceExpired`; the player stays in the game until you call `RemovePeer`.
+
+### 9.3 Process death and app restart
+
+Save the recovery blob after each `StateCommitted`, `PeerJoined`, `PeerLeft`, `PeerRouteChanged`, `HostChanged` and `SubmitAction`, and when the app goes to the background. TurnNet does not tell you when the blob changed; an older blob still works, the player just catches up.
+
+```rust
+if let Some(blob) = session.export_recovery_blob() {   // contains a reconnect SECRET
+    secure_storage.put("turnnet.recovery", &blob);    // Android Keystore / iOS Keychain-backed storage
+}
 ```
 
 On relaunch:
 
 ```rust
 if let Some(blob) = secure_storage.get("turnnet.recovery") {
-    let (session, outputs) = SessionCore::restore(&blob, env)?;   // same player, same seat
-    driver.execute(outputs);                                      // reconnects automatically
+    let (session, outputs) = SessionCore::restore(&blob, env, now, &mut game)?;   // same player, same seat
+    driver.execute(outputs);                                                      // reconnects automatically
 }
 ```
 
-- The restored player keeps their identity and seat. They are **not** a new player.
+- The restored player keeps their identity, seat and queued moves. They are **not** a new player. Queued moves still count at most once.
+- The new process may have a new network address; TurnNet tells the others (`PeerRouteChanged`).
+- If the restored player was the host and other players are in the game, it does not simply resume as host: the players elect a host for a new term, and it may win again. If it was alone, it resumes hosting.
+- `restore` refuses a damaged blob, one from another replication policy, or one whose secret does not match (`RestoreError`).
 - Delete the blob when the session ends.
 - **Never** log, upload or share the blob. It works like a password for that seat.
 
@@ -524,7 +541,7 @@ sim.run_until_stable();
 sim.assert_all_states_equal();
 ```
 
-Today `turnnet-sim` offers `SimWorld` with latency, jitter, per-direction frame loss and duplication (`Faults`), blackholes, partitions, silent splits (`silent_split`/`heal`: links stay up, frames vanish) and node death, plus a record of every delivered message with its decoded body and raw frame. `SimWorld::set_default_policy` selects the replication policy new nodes run, so you can assert that private bytes never reach the wrong device. Host migration works today with `SimWorld::kill`. The `Scenario` builder above, reordering and app restarts are planned. Test at least 2, 4 and 8 players. Bugs in your `validate_and_apply` are much easier to find here than on devices.
+Today `turnnet-sim` offers `SimWorld` with latency, jitter, per-direction frame loss and duplication (`Faults`), blackholes, partitions, silent splits (`silent_split`/`heal`: links stay up, frames vanish) and node death, plus a record of every delivered message with its decoded body and raw frame. `SimWorld::set_default_policy` selects the replication policy new nodes run, so you can assert that private bytes never reach the wrong device. Host migration works today with `SimWorld::kill`. App restarts work with `SimWorld::save_blob` and `SimWorld::restart_from_blob`, which brings the node back with a new transport identity. The `Scenario` builder above and reordering are planned. Test at least 2, 4 and 8 players. Bugs in your `validate_and_apply` are much easier to find here than on devices.
 
 ---
 

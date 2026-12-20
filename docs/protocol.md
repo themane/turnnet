@@ -2,7 +2,7 @@
 document: turnnet_v2_protocol
 version: 2.0-draft
 status: normative_draft
-date: 2026-10-02
+date: 2026-12-20
 source_of_truth:
   - core/proto/turnnet/v2/turnnet.proto
   - core/src/protocol/
@@ -84,6 +84,7 @@ Every link starts with an exchange of `HELLO`. Nothing else is accepted before i
 | Probe | `SESSION_PROBE` | `SESSION_ADVERTISEMENT`; the dialer then closes |
 | Join | `JOIN_REQUEST` (includes `app_id`) | `JOIN_ACCEPT` or `JOIN_REJECT`; the link is then bound to the host |
 | Mesh | `RECONNECT_HELLO{mesh=true}` with the reconnect secret | `RECONNECT_ACCEPT` or `RECONNECT_REJECT`; the link is then bound to the dialer's `peer_id` |
+| Reconnect *(M7)* | `RECONNECT_HELLO{mesh=false}` with the reconnect secret, to the peer the dialer takes for its host | as Mesh, or `RECONNECT_REJECT{NOT_AUTHORITY}` with the current host's route (§3.9) |
 
 A link is *bound* once it is authenticated to a `peer_id`. After that `sender_peer_id` must match the binding on every message. Unbound links are dropped after `join_timeout`.
 
@@ -92,6 +93,8 @@ A mesh `RECONNECT_HELLO` from a `peer_id` that is not (yet) in the receiver's ro
 `JOIN_REJECT_REASON_APP_MISMATCH` is returned when `JoinRequest.app_id` differs from the session's `app_id`. `JOIN_REJECT_REASON_POLICY_MISMATCH` (M5) is returned when `JoinRequest.capabilities.policy_id` is missing or differs from the host's replication policy; the host checks it right after `app_id`.
 
 `JOIN_ACCEPT` also carries `max_players`, `requires_capability` and `joinable`. These are not in the commit chain, and a joiner that arrived by invite never saw an advertisement. A joiner rejects an accept whose `max_players` is outside 2–8 or below the roster's active count.
+
+*(M7, D14)* A `JOIN_REQUEST` whose `candidate_peer_id` is already an active member is normally refused with `PEER_ID_CONFLICT`. The exception: the host admitted that candidate, has not heard a single authenticated message from it since, and the request comes from the same transport identity as the admitted route. Then the `JOIN_ACCEPT` was lost, and the host sends it again with the same reconnect secret and join order (and the current chain). The joiner accepts a chain that contains its `MEMBER_JOIN` anywhere, not only at the head. The host keeps such a secret in memory only until the member is first heard from.
 
 In a `RequireCapability` session, `JoinRequest.join_capability` must hold the 32-byte capability from an invite (§3.6). The host checks it after joinable and capacity and before peer-id uniqueness: missing → `CAPABILITY_REQUIRED`; wrong length, unknown, revoked or used up → `CAPABILITY_INVALID`; past its expiry → `CAPABILITY_EXPIRED`. An `Open` session ignores a presented capability.
 
@@ -154,13 +157,13 @@ The host stores only `join_capability_verifier` (§4.2), an optional expiry meas
 | Step | Sender | Message | Rule |
 |---|---|---|---|
 | 1 | each suspecting member | `HOST_SUSPECTED{suspected, head, host_capable, migration_eligible}` to every linked member | A member that hears one and also has not heard the host (`Degraded`/`Unreachable`) joins the election. One that hears a view for the first time sends its own back. |
-| 2 | everyone | — | Base = highest head among the views; all must lie on one chain, otherwise fence. Candidate = lowest `join_order` among members whose head **is** the base, `host_capable`, migration-eligible, not the suspected host, and not excluded. No other member reachable: `Interrupted` (HM-006). Members but no candidate: after the round, `SessionEnded{NoEligibleHost}`. |
+| 2 | everyone | — | Base = highest head among the views; all must lie on one chain, otherwise fence. Candidate = lowest `join_order` among members whose head **is** the base, `host_capable`, migration-eligible, and not excluded. Only members that sent a view count, so a live suspected host never does; a host that restarted and sent its own view (§3.9) may be elected again. No other member reachable: `Interrupted` (HM-006). Members but no candidate: after the round, `SessionEnded{NoEligibleHost}`. |
 | 3 | candidate | `HOST_PROPOSE{base: new_term = term + 1, candidate, base commit}` | It first checks that it can rebuild the state from its own representation. |
 | 4 | member | `HOST_ACK{base}` | Only if `new_term` > its term, the base is not below its head (and matches it at the same index), the proposer is eligible, no better candidate is in its views, and it has not ACKed a better one for this term. A member ahead of the base answers with its view instead. |
 | 5 | candidate | `HOST_ANNOUNCE{base}` to every linked member | When every member it heard from ACKed, or at the round deadline with at least one ACK. It becomes host; followers adopt the term, send `STATE_ACK`, re-send pending actions, and sync if behind. |
 | 6 | — | — | Round deadline without an announcement: the expected candidate is excluded, `HostMigrationFailed{CandidateUnresponsive}`, new round. |
 
-A heartbeat from the suspected host calls off an election that has not reached a proposal or an ACK.
+A heartbeat from the suspected host calls off an election that has not reached a proposal or an ACK, unless that host restarted and joined the election as a voter (§3.9). *(M7)* An election can also start from `Reconnecting`, and a member link that comes up during an election gets this device's view; a device that is `Interrupted` decides again with it (C-7).
 
 **Re-announcement.** After the first term, a host re-sends `HOST_ANNOUNCE` with its term's base, at most once per `heartbeat_interval` per member, when the member sends an older term, recovers from `Degraded`, or heartbeats without having confirmed it follows this host (`HOST_ACK` or `STATE_ACK` in this term). A receiver with `new_term` above its own reconciles (Plan §7.8): compatible or behind → follow; an orphan tail it authored and nobody ACKed → sync from the base, drop the tail, `OrphanTailDiscarded` (C-13); anything else → fence. Equal term from its own host → `STATE_ACK`; equal term from another host → fence (`SAME_TERM_DIFFERENT_HOST`).
 
@@ -169,6 +172,40 @@ A heartbeat from the suspected host calls off an election that has not reached a
 **Fencing** (Spec §30). Triggers: an announcement that does not reconcile; two hosts for one term; the same `commit_index` with different hashes in a `STATE_COMMIT`, sync response, election view or heartbeat (heartbeats only when the head's term is the current term); a member's head in the host's own term beyond the host's head. The device enters `AUTHORITY_CONFLICT`, rejects its pending actions (`SESSION_PAUSED`), stops advertising, and sends `AUTHORITY_CONFLICT{kind, local_head, remote_head, local_host, remote_host}` (metadata only) on every bound link; a member that receives one fences too. A fenced device processes only `HELLO` and `ERROR`.
 
 **Ending.** `SESSION_END{reason}` from the current host ends the session on each member: `HOST_ENDED` → `SessionEnded{Ended}`, `NO_ELIGIBLE_HOST` → `SessionEnded{NoEligibleHost}`.
+
+### 3.9 Reconnect, route rebinding and the recovery blob (M7)
+
+**Redial.** When a member link goes down, the newer member of the pair (higher `join_order`) redials the older one: at once, then after one, two, three and then every four `heartbeat_interval`s, for as long as the other is an active member. A device restored from a blob dials every member until it is linked to its host again, since the others hold its old route. A client whose host link drops is `Reconnecting` until the host link is back; after `host_election_after` without the host, the election starts as in §3.8. If both sides of a pair dial at once and both links authenticate to the same transport identity, both keep the link dialed by the lower `peer_id`. A link from a new transport identity replaces the old one.
+
+**`RECONNECT_HELLO{peer_id, reconnect_secret, head, route, mesh}`** is the first message on a member link. The receiver checks the secret against the committed `reconnect_verifier`. Knowing a `peer_id` alone never authenticates (Spec §43).
+
+| Receiver | `mesh` | Answer |
+|---|---|---|
+| the host | either | `RECONNECT_ACCEPT{roster, current_host, routes, assigned_route_generation}`, binds the link. If the transport identity differs from the route it had, `route_generation` + 1 and `PEER_ROUTE_UPDATE` to every other linked member. Then `HOST_ANNOUNCE` (after the first term) and, if the sender's head is on the host's chain and behind, a `STATE_SYNC_RESPONSE`. `commits` and `head_state` stay empty: catch-up uses the normal sync. |
+| a member following a linked host other than the sender | `false` | `RECONNECT_REJECT{NOT_AUTHORITY, current_host, current_term, host_route}` (C-18). The dialer dials that host. |
+| any other member | either | `RECONNECT_ACCEPT{roster, current_host}` and binds the link. If `mesh` is `false` and the sender is this member's own host, the host's process restarted and gave up its authority: the member starts an election at once, with the host as a voter. |
+| the host, sender not an active member | either | `RECONNECT_REJECT{NOT_A_MEMBER}` (a member holds such a hello until the admitting commit arrives, as in M3). Wrong secret: `AUTH_FAILED`. |
+
+A dialer that gets `NOT_A_MEMBER` from its own host ends with `SessionEnded{Removed}`; `AUTH_FAILED` from its own host ends with `ReconnectFailed`.
+
+**`PEER_ROUTE_UPDATE{peer_id, route_generation, route}`** is accepted from the current host or from the peer itself, over an authenticated link. A route with a generation replaces the stored one only if the generation is higher (or none was stored). A route proven by an authenticated link from that peer replaces it too. Route updates never change membership and carry no secrets (Spec §37). A member that learns a new route for an unlinked peer redials it if it is the newer of the two.
+
+**Recovery blob.** `RecoveryBlobV1` is a protobuf message in `turnnet.proto`, stored by the app and never sent on the wire:
+
+| Field | Content |
+|---|---|
+| `version` | `1` |
+| `session_id`, `app_id`, `max_players`, `requires_capability`, `joinable` | Session settings |
+| `peer_id`, `reconnect_secret` | Identity and its proof. Secret: store securely (REC-003) |
+| `commits`, `roster`, `head_state` | The full commit chain (C-10), the roster and this peer's head representation |
+| `host_peer_id`, `term` | The authority this peer followed |
+| `routes` | Last-known routes of the other members, with generations |
+| `pending_actions` | `action_id`, payload and expected context of each unresolved action |
+| `policy_id`, `display_metadata`, `play_profile`, `acked_through` | Policy check, client options, and the C-13 ACK mark |
+
+Restore validates the version, policy id, chain hashes, roster hash, membership, secret and the head state (as a follower would) before using anything. A former host with other members comes back as a voter, not as host; a former host that was alone resumes hosting.
+
+**Grace periods.** The host raises `PeerReconnectGraceExpired` once per outage for a member unreachable for `reconnect_grace_period` (C-6). A device that is `Interrupted` for that long ends with `NoSurvivors` (C-7); one still `Reconnecting` ends with `ReconnectFailed` (D13).
 
 Enum fields decode as `i32`. `0` (`*_UNSPECIFIED`) and unknown values are rejected wherever a value is required.
 

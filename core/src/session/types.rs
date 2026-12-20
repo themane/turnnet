@@ -59,6 +59,19 @@ pub enum ConnectPurpose {
     Join,
     /// Complete the member mesh by linking to `peer`.
     Mesh { peer: crate::ids::PeerId },
+    /// Reconnect to `peer`, which this device believes is the host (or, after
+    /// restoring a former host's blob, to any member). Plan §7.9.
+    Reconnect { peer: crate::ids::PeerId },
+}
+
+/// What the platform wrapper reports about the app (Spec §48).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub enum Lifecycle {
+    #[default]
+    Foreground,
+    /// The OS may suspend networking. The device stops being `host_capable`
+    /// (D12); a host keeps its role until the others elect a new one.
+    Background,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]

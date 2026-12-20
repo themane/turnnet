@@ -14,7 +14,7 @@ use turnnet_core::protocol::{FRAME_HEADER_LEN, FrameLimits, MessageType, decode_
 use turnnet_core::routes::{RouteDescriptor, TransportIdentity, TransportKind};
 use turnnet_core::session::{
     Command, ConnectRequest, DiscoveryEvent, Env, Input, LinkDownReason, LinkId, Millis, Output,
-    SessionAdvertisement, SessionCore,
+    RestoreError, SessionAdvertisement, SessionCore,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -30,8 +30,16 @@ pub struct SimNode {
     pub game: RecordingGame,
     pub diagnostics: Vec<turnnet_core::session::Diagnostic>,
     pub alive: bool,
+    /// The recovery blob the app last saved (`SimWorld::save_blob`).
+    pub saved_blob: Option<Vec<u8>>,
+    /// The node this one was restored from, if any.
+    pub restored_from: Option<NodeId>,
     pub(crate) watermark: Watermark,
     wake: Option<Millis>,
+    /// Wakes at one instant, to catch a core that never lets time advance.
+    last_wake: (Millis, u32),
+    config: SessionConfig,
+    policy: SimPolicy,
 }
 
 /// Adversarial frame faults on one direction (plan §8). Probabilities are per
@@ -128,6 +136,8 @@ pub struct SimWorld {
     raw_inbox: BTreeMap<LinkId, Vec<u8>>,
     raw_closed: BTreeSet<LinkId>,
     invariants: invariants::Scope,
+    /// One-shot drops of a message type on a directed pair.
+    drop_once: Vec<(NodeId, NodeId, MessageType)>,
 }
 
 fn identity(id: NodeId) -> TransportIdentity {
@@ -140,6 +150,11 @@ fn route_of(id: NodeId) -> RouteDescriptor {
         transport_identity: identity(id),
         address_data: Vec::new(),
     }
+}
+
+fn frame_kind(frame: &[u8]) -> Option<MessageType> {
+    let env = decode_envelope(frame.get(FRAME_HEADER_LEN..)?, &FrameLimits::default()).ok()?;
+    env.body.as_ref().map(MessageType::of)
 }
 
 fn node_of(route: &RouteDescriptor) -> Option<NodeId> {
@@ -178,6 +193,7 @@ impl SimWorld {
             raw_inbox: BTreeMap::new(),
             raw_closed: BTreeSet::new(),
             invariants: invariants::Scope::default(),
+            drop_once: Vec::new(),
         }
     }
 
@@ -205,10 +221,14 @@ impl SimWorld {
     }
 
     fn make_env(&self, id: NodeId, config: SessionConfig) -> Env {
+        self.make_env_with(id, config, self.default_policy)
+    }
+
+    fn make_env_with(&self, id: NodeId, config: SessionConfig, policy: SimPolicy) -> Env {
         let node_seed = self.seed ^ (u64::from(id.0) + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         Env {
             rng: Box::new(ChaCha8Rng::seed_from_u64(node_seed)),
-            policy: self.default_policy.boxed(),
+            policy: policy.boxed(),
             config,
             local_route: route_of(id),
         }
@@ -220,6 +240,7 @@ impl SimWorld {
 
     pub fn add_host_with(&mut self, opts: CreateSessionOptions, config: SessionConfig) -> NodeId {
         let id = NodeId(self.nodes.len() as u32);
+        let config_copy = config.clone();
         let env = self.make_env(id, config);
         let mut game = RecordingGame::with_rules(self.default_rules);
         let (core, outputs) =
@@ -230,8 +251,13 @@ impl SimWorld {
             game,
             diagnostics: Vec::new(),
             alive: true,
+            saved_blob: None,
+            restored_from: None,
             watermark: Watermark::default(),
             wake: None,
+            last_wake: (Millis(0), 0),
+            config: config_copy,
+            policy: self.default_policy,
         });
         self.execute(id, outputs);
         id
@@ -243,6 +269,7 @@ impl SimWorld {
 
     pub fn add_client_with(&mut self, opts: ClientOptions, config: SessionConfig) -> NodeId {
         let id = NodeId(self.nodes.len() as u32);
+        let config_copy = config.clone();
         let env = self.make_env(id, config);
         let core = SessionCore::new_idle(opts, env, self.now).expect("valid client options");
         self.nodes.push(SimNode {
@@ -251,8 +278,13 @@ impl SimWorld {
             game: RecordingGame::with_rules(self.default_rules),
             diagnostics: Vec::new(),
             alive: true,
+            saved_blob: None,
+            restored_from: None,
             watermark: Watermark::default(),
             wake: None,
+            last_wake: (Millis(0), 0),
+            config: config_copy,
+            policy: self.default_policy,
         });
         id
     }
@@ -274,6 +306,56 @@ impl SimWorld {
     /// Issues an app command to a node now.
     pub fn command(&mut self, node: NodeId, command: Command) {
         self.deliver(node, Input::Command(command));
+    }
+
+    /// The app persists the node's recovery blob now (D15). Returns whether
+    /// there was one.
+    pub fn save_blob(&mut self, node: NodeId) -> bool {
+        let n = &mut self.nodes[node.0 as usize];
+        n.saved_blob = n.core.export_recovery_blob();
+        n.saved_blob.is_some()
+    }
+
+    /// Replaces the blob the app saved for `node` (tests of bad blobs).
+    pub fn set_saved_blob(&mut self, node: NodeId, blob: Vec<u8>) {
+        self.nodes[node.0 as usize].saved_blob = Some(blob);
+    }
+
+    /// Process death and restart (plan §8): kills `node` if it is alive and
+    /// starts a new node, with a **new** transport identity, from its last
+    /// saved blob. Returns the new node.
+    pub fn restart_from_blob(&mut self, node: NodeId) -> Result<NodeId, RestoreError> {
+        if self.nodes[node.0 as usize].alive {
+            self.kill(node);
+        }
+        let old = &self.nodes[node.0 as usize];
+        let blob = old.saved_blob.clone().ok_or(RestoreError::Malformed)?;
+        let (config, policy, rules) = (old.config.clone(), old.policy, old.game.rules);
+        let id = NodeId(self.nodes.len() as u32);
+        let env = self.make_env_with(id, config.clone(), policy);
+        let mut game = RecordingGame::with_rules(rules);
+        let (core, outputs) = SessionCore::restore(&blob, env, self.now, &mut game)?;
+        self.nodes.push(SimNode {
+            id,
+            core,
+            game,
+            diagnostics: Vec::new(),
+            alive: true,
+            saved_blob: None,
+            restored_from: Some(node),
+            watermark: Watermark::default(),
+            wake: None,
+            last_wake: (Millis(0), 0),
+            config,
+            policy,
+        });
+        self.execute(id, outputs);
+        Ok(id)
+    }
+
+    /// Drops the next frame of type `kind` sent from `from` to `to`; once.
+    pub fn drop_next(&mut self, from: NodeId, to: NodeId, kind: MessageType) {
+        self.drop_once.push((from, to, kind));
     }
 
     // ---- scheduling ----
@@ -417,6 +499,14 @@ impl SimWorld {
             .filter(|(n, _)| *n == node)
             .map(|(_, l)| *l)
             .collect()
+    }
+
+    /// `node`'s end of an open link to `remote`, if there is one.
+    pub fn link_between(&self, node: NodeId, remote: NodeId) -> Option<LinkId> {
+        self.ends
+            .iter()
+            .find(|((n, _), e)| *n == node && e.remote.0 == remote)
+            .map(|((_, l), _)| *l)
     }
 
     /// Delivers raw bytes to `node` as if they arrived on `link` (for malformed-input tests).
@@ -635,6 +725,21 @@ impl SimWorld {
     }
 
     fn wake(&mut self, node: NodeId) {
+        // A core whose deadline never moves past `now` would spin forever
+        // without virtual time advancing.
+        let n = &mut self.nodes[node.0 as usize];
+        if n.last_wake.0 == self.now {
+            n.last_wake.1 += 1;
+            assert!(
+                n.last_wake.1 < 1_000,
+                "node {} busy-loops at {} (seed {}): next_deadline never passes now",
+                node.0,
+                self.now,
+                self.seed
+            );
+        } else {
+            n.last_wake = (self.now, 0);
+        }
         self.nodes[node.0 as usize].wake = None;
         let due = self.nodes[node.0 as usize]
             .core
@@ -733,6 +838,14 @@ impl SimWorld {
             || self.blackholed.contains(&(node, rn))
             || (rn != RAW && !self.reachable(node, rn))
         {
+            return;
+        }
+        if !self.drop_once.is_empty()
+            && let Some(kind) = frame_kind(&frame)
+            && let Some(i) = self.drop_once.iter().position(|d| *d == (node, rn, kind))
+        {
+            self.drop_once.remove(i);
+            self.frames_dropped += 1;
             return;
         }
         let faults = self

@@ -88,6 +88,7 @@ impl SessionCore {
             SessionState::Hosting
                 | SessionState::ConnectedHost
                 | SessionState::ConnectedClient
+                | SessionState::Reconnecting
                 | SessionState::HostSuspected
                 | SessionState::Migrating
                 | SessionState::Interrupted
@@ -142,6 +143,7 @@ impl SessionCore {
     fn send_pending(&mut self, cx: &mut Cx<'_>, action_id: ActionId) {
         let timeout = self.env.config.action_response_timeout_ms;
         let now = self.now;
+        let returning = self.host_is_returning();
         let host_link = self
             .session
             .as_ref()
@@ -157,7 +159,7 @@ impl SessionCore {
         a.next_send = now.saturating_add(timeout);
         // While electing, retries still go to the old host: if it is alive it
         // answers, and `HostChanged` reroutes them anyway.
-        let Some(link) = host_link.filter(|_| self.pending_discard.is_none()) else {
+        let Some(link) = host_link.filter(|_| self.pending_discard.is_none() && !returning) else {
             return;
         };
         a.attempts += 1;
@@ -266,6 +268,14 @@ impl SessionCore {
                 detail: "action reject not from the host or malformed",
             });
         };
+        if reason == ActionRejectReason::NotAuthority {
+            // The peer we took for the host no longer is (it restarted, or
+            // lost an election). Keep the action; `HostChanged` reroutes it.
+            return cx.diag(Diagnostic::UnexpectedMessage {
+                link,
+                detail: "action refused by a non-host; kept pending",
+            });
+        }
         let before = self.pending_actions.len();
         self.pending_actions.retain(|p| p.action_id != action_id);
         if self.pending_actions.len() == before {

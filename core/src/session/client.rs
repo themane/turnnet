@@ -390,8 +390,13 @@ impl SessionCore {
         if head.session_id != target.session_id {
             return Err("wrong session");
         }
-        if head.commit_kind != CommitKind::MemberJoin || head.affected_peer_id != Some(candidate) {
-            return Err("head is not our admission");
+        // Usually the head; later commits may follow when a lost accept is
+        // sent again (D14).
+        let admitted = chain.metas().iter().any(|m| {
+            m.commit_kind == CommitKind::MemberJoin && m.affected_peer_id == Some(candidate)
+        });
+        if !admitted {
+            return Err("chain does not admit us");
         }
         let host = convert::peer(&a.current_host_peer_id).map_err(|_| "bad host id")?;
         if host != head.host_peer_id || env.sender_peer_id != host.as_bytes() {

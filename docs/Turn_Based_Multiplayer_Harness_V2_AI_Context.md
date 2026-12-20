@@ -625,6 +625,8 @@ Use endpoint address updates/watchers to refresh routing metadata. Route updates
 
 If a process restart produces a new Iroh endpoint identity, reconnect authorization can bind the new endpoint to the existing TurnNet peer identity and publish a new route generation.
 
+As built in Phase 1 (Decisions REC-009 to REC-011): the host bumps `route_generation` when a member reconnects from a new transport identity and sends `PEER_ROUTE_UPDATE` to everyone; members accept a route update from the host or from the peer itself, only with a higher generation. Lost links are redialed by the newer member of each pair.
+
 ## 22. Reconnect and process recovery
 
 Reconnection preserves:
@@ -659,6 +661,14 @@ restore_session(recovery_blob) -> SessionHandle / RecoveryResult
 ```
 
 Recovery blob is opaque/versioned and may contain secrets. Applications decide persistence and use secure storage.
+
+As built in Phase 1:
+
+- the blob is `RecoveryBlobV1` (protobuf, `version = 1`); the app asks for it on demand (REC-007) and `restore` validates it completely first;
+- the restored peer reconnects from a new transport identity and keeps its `peer_id`, `join_order`, chain and pending `action_id`s;
+- a non-host receiving `RECONNECT_HELLO{mesh=false}` answers `NOT_AUTHORITY` with the current host's route if it follows a linked host (C-18); otherwise it accepts the link so the two can elect (C-7);
+- a former host restored while other members are active does not resume authority; the members elect a host for a new term, with it as a voter (REC-008). A former host that was alone resumes hosting;
+- after `reconnect_grace_period` the host reports `PeerReconnectGraceExpired` for a missing member (C-6), and a device that cannot reach a host ends with `NoSurvivors` or `ReconnectFailed` (REL-006).
 
 ## 23. Protocol envelope
 
@@ -780,6 +790,8 @@ If the QUIC connection actually fails:
 - host-migration logic runs only when authority liveness is actually lost, not merely because a path changed.
 
 Mobile suspension is platform-dependent. If the OS prevents reliable networking, surface `SessionInterrupted`. Do not promise background continuity after indefinite suspension/force-kill.
+
+As built in Phase 1 (REL-005): wrappers report `Lifecycle::Foreground`/`Background`. In the background a device is not `host_capable`; a host keeps its role while its links work. `SessionInterrupted` is raised when a backgrounded device has no links left; returning to the foreground redials at once.
 
 ## 27. Payload/framing policy
 

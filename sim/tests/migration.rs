@@ -116,7 +116,7 @@ fn repeated_migration_preserves_state_and_dedupe() {
             w.kill(h1);
             let rest = without(&survivors, &[h1]);
             if rest.len() < 2 {
-                continue; // A lone survivor is C-7 (M7).
+                continue; // A lone survivor is C-7 (`recovery.rs`).
             }
             let h2 = wait_new_host(&mut w, &rest, h1);
             assert_eq!(term(&w, h2), 3);
@@ -294,7 +294,7 @@ fn old_host_discards_its_unacked_tail() {
 
 /// Lone survivor in M6 (D7): with nobody else reachable it goes
 /// `Interrupted`, keeps its state, and queues actions. Ending after the grace
-/// period and resuming on a reconnect are M7.
+/// period and resuming on a reconnect are tested in `recovery.rs` (M7).
 #[test]
 fn lone_survivor_is_interrupted() {
     for seed in seeds(6_800, 2) {

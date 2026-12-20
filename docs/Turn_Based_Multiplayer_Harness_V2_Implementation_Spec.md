@@ -1318,6 +1318,8 @@ Preserve:
 11. rebuild peer mesh/control links as needed;
 12. mark connection restored.
 
+Phase 1 as built (Decisions REC-008 to REC-011, REL-006): a lost link is redialed by the newer member of each pair; a client whose host link dropped is `RECONNECTING` and can still start an election after `host_election_after`. `RECONNECT_HELLO{mesh=false}` asks the receiver to take the sender back: the host accepts, rebinds the route and catches the sender up with `HOST_ANNOUNCE` and `STATE_SYNC_RESPONSE` (`RECONNECT_ACCEPT` carries no commits); a member following a linked host answers `NOT_AUTHORITY` with that host's route; any other member accepts the link so the two can elect. A device that cannot reach a host for `reconnect_grace_period` ends with `NoSurvivors` (it was `INTERRUPTED`) or `ReconnectFailed`.
+
 # 36. Process-death recovery
 
 Public API:
@@ -1352,6 +1354,8 @@ It does not have to persist the Iroh endpoint private key.
 After restart, the runtime may create a new Iroh endpoint and authenticate a route rebinding to the existing TurnNet peer identity.
 
 Applications choose persistence and use platform-appropriate secure storage for secrets.
+
+Phase 1 as built: the blob is the protobuf `RecoveryBlobV1` (`version = 1`), obtained on demand (REC-007). `restore` validates version, policy, chain, roster, membership, secret and head state before using anything. A former host restored while other members are active does not resume authority from the blob, which may be older than its last commit: the members elect a host for a new term with it as a voter (REC-008). A former host that was alone resumes hosting.
 
 # 37. Route updates
 
@@ -1629,6 +1633,8 @@ Requirements:
 - do not promise seamless indefinite background gameplay;
 - after return, attempt reconnect/state sync;
 - distinguish graceful lifecycle interruption from protocol corruption.
+
+Phase 1 as built (REL-005): `Lifecycle::Background` makes the device not `host_capable`; a backgrounded host keeps its role while its links work. `SessionInterrupted` is raised when a backgrounded device has no links left.
 
 # 49. Transport frame and payload policy
 

@@ -1,5 +1,6 @@
-//! Split-brain fencing (plan §7.8, §9 tests 20–23). Splits are silent (M6
-//! D6): links stay up, frames between the sides vanish, then flow again.
+//! Split-brain fencing (plan §7.8, §9 tests 20–23). Most splits are silent
+//! (M6 D6): links stay up, frames between the sides vanish, then flow again.
+//! The `cut_link_*` tests (M7) cut links instead, and the sides redial.
 
 mod common;
 
@@ -196,6 +197,72 @@ fn ordinary_migration_does_not_fence() {
             for &n in &survivors {
                 assert!(conflicts(&w, n).is_empty());
                 assert_eq!(counter(&w, n), 2);
+            }
+        }
+    }
+}
+
+// ---- the same splits with cut links (M6 D6, redial in M7) ----
+
+/// Tests 22–23 with `partition`: links drop, both sides play, and on heal the
+/// sides redial each other, see the other branch, and every member fences.
+#[test]
+fn cut_link_branches_fence_and_never_merge() {
+    for players in [4, 6, 8] {
+        for seed in seeds(9_400, players) {
+            let (mut w, nodes) = session_of(seed, players);
+            let half = players as usize / 2;
+            let (a, b) = nodes.split_at(half);
+            w.partition(&[a, b]);
+            assert!(play(&mut w, a[0], &[2]).is_ok());
+            wait_converged(&mut w, a);
+            let new = wait_new_host(&mut w, b, a[0]);
+            assert_eq!(new, b[0]);
+            assert!(play(&mut w, b[1], &[3]).is_ok());
+            wait_converged(&mut w, b);
+            let before: Vec<Hash32> = nodes.iter().map(|n| head_hash(&w, *n)).collect();
+
+            w.heal();
+            assert!(
+                w.run_until_pred(60_000, |w| fenced(w, &nodes)),
+                "seed {seed}: states {:?}",
+                nodes.iter().map(|n| state(&w, *n)).collect::<Vec<_>>()
+            );
+            w.run_for(10_000);
+            w.forget_split();
+            for (i, &n) in nodes.iter().enumerate() {
+                assert_eq!(head_hash(&w, n), before[i], "no merge, no rollback");
+                assert_eq!(conflicts(&w, n).len(), 1, "one report");
+            }
+        }
+    }
+}
+
+/// Test 21 with `partition`: the host dies, the survivors are cut in two and
+/// each side elects a term-2 host. On heal both hosts fence.
+#[test]
+fn cut_link_same_term_dual_host_fences() {
+    for players in [5, 7, 8] {
+        for seed in seeds(9_500, players) {
+            let (mut w, nodes) = session_of(seed, players);
+            let survivors = without(&nodes, &[nodes[0]]);
+            let (x, y) = survivors.split_at(survivors.len() / 2);
+            w.kill(nodes[0]);
+            w.partition(&[x, y]);
+            let hx = wait_new_host(&mut w, x, nodes[0]);
+            let hy = wait_new_host(&mut w, y, nodes[0]);
+            assert_eq!((term(&w, hx), term(&w, hy)), (2, 2));
+            w.heal();
+            assert!(
+                w.run_until_pred(60_000, |w| fenced(w, &survivors)),
+                "seed {seed}"
+            );
+            w.forget_split();
+            for &h in &[hx, hy] {
+                assert_eq!(
+                    conflicts(&w, h)[0].kind,
+                    ConflictKind::SameTermDifferentHost
+                );
             }
         }
     }

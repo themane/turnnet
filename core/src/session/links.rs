@@ -69,7 +69,7 @@ impl SessionCore {
         let deadline = match purpose {
             Some(ConnectPurpose::Probe) => Some(self.now.saturating_add(cfg.probe_timeout_ms)),
             Some(ConnectPurpose::Join) => None,
-            Some(ConnectPurpose::Mesh { .. }) | None => {
+            Some(ConnectPurpose::Mesh { .. } | ConnectPurpose::Reconnect { .. }) | None => {
                 Some(self.now.saturating_add(cfg.join_timeout_ms))
             }
         };
@@ -138,7 +138,9 @@ impl SessionCore {
         match purpose {
             ConnectPurpose::Probe => {}
             ConnectPurpose::Join => self.join_attempt_failed(cx),
-            ConnectPurpose::Mesh { peer } => self.mesh_attempt_failed(cx, peer),
+            ConnectPurpose::Mesh { peer } | ConnectPurpose::Reconnect { peer } => {
+                self.mesh_attempt_failed(cx, peer)
+            }
         }
     }
 
@@ -390,21 +392,39 @@ impl SessionCore {
             match p {
                 ConnectPurpose::Probe => self.send_probe(cx, link),
                 ConnectPurpose::Join => self.send_join_request(cx, link),
-                ConnectPurpose::Mesh { peer } => self.send_mesh_hello(cx, link, peer),
+                ConnectPurpose::Mesh { .. } => self.send_member_hello(cx, link, true),
+                ConnectPurpose::Reconnect { .. } => self.send_member_hello(cx, link, false),
             }
         }
     }
 
     /// Records `peer`'s authenticated link and marks it connected.
+    ///
+    /// A second live link to the same transport identity means both sides
+    /// dialed at once: both keep the one dialed by the lower `peer_id`, so
+    /// they agree. Otherwise the new link replaces the old one (a restarted
+    /// peer, or one whose old link has not reported down yet).
     pub(super) fn bind_link(&mut self, cx: &mut Cx<'_>, link: LinkId, peer: PeerId) {
+        let old = self
+            .peers
+            .get(&peer)
+            .and_then(|p| p.link)
+            .filter(|o| *o != link);
+        if let (Some(old), Some(me)) = (old, self.my_peer_id())
+            && let (Some(o), Some(n)) = (self.links.get(&old), self.links.get(&link))
+            && o.observed == n.observed
+        {
+            let dialer = |l: &Link| if l.inbound { peer } else { me };
+            if dialer(o) < dialer(n) {
+                self.pending_mesh.retain(|m| m.link != link);
+                return self.fail_link_quiet(cx, link);
+            }
+        }
         if let Some(l) = self.links.get_mut(&link) {
             l.bound = Some(peer);
             l.deadline = None;
         }
-        let old = self.peers.get(&peer).and_then(|p| p.link);
-        if let Some(old) = old
-            && old != link
-        {
+        if let Some(old) = old {
             self.fail_link_quiet(cx, old);
         }
         self.pending_mesh.retain(|m| m.link != link);
@@ -428,5 +448,6 @@ pub(super) fn purpose_name(p: ConnectPurpose) -> &'static str {
         ConnectPurpose::Probe => "probe",
         ConnectPurpose::Join => "join",
         ConnectPurpose::Mesh { .. } => "mesh",
+        ConnectPurpose::Reconnect { .. } => "reconnect",
     }
 }
