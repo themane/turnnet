@@ -1109,6 +1109,8 @@ Implement V2 in this order:
 18. Wi-Fi Aware same-room adapter.
 19. cross-platform matrix, packaging, performance, diagnostics, release hardening.
 
+**Order after step 9 (amended 2026-12-20, Decisions ROAD-001, ROAD-002, TEST-010):** a Docker multi-process harness first; then steps 10–12; then step 15 and step 16 for Android and Local LAN only (real-device tests on Android phones); then steps 13–14; then iOS and the Internet device matrix (rest of 15–16); then 17–19. The first game targets Android phones on the same Wi-Fi.
+
 Do not implement WebRTC/TCP fallback unless a future explicit decision changes V2.
 
 ## 37. V2 acceptance criteria

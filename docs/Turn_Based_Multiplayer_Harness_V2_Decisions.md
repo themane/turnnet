@@ -406,3 +406,18 @@ Agreed with the project owner before or during M8; detail in `Phase1_Implementat
 | PROTO-009 | Each receiver keeps a bounded window of recent `message_id`s per sender (default 4 096) and drops repeats. Correctness never depends on it: exactly-once actions come from the commit chain (ACT-006). Recorded late in M8 from the Plan's derived choices. [C-17] | **Required** |
 
 Plan clarifications C-1 (Phase 1 scope), C-4 (toolchain), C-9 (repository layout) and C-12 (edition and licence) are project setup, not product or protocol decisions, and stay in the Plan only. Every other C-item is recorded here (§24, §28) or in protocol.md (C-18: REC-010).
+
+## 29. Roadmap after Phase 1 (2026-12-20)
+
+Agreed with the project owner after Phase 1 (M1–M8) was merged. These decisions change only the **order** of the work in Implementation Spec §64 and AI Context §36. No profile, platform or feature is removed or narrowed: SCOPE-003 and SCOPE-010 still hold, and Internet play, iOS and same-room play are all still built in V2.
+
+| ID | Decision | Status |
+|---|---|---|
+| ROAD-001 | **Phones first, over the same Wi-Fi.** The first game targets phones on a shared Wi-Fi network (`LOCAL_LAN`). The order after Phase 1 is: Phase 2 (Iroh core transport) → Phase 3 (Local LAN) → Phase 5 limited to Android and `LOCAL_LAN` (C ABI, Android Iroh/JNI and network lifecycle, Android LAN device tests) → Phase 4 (Internet) → the rest of Phase 5 (iOS, Internet device matrix) → Phase 6 (same room) → Phase 7 (hardening). Chosen over same-room-first (Nearby before Iroh: Android-centric, testable only on devices, Iroh still needed later) and over the original order (Internet before any phone build). | **Required** |
+| ROAD-002 | **Android is the first phone platform.** The first SDK build is the Kotlin wrapper over the C ABI. iOS follows in the rest of Phase 5; it needs a Mac with Xcode, which the dev machine (Linux) is not. Consistent with ROOM-006. | **Required** |
+| TEST-010 | **Docker harness before Phase 2** (refines TEST-006, owner-approved). The owner installs Docker on the dev machine (it needs administrator rights). Before Phase 2 code, the harness is built: one container per peer at 2, 4 and 8 peers on a Docker network, `tc netem` latency, loss and partitions, and container kill/restart, with a smoke test proving the harness itself works. Multi-process TurnNet tests run in it from the first Phase 2 step that links peers over Iroh. No test-only transport is built (Spec §64 still forbids a custom LAN TCP transport). | **Required** |
+| TEST-011 | **Real devices.** The owner has two or more Android phones for real-device tests from Phase 5 (Android LAN). Until a Mac and iPhones are available, iOS is untested and every summary says so. | **Required** |
+
+**TEST-010 as built (2026-12-20):** `docker/` holds the harness (`lib.sh`), a placeholder peer image and a smoke test (`smoke.sh`), documented in `docker/README.md`. The smoke test passes at every count from 2 to 8. Deviation: partitions and cut links use blackhole routes inside each container, not `tc netem` (netem shapes one interface and cannot cut one peer pair); netem is used for latency and loss. Partial loss and jitter are not checked exactly, being random.
+
+Still open (to be asked before the work that needs them, per PROC-001): whether TurnNet ships a ready-made driver loop with the transport (a public API addition); whether the simulator should run an app's own `GameAdapter` (revisits Plan D19); when the wire and hash encodings are frozen and how installs with different protocol versions are handled.

@@ -21,8 +21,9 @@ recovery — with no backend server.
 design your game state and rules, the session lifecycle, events, hidden
 information, recovery, invites, configuration, testing, and a checklist.
 
-> The session API is still being built (Phase 1, milestones M1 to M7 done). The guide
-> marks planned APIs explicitly; its game-design guidance applies today.
+> Phase 1 (M1 to M8) is complete: the session core and simulator are built and tested.
+> There is no real network transport yet. Next: Iroh over the same Wi-Fi, then the
+> Android SDK (Decisions §29).
 
 ## Building
 
@@ -41,7 +42,8 @@ cargo test --workspace
 - [Phase 1 Implementation Plan](docs/Phase1_Implementation_Plan.md)
 - [Wire protocol and hash encodings](docs/protocol.md)
 - [Game Integration Guide](docs/Game_Integration_Guide.md)
-- [Session API reference](docs/Session_API.md) (draft; planned API)
+- [Session API reference](docs/Session_API.md)
+- [Docker multi-process harness](docker/README.md)
 
 ## License
 
