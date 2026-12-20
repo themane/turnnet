@@ -43,6 +43,22 @@ pub enum RuntimeDiagnostic {
         from: PathKind,
         to: PathKind,
     },
+    /// mDNS could not start on this device (no multicast-capable interface,
+    /// or the system refused the socket). `advertising`: it was for
+    /// publishing a hosted session, else for discovering. The session goes
+    /// on; joining by invite still works (LAN-005, LAN-006).
+    MdnsUnavailable {
+        advertising: bool,
+    },
+    /// TurnNet endpoints were seen on mDNS, but for
+    /// [`crate::discovery::ISOLATION_WINDOW`] every probe to them got no
+    /// answer at all. Typical of a Wi-Fi that isolates its clients or a
+    /// firewall that lets multicast through but not QUIC. Reported once per
+    /// discovery; join by invite instead (LAN-005, LAN-006).
+    LanIsolationSuspected {
+        endpoints_seen: usize,
+        probes_timed_out: u32,
+    },
 }
 
 /// Why a link went down (Spec §53.1, "QUIC connection closed").

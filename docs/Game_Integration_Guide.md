@@ -382,7 +382,28 @@ while let Some(event) = me.next_event().await {
 - **Address changes:** when the device's Wi-Fi address changes, the runtime tells the other players by itself.
 - **Turns:** TurnNet has no turn order. Decide whose turn it is in your game from the committed state. A move made on an old state is refused as `StaleContext`; try again once you have the new state.
 
-`turnnet-peer` (crate `peer/`) is a complete small example: a turn-based counter game with invite, restore, removal of players who stay out of touch, and machine-readable output.
+**Finding a game on the same Wi-Fi, without an invite** *(Phase 3, M14)*. A host advertises by itself on the local network (mDNS) from the moment it hosts. A joiner starts an idle session, discovers, and joins what it picked. These are the same commands and events as §5.3:
+
+```rust
+let rt = TurnNetRuntime::start(RuntimeConfig::default()).await?;
+let mut me = rt.idle_session(client_opts, Box::new(MyGame::new()), Box::new(TrustedFullReplication)).await?;
+me.command(Command::StartDiscovery(DiscoveryFilter { app_id: Some(MY_APP.to_vec()) }))?;
+while let Some(event) = me.next_event().await {
+    match event {
+        SessionEvent::SessionDiscovered(s) => show_in_list(s),   // new or updated (players, joinable)
+        SessionEvent::SessionLost { session_id } => remove_from_list(session_id),
+        _ => {}
+    }
+    // When the player taps a game:  me.command(Command::JoinDiscovered(chosen))?;
+}
+```
+
+- The list shows `host_display_metadata`, `player_count`, `max_players` and `joinable` from the host. They are refreshed every few seconds while discovering.
+- After a host migration the new host advertises the same session, so a late joiner finds it again.
+- Some Wi-Fi networks block traffic between devices. Then `next_diagnostic()` gives `LanIsolationSuspected` (sessions are seen but cannot be reached) or `MdnsUnavailable`; offer join by invite or QR code instead. Neither is a session error.
+- A session with `JoinPolicy::RequireCapability` is listed with `requires_capability = true` and still needs its invite.
+
+`turnnet-peer` (crate `peer/`) is a complete small example: a turn-based counter game with invite, discovery, restore, removal of players who stay out of touch, and machine-readable output.
 
 ---
 
@@ -643,10 +664,10 @@ There are no mobile SDKs yet (Phase 5), so today you can:
 
 - design your state and action formats with §3, and unit-test `validate_and_apply`;
 - test whole sessions, faults included, against `turnnet-sim` (§12);
-- run real multi-device sessions between desktop processes on one network with `turnnet-iroh`. `docker/` in the repository runs 2–8 of them in containers with network faults;
+- run real multi-device sessions between desktop processes on one network with `turnnet-iroh`, joining by discovery or invite. `docker/` in the repository runs 2–8 of them in containers with network faults;
 - read [state_commit_model.md](state_commit_model.md), [host_migration.md](host_migration.md) and [recovery.md](recovery.md) for what TurnNet guarantees.
 
-Joining needs an invite until Phase 3 adds discovery on the local network.
+Players on the same Wi-Fi find each other's games without an invite (§5.7, Phase 3). Invites still work, for networks that block discovery.
 
 The low-level building blocks are public too:
 

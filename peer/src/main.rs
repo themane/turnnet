@@ -6,6 +6,11 @@
 //!
 //! ```text
 //! INVITE <hex>                       host: the invite, also written to --invite-out
+//! DISCOVERED name=<n> players=<p>/<m>  discover: the session about to be joined
+//! FOUND name=<n> app=<a> players=<p>/<m> joinable=<b>  scan: a session seen
+//! LAN_ISOLATION seen=<n> timed_out=<m>  endpoints seen on mDNS, no probe answered
+//! MDNS_UNAVAILABLE advertising=<b>    mDNS could not start on this device
+//! DECOY_UP / DECOY_INCOMING           decoy: published / got a connection
 //! JOINED                             a joiner was admitted
 //! RESTORED                           restore: the session is back from the blob
 //! READY players=<n>                  everyone joined and the mesh is complete
@@ -32,8 +37,16 @@
 //!   turnnet-peer host    --players N [--moves M] [--invite-out PATH] [common]
 //!   turnnet-peer join    --invite HEX --moves M [common]
 //!   turnnet-peer restore --blob PATH --moves M [common]
+//!   turnnet-peer discover --moves M [--pick NAME] [common]   join with no invite (M14)
+//!   turnnet-peer scan    [--app NAME|any] [--timeout S]       list sessions, then exit
+//!   turnnet-peer decoy   --service NAME --alpn ALPN [--timeout S]
+//!                        a plain Iroh endpoint (not a TurnNet host) on mDNS
 //! common: [--bind ADDR] [--timeout S] [--blob PATH] [--remove-after S] [--move-delay MS]
-//!         [--pad BYTES]
+//!         [--pad BYTES] [--app NAME] [--name NAME]
+//!
+//! `--app` sets the app id (default the counter app); `--name` the host's
+//! display metadata, shown to discovering clients. `discover` joins the
+//! first joinable session of its app, or the one whose host is `--pick`.
 
 use std::io::Write;
 use std::process::ExitCode;
@@ -44,7 +57,8 @@ use turnnet_core::ids::PeerId;
 use turnnet_core::invite::{InviteOptions, TurnNetInvite};
 use turnnet_core::membership::MemberStatus;
 use turnnet_core::session::{
-    ActionRejectReason, Command, Diagnostic, PeerConnectivity, PeerView, SessionEvent,
+    ActionRejectReason, Command, Diagnostic, DiscoveryFilter, PeerConnectivity, PeerView,
+    SessionEvent,
 };
 use turnnet_core::visibility::TrustedFullReplication;
 use turnnet_iroh::{RuntimeConfig, RuntimeDiagnostic, SessionHandle, Snapshot, TurnNetRuntime};
@@ -57,6 +71,9 @@ enum Role {
     Host,
     Join,
     Restore,
+    Discover,
+    Scan,
+    Decoy,
 }
 
 #[derive(Debug)]
@@ -76,6 +93,13 @@ struct Args {
     /// Pad every state to this many bytes (large-state tests, plan P-4).
     /// Above 1 MiB the session limits are raised to the 16 MiB hard cap.
     pad: u32,
+    app: Vec<u8>,
+    name: Vec<u8>,
+    pick: Option<Vec<u8>>,
+    /// `scan` with `--app any`: report every app.
+    any_app: bool,
+    service: String,
+    alpn: Vec<u8>,
 }
 
 fn parse() -> Result<Args, String> {
@@ -84,7 +108,14 @@ fn parse() -> Result<Args, String> {
         Some("host") => Role::Host,
         Some("join") => Role::Join,
         Some("restore") => Role::Restore,
-        r => return Err(format!("role must be host, join or restore, got {r:?}")),
+        Some("discover") => Role::Discover,
+        Some("scan") => Role::Scan,
+        Some("decoy") => Role::Decoy,
+        r => {
+            return Err(format!(
+                "role must be host, join, restore, discover, scan or decoy, got {r:?}"
+            ));
+        }
     };
     let mut a = Args {
         role,
@@ -98,6 +129,12 @@ fn parse() -> Result<Args, String> {
         remove_after: Duration::from_secs(10),
         move_delay: Duration::ZERO,
         pad: 0,
+        app: APP.to_vec(),
+        name: b"host".to_vec(),
+        pick: None,
+        any_app: false,
+        service: String::new(),
+        alpn: Vec::new(),
     };
     while let Some(flag) = it.next() {
         let v = it.next().ok_or(format!("{flag} needs a value"))?;
@@ -116,6 +153,12 @@ fn parse() -> Result<Args, String> {
             "--timeout" => a.timeout = secs(&v)?,
             "--remove-after" => a.remove_after = secs(&v)?,
             "--pad" => a.pad = v.parse().map_err(|_| "bad --pad")?,
+            "--app" if v == "any" => a.any_app = true,
+            "--app" => a.app = v.into_bytes(),
+            "--name" => a.name = v.into_bytes(),
+            "--pick" => a.pick = Some(v.into_bytes()),
+            "--service" => a.service = v,
+            "--alpn" => a.alpn = v.into_bytes(),
             "--move-delay" => {
                 a.move_delay = Duration::from_millis(v.parse().map_err(|_| "bad --move-delay")?)
             }
@@ -127,6 +170,10 @@ fn parse() -> Result<Args, String> {
         Role::Host if a.moves == 0 => a.moves = u64::from(a.players) * 3,
         Role::Join if a.invite.is_none() => return Err("join needs --invite".into()),
         Role::Restore if a.blob.is_none() => return Err("restore needs --blob".into()),
+        Role::Decoy if a.service.is_empty() || a.alpn.is_empty() => {
+            return Err("decoy needs --service and --alpn".into());
+        }
+        Role::Scan | Role::Decoy => return Ok(a),
         _ => {}
     }
     if a.moves == 0 {
@@ -235,6 +282,9 @@ async fn main() -> ExitCode {
 }
 
 async fn run(a: &Args) -> Result<String, String> {
+    if a.role == Role::Decoy {
+        return decoy(a).await;
+    }
     let mut session = turnnet_core::config::SessionConfig::default();
     if a.pad as usize > session.max_state_payload {
         session.max_state_payload = 16 * 1024 * 1024;
@@ -255,7 +305,7 @@ async fn run(a: &Args) -> Result<String, String> {
     let game = Box::new(RecordingGame::with_rules(rules));
     let policy = Box::new(TrustedFullReplication);
     let client = ClientOptions {
-        app_id: APP.to_vec(),
+        app_id: a.app.clone(),
         ..Default::default()
     };
     let mut h = match a.role {
@@ -263,7 +313,8 @@ async fn run(a: &Args) -> Result<String, String> {
             let opts = CreateSessionOptions {
                 max_players: a.players,
                 initial_game_state: b"init".to_vec(),
-                app_id: APP.to_vec(),
+                app_id: a.app.clone(),
+                display_metadata: a.name.clone(),
                 ..Default::default()
             };
             let mut h = rt
@@ -303,6 +354,78 @@ async fn run(a: &Args) -> Result<String, String> {
             say("JOINED");
             h
         }
+        Role::Discover => {
+            let mut h = rt
+                .idle_session(client, game, policy)
+                .await
+                .map_err(|e| e.to_string())?;
+            h.command(Command::StartDiscovery(DiscoveryFilter {
+                app_id: Some(a.app.clone()),
+            }))
+            .map_err(|e| e.to_string())?;
+            let d = loop {
+                let e = event_or_lan(&mut h).await?;
+                if let SessionEvent::SessionDiscovered(d) = e
+                    && d.joinable
+                    && a.pick
+                        .as_ref()
+                        .is_none_or(|p| *p == d.host_display_metadata)
+                {
+                    break d;
+                }
+            };
+            say(&format!(
+                "DISCOVERED name={} players={}/{}",
+                String::from_utf8_lossy(&d.host_display_metadata),
+                d.player_count,
+                d.max_players
+            ));
+            h.command(Command::JoinDiscovered(d))
+                .map_err(|e| e.to_string())?;
+            loop {
+                match event_or_lan(&mut h).await? {
+                    SessionEvent::SessionJoined { .. } => break,
+                    SessionEvent::JoinRejected { reason } => {
+                        return Err(format!("join rejected: {reason:?}"));
+                    }
+                    _ => {}
+                }
+            }
+            say("JOINED");
+            h
+        }
+        Role::Scan => {
+            let mut h = rt
+                .idle_session(client, game, policy)
+                .await
+                .map_err(|e| e.to_string())?;
+            let filter = DiscoveryFilter {
+                app_id: (!a.any_app).then(|| a.app.clone()),
+            };
+            h.command(Command::StartDiscovery(filter))
+                .map_err(|e| e.to_string())?;
+            let mut seen = std::collections::BTreeSet::new();
+            // Leave time to shut down before the overall timeout.
+            let until = Instant::now() + a.timeout.saturating_sub(Duration::from_secs(8));
+            while let Ok(e) = tokio::time::timeout_at(until.into(), event_or_lan(&mut h)).await {
+                if let SessionEvent::SessionDiscovered(d) = e?
+                    && seen.insert(d.session_id)
+                {
+                    say(&format!(
+                        "FOUND name={} app={} players={}/{} joinable={}",
+                        String::from_utf8_lossy(&d.host_display_metadata),
+                        String::from_utf8_lossy(&d.app_id),
+                        d.player_count,
+                        d.max_players,
+                        d.joinable
+                    ));
+                }
+            }
+            drop(h);
+            rt.shutdown().await;
+            return Ok("scan".into());
+        }
+        Role::Decoy => return Err("decoy has no session".into()),
         Role::Restore => {
             let path = a.blob.as_deref().unwrap_or_default();
             let blob = std::fs::read(path).map_err(|e| format!("read blob: {e}"))?;
@@ -324,8 +447,8 @@ async fn run(a: &Args) -> Result<String, String> {
 async fn play(h: &mut SessionHandle, a: &Args) -> Result<String, String> {
     let players = match a.role {
         Role::Host => a.players,
-        Role::Join => h.info().map_or(0, |i| i.max_players),
-        Role::Restore => 0, // a restored device is past the start
+        Role::Join | Role::Discover => h.info().map_or(0, |i| i.max_players),
+        Role::Restore | Role::Scan | Role::Decoy => 0, // a restored device is past the start
     };
     let mut ready = a.role == Role::Restore;
     let mut pending = false;
@@ -415,6 +538,7 @@ async fn play(h: &mut SessionHandle, a: &Args) -> Result<String, String> {
             if debug() {
                 say(&format!("DIAG {d:?}"));
             }
+            lan_diag(&d);
             if let RuntimeDiagnostic::Core(Diagnostic::LocalRouteChanged { route_generation }) = d {
                 say(&format!("ROUTE_CHANGED generation={route_generation}"));
             }
@@ -459,6 +583,94 @@ async fn play(h: &mut SessionHandle, a: &Args) -> Result<String, String> {
             Some(_) => {}
         }
     }
+}
+
+/// Prints the LAN diagnostics the scenarios look for (LAN-005).
+fn lan_diag(d: &RuntimeDiagnostic) {
+    match d {
+        RuntimeDiagnostic::MdnsUnavailable { advertising } => {
+            say(&format!("MDNS_UNAVAILABLE advertising={advertising}"))
+        }
+        RuntimeDiagnostic::LanIsolationSuspected {
+            endpoints_seen,
+            probes_timed_out,
+        } => say(&format!(
+            "LAN_ISOLATION seen={endpoints_seen} timed_out={probes_timed_out}"
+        )),
+        _ => {}
+    }
+}
+
+/// The next event; LAN diagnostics that arrive meanwhile are printed.
+async fn event_or_lan(h: &mut SessionHandle) -> Result<SessionEvent, String> {
+    loop {
+        while let Some(d) = h.try_next_diagnostic() {
+            if debug() {
+                say(&format!("DIAG {d:?}"));
+            }
+            lan_diag(&d);
+        }
+        if let Ok(e) = tokio::time::timeout(Duration::from_millis(100), h.next_event()).await {
+            return e.ok_or_else(|| "session stopped".to_string());
+        }
+    }
+}
+
+/// A plain Iroh endpoint published on mDNS under `--service`, speaking
+/// `--alpn`: not a TurnNet host. Prints `DECOY_INCOMING` for every connection
+/// attempt that reaches it, so a scenario can check who probed it.
+async fn decoy(a: &Args) -> Result<String, String> {
+    use iroh::address_lookup::{AddressLookup, EndpointData};
+    let bind = a.bind.unwrap_or_else(|| "0.0.0.0:7000".parse().unwrap());
+    let ep = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .relay_mode(iroh::RelayMode::Disabled)
+        .clear_address_lookup()
+        .clear_ip_transports()
+        .bind_addr(bind)
+        .map_err(|e| e.to_string())?
+        .alpns(vec![a.alpn.clone()])
+        .bind()
+        .await
+        .map_err(|e| e.to_string())?;
+    let mdns = iroh_mdns_address_lookup::MdnsAddressLookup::builder()
+        .advertise(true)
+        .service_name(a.service.clone())
+        .build(ep.id())
+        .map_err(|e| e.to_string())?;
+    let until = Instant::now() + a.timeout.saturating_sub(Duration::from_secs(2));
+    // Publish once the endpoint knows its interface addresses.
+    let mut published = false;
+    loop {
+        if !published {
+            let addr = ep.addr();
+            let ips: Vec<_> = addr
+                .ip_addrs()
+                .copied()
+                .filter(|s| !s.ip().is_loopback() && !s.ip().is_unspecified())
+                .collect();
+            if !ips.is_empty() {
+                mdns.publish(&EndpointData::from_iter(
+                    ips.into_iter().map(iroh::TransportAddr::Ip),
+                ));
+                published = true;
+                say("DECOY_UP");
+            }
+        }
+        match tokio::time::timeout_at(
+            until.into(),
+            tokio::time::timeout(Duration::from_millis(200), ep.accept()),
+        )
+        .await
+        {
+            Err(_) => break,
+            Ok(Err(_)) => continue,
+            Ok(Ok(None)) => break,
+            Ok(Ok(Some(_incoming))) => say("DECOY_INCOMING"),
+        }
+    }
+    drop(mdns);
+    ep.close().await;
+    Ok("decoy".into())
 }
 
 fn report(s: &Snapshot) {

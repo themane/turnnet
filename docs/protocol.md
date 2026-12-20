@@ -355,3 +355,15 @@ Then it opens a new unidirectional QUIC stream on the same connection and writes
 
 Any failure raises `Diagnostic::TransferFailed{link, detail}`. A graceful close of a link waits up to 2 s for its state streams to be written and acknowledged.
 
+### 5.6 Local LAN discovery *(M14, Decisions LAN-003 to LAN-008, plan P-5)*
+
+**mDNS record.** A runtime whose core asks it to advertise (it hosts a session, `Output::Advertise(Some)`) publishes its endpoint with Iroh's mDNS address lookup (`iroh-mdns-address-lookup` 0.6) under the DNS-SD service **`turnnet-v2`**: the record is `<endpoint-id>._turnnet-v2._udp.local`, with the endpoint's direct addresses (loopback addresses left out). Nothing else: no session id, app id, player names or counts (INV-006). Members that do not host, and clients, publish nothing. The record goes when the host stops advertising, its session ends or its process stops.
+
+**Finding a session.** A discovering client listens on the same service and builds a route (§5.2) from each record it sees: the record's endpoint id and its dialable addresses, by the usual route rules. It then probes that route over `turnnet/2`: `HELLO`, then `SESSION_PROBE` (§3), answered by `SESSION_ADVERTISEMENT` from a host, after which the probe link closes. The session data a client shows comes only from that answer (LAN-004). Iroh's TLS proves the endpoint id, so a record that names another device's address with a made-up id fails the handshake.
+
+**Bounds.** At most one probe per endpoint at a time (a core rule; more reports are ignored while one is in flight). A probe that gets no advertisement within `probe_timeout_ms` (5 s) is closed. The client reports every known endpoint again every 3 s, so a changed advertisement (players, joinable) is seen. It follows at most 32 endpoints. A record that expires reports the session as lost.
+
+**Not used for dialing.** mDNS is not the endpoint's address resolver (LAN-008): joins and every later dial use the addresses in routes, which change only through `PEER_ROUTE_UPDATE` and reconnects.
+
+**Diagnostics, not failures (LAN-005).** `RuntimeDiagnostic::MdnsUnavailable` when mDNS cannot start; `LanIsolationSuspected { endpoints_seen, probes_timed_out }` when endpoints were seen but for 10 s every probe dial timed out with no answer at all (client isolation on the Wi-Fi, or a firewall that passes multicast but not QUIC). A refusal or a failed handshake counts as an answer. In both cases, join by invite (LAN-006).
+

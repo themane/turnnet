@@ -17,6 +17,7 @@ docker/play.sh           # TurnNet peers play: 2, 4 and 8 peers, about 40 second
 docker/play.sh 3 5       # any counts from 2 to 8
 docker/faults.sh         # M11 fault scenarios at 2, 4 and 8 peers, about 10 minutes
 docker/faults.sh restart cut -- 4   # chosen scenarios and counts
+docker/discover.sh       # M14 discovery by mDNS, no invites, about 6 minutes
 TN_PEER_DEBUG=1 TN_DUMP_LINES=60 docker/faults.sh isolate -- 2  # print every event of failing peers
 ```
 
@@ -42,6 +43,7 @@ joining it, run through `sg docker -c "docker/smoke.sh"`.
 | `tn_heal N` | Removes every cut and netem rule. |
 | `tn_net2_join N` / `tn_net1_leave i` | Connect peers 1..N to a second network (`10.232.0.0/24`, peer i at `.(10+i)`); then take peer i off the first one, so its address changes while its process runs. |
 | `tn_kill i` / `tn_restart i` | Process death and restart. The address stays the same; faults are cleared, as in a real restart. |
+| `tn_drop_udp_port i PORT` | *(M14)* Drops peer i's outgoing UDP to `PORT` only (a `tc` filter): 7000 cuts TurnNet's QUIC in the scenarios, 5353 cuts mDNS. |
 | `tn_reach i j`, `tn_rtt_ms i j` | Reachability and average round trip. |
 
 Settings: `TN_IMAGE`, `TN_NET`, `TN_PREFIX` (change it if `10.231.0.0/24` is used on your network), `TN_INTERNAL=1` (the network gets no route to the Internet, like a Wi-Fi router with its uplink unplugged; `play.sh` always sets it).
@@ -84,5 +86,32 @@ across a container restart) and thinks 300 ms before each move
 | `move` | a member's address changes mid-game (it leaves the first network) | everyone learns its new address; all finish with the same head |
 | `big` *(M12)* | 1 MiB states with every peer limited to 20 Mbit/s; at 2 peers also 16 MiB states at 50 Mbit/s | no false host change while states stream in; all finish with the same head |
 
-Not tested yet: discovery without an invite (M14).
+## What the discovery test proves (M14)
+
+`docker/discover.sh`. Real mDNS between containers, no invites: joiners run
+`turnnet-peer discover`. On `--internal` networks the harness adds a multicast
+route (`224.0.0.0/4 dev eth0`) to each container: with no default route the
+kernel cannot join the mDNS group, and nothing is found (seen in M14). A real
+Wi-Fi router gives a gateway even with its uplink unplugged. The Internet
+stays unreachable.
+
+| Scenario | Setup | Must hold |
+|---|---|---|
+| `join` (2, 4, 8) | a host and n−1 discoverers, clean and with `netem delay 40ms loss 2%` | every joiner found the session by mDNS and joined; all end cleanly with the same head |
+| `two` | three hosts on one LAN (`alice`, `bob` of one app, `carol` of another) | a scan of every app finds all three; a scan of one app finds exactly its two; a joiner that picks `bob` plays with bob, one that picks `alice` with alice |
+| `decoys` (2, 4, 6) | a plain Iroh endpoint on the `turnnet-v2` service (other ALPN), and a `turnnet/2` endpoint on Iroh's default `irohv1` service | with only the decoys up a scan finds nothing; the first is probed and ignored, the second never probed; the game beside them finishes |
+| `migrate` (4, 8 containers) | n−1 players found by mDNS; the host is killed mid-game | a survivor takes over, removes the dead host, and is found by a late joiner, which joins; all finish with the same head |
+| `isolation` | QUIC (UDP 7000) from the client is dropped, mDNS passes | the scan reports `LAN_ISOLATION seen=1` and finds no session |
+| `control` | negative control: mDNS (UDP 5353) dropped on both | nothing found, nobody joins, no isolation reported, so the join checks fail |
+
+`decoys` runs at 2, 4 and 6 players because the two decoys need containers
+too (8 at most). `migrate` needs a second survivor, so it starts at 3 players.
+
+```bash
+docker/discover.sh                       # all scenarios, about 6 minutes
+docker/discover.sh join -- 3 5           # chosen scenarios and counts
+```
+
+Not tested here: real Wi-Fi routers, client isolation done by a real access
+point (it is imitated by dropping one UDP port), and phones.
 

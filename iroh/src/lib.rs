@@ -6,6 +6,7 @@
 //! (Decisions ARCH-010). See `docs/Phase2_3_Implementation_Plan.md`.
 
 mod conn;
+pub mod discovery;
 mod driver;
 pub mod handle;
 pub mod route;

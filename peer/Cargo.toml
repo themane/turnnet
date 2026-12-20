@@ -13,6 +13,9 @@ turnnet-core = { path = "../core" }
 turnnet-iroh = { path = "../iroh" }
 turnnet-sim = { path = "../sim" }
 tokio = { workspace = true, features = ["rt-multi-thread"] }
+# The `decoy` role: a plain Iroh endpoint published on mDNS (M14 tests).
+iroh.workspace = true
+iroh-mdns-address-lookup.workspace = true
 
 [lints]
 workspace = true

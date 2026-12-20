@@ -1113,6 +1113,8 @@ Implement V2 in this order:
 
 **Phase 2 is done (M9–M13, 2026-12-20).** `turnnet-iroh` (runtime, driver, links, state streams, diagnostics) and `turnnet-peer` (Docker test peer) exist. The as-built notes are in the Phase 2–3 Plan. Next: M14 (mDNS discovery). REC-012 (route changes) is in Decisions §30.
 
+**M14 is done (2026-12-20): Local LAN discovery.** `iroh/src/discovery.rs` publishes hosts on mDNS under `turnnet-v2` and feeds found endpoints to the core, which probes them (at most one probe per endpoint at a time). Discovery uses `idle_session()` plus `StartDiscovery`/`JoinDiscovered`, no new runtime methods (API-002). mDNS only finds endpoints; dials use routes (LAN-008). New `RuntimeDiagnostic::MdnsUnavailable` and `LanIsolationSuspected` (LAN-005). Decisions LAN-007, LAN-008, API-002, DEP-M14 in §30. Next: M15 (offline LAN acceptance).
+
 **Phases 2 and 3 (planned 2026-12-20, Decisions §30):** one plan, `docs/Phase2_3_Implementation_Plan.md` (milestones M9–M15). Use Iroh 1.7.x (IROH-012, MSRV 1.91). TurnNet ships the driver loop in the `turnnet-iroh` runtime crate (API-001). State transfer streams are built in Phase 2 (STREAM-001). Proposals P-1 to P-6 in that plan change the API or wire and need owner approval before their milestone.
 
 Do not implement WebRTC/TCP fallback unless a future explicit decision changes V2.

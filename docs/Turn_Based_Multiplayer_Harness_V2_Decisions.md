@@ -440,3 +440,12 @@ Derived during M11 without a question, then accepted by the owner on 2026-12-20 
 |---|---|---|
 | REC-012 | After its own route changes (P-3), a device dials every member it has no link to, whatever the join order, until a new link to that member is authenticated, and sends its own `PEER_ROUTE_UPDATE` once on that first new link. The host passes a member's own route update on to the other members, and rebinds a member's route on `RECONNECT_HELLO` when the address differs, not only when the transport identity does. A device's own route generation counts up from the `assigned_route_generation` of its host's last `RECONNECT_ACCEPT`. Refines REC-009 to REC-011; no wire change. Found by the simulator: without these, a member that missed the update (it had no link at the time, or the update was lost with a breaking link) kept the old address and, being the newer of the pair, could never reach the mover again. | **Required** |
 
+
+Agreed with the owner before M14 (2026-12-20; Phase 2–3 Plan §2, "M14 questions"):
+
+| ID | Decision | Status |
+|---|---|---|
+| LAN-007 | **TurnNet's own mDNS service name.** Advertising hosts publish under the DNS-SD service `turnnet-v2` (record `<endpoint-id>._turnnet-v2._udp.local`), not under Iroh's default `irohv1` with a `turnnet/2` user-data tag. Endpoints of other Iroh apps never reach TurnNet, so no probes are spent on them, and the user-data slot stays free. Refines P-5 / PLAN-P2-001; mDNS still carries no session data (INV-006). [M14-A] | **Required** |
+| API-002 | **No new runtime methods for discovery.** A game discovers with `TurnNetRuntime::idle_session()` and the existing `Command::StartDiscovery` / `Command::JoinDiscovered`, reading `SessionEvent::SessionDiscovered` / `SessionLost`. The `discover()` / `join_discovered()` methods of the P-1 sketch are not added. [M14-B] | **Required** |
+| LAN-008 | **mDNS finds sessions; routes dial them.** The mDNS lookup is used only to find endpoints. It is not registered as the Iroh endpoint's address resolver: every dial uses the addresses in the route the core gives, and route changes stay with REC-012. Narrows how LAN-003's "address resolution" is met: the address comes from mDNS once, into the route. [M14-C] | **Required** |
+| DEP-M14 | `futures-core` is a direct dependency of `turnnet-iroh`, only to read the mDNS event stream. It was already in `Cargo.lock` through Iroh. [M14-D] | **Required** |

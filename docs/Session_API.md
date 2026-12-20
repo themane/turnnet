@@ -91,7 +91,7 @@ pub enum Input {
 | `LinkDown` | A link closed or failed. Changes connectivity only, never membership. |
 | `ConnectFailed` | The dial for `connect` failed. |
 | `Frame` | Bytes read from the link, in **any chunking**. The core reassembles frames. A bad frame closes that link and produces a `Diagnostic`; it never fails the call. |
-| `Discovery` | The platform found or lost an advertising endpoint. |
+| `Discovery` | The platform found or lost an advertising endpoint. *(M14)* While a probe to that endpoint (same transport identity) is being dialed or waits for its advertisement, another `EndpointFound` for it is ignored; once the probe is done, the next one probes again. So a driver may report endpoints as often as it likes. |
 | `LocalRouteChanged(route)` *(M11)* | This device's own route changed: same transport identity, new addresses. The core tells the members (protocol.md §3.9) and uses it from now on; it raises `Diagnostic::LocalRouteChanged{route_generation}`. A route equal to the current one is ignored. `turnnet-iroh` sends this itself when the endpoint's addresses change. |
 | `StreamFrame` *(M12)* | A whole frame that arrived on its own transport stream, tagged with the `transfer_id` the sender gave it (protocol.md §5.5). Deliver it in one piece, after checking it is at most `max_frame_bytes` + 4 bytes. It may come before or after its `STATE_TRANSFER_BEGIN` on the link's control stream. |
 | `Tick` | Call at or after `next_deadline()`. Extra ticks are harmless. |
@@ -159,7 +159,7 @@ Execute outputs **in order**. A `Close` must happen after the `Send`s before it:
 | `Connect` | Dial `route`. Report `LinkUp{connect: Some(id)}` or `ConnectFailed`. The core owns retry policy. `purpose` is `Probe`, `Join`, `Mesh{peer}` or *(M7)* `Reconnect{peer}`. |
 | `Close` | Flush, then close. |
 | `Advertise(Some(ad))` | Start or update advertising. Re-sent whenever the player count or `joinable` changes. `ad.route` is what scanners will dial. `None` stops it. |
-| `Discover(Some(f))` / `Discover(None)` | Start or stop scanning. Report each advertiser as `EndpointFound`, and report it again when its advertisement changes. |
+| `Discover(Some(f))` / `Discover(None)` | Start or stop scanning. Report each advertiser as `EndpointFound`, and report it again when its advertisement changes. *(M14)* `turnnet-iroh` executes both with mDNS (protocol.md §5.6): it publishes only while `Advertise(Some)` holds, and while scanning reports every known endpoint again every 3 s. |
 | `Event` | Hand to the UI. The adapter already received it through `on_session_event`. |
 | `Diagnostic` | Developer logging only. |
 
@@ -227,6 +227,8 @@ Contract:
 - `StateRepresentation` shows only the lengths of its states.
 
 So events, diagnostics and `turnnet-iroh` snapshots are safe to log.
+
+**`turnnet-iroh` runtime diagnostics.** `RuntimeDiagnostic` wraps the core's (`Core(..)`) and adds: `DialFailed{purpose, error}`, `LinkLost{link, peer, cause}`, `LinkOverflow{link}`, `PathChanged{peer_id, from, to}` *(M13)*, and *(M14)* `MdnsUnavailable{advertising}` (mDNS could not start) and `LanIsolationSuspected{endpoints_seen, probes_timed_out}` (endpoints seen, but every probe dial got no answer for 10 s). The M14 ones are Local LAN connectivity reports (LAN-005): the session carries on, and joining by invite still works.
 
 ## 7. Game and policy traits
 

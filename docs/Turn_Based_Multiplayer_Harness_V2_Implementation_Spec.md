@@ -2072,6 +2072,8 @@ Implement in this order.
 
 ## Phase 3 - Local LAN
 
+> **Steps 23–24 built in M14 (2026-12-20).** Hosts publish on mDNS under the service `turnnet-v2` (LAN-007); clients probe each endpoint over `turnnet/2`; mDNS is not the endpoint's address resolver (LAN-008); LAN isolation is a diagnostic (LAN-005). Wire detail: protocol.md §5.6. As built: Phase 2–3 Plan, "M14 as built".
+
 23. mDNS address lookup integration.
 24. TurnNet session probe/advertisement.
 25. relay-disabled offline LAN tests.

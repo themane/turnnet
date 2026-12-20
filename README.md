@@ -14,8 +14,10 @@ turn-based games (2–8 players) on Android and iOS.
   mesh, host migration, restart from the recovery blob, address changes, large states on
   their own streams, and diagnostics. It is tested in one process and as 2–8 Docker
   containers with network faults.
-- **Next: Phase 3** (M14–M15): discovery on the local network (mDNS + session probe) and
-  the offline LAN acceptance tests. Then the Android SDK. See
+- **Phase 3, in progress** (M14–M15): **M14 ✅** discovery on the local network (mDNS under
+  the `turnnet-v2` service + the TurnNet session probe): players find a game without an
+  invite, tested in one process and in 2–8 Docker containers. **Next: M15**, the offline
+  LAN acceptance tests. Then the Android SDK. See
   [docs/Phase2_3_Implementation_Plan.md](docs/Phase2_3_Implementation_Plan.md).
 
 ## Using TurnNet in your game
@@ -29,9 +31,9 @@ recovery — with no backend server.
 design your game state and rules, the session lifecycle, events, hidden
 information, recovery, invites, configuration, testing, and a checklist.
 
-> Phases 1 and 2 (M1 to M13) are complete: the session core, the simulator, and the
-> Iroh runtime for the same Wi-Fi/LAN (join by invite). Not yet: discovery without an
-> invite (Phase 3), phones (the Android SDK comes next), Internet play, same room.
+> Phases 1 and 2 (M1 to M13) and M14 are complete: the session core, the simulator, and
+> the Iroh runtime for the same Wi-Fi/LAN, joining by discovery or invite. Not yet:
+> phones (the Android SDK comes next), Internet play, same room.
 
 ## Building
 

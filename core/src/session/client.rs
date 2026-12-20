@@ -109,7 +109,12 @@ impl SessionCore {
         };
         match ev {
             DiscoveryEvent::EndpointFound(route) => {
-                self.request_connect(cx, route, ConnectPurpose::Probe);
+                // One probe per endpoint at a time: discovery reports an
+                // endpoint again and again (refreshes, address updates), and
+                // each report must not open another connection (plan M14).
+                if !self.probe_in_flight(&route) {
+                    self.request_connect(cx, route, ConnectPurpose::Probe);
+                }
             }
             DiscoveryEvent::EndpointLost(route) => {
                 let lost: Vec<SessionId> = d
@@ -124,6 +129,21 @@ impl SessionCore {
                 }
             }
         }
+    }
+
+    /// A probe to the endpoint with this route's transport identity is being
+    /// dialed or is waiting for its advertisement.
+    fn probe_in_flight(&self, route: &RouteDescriptor) -> bool {
+        let same = |r: &RouteDescriptor| {
+            r.transport_kind == route.transport_kind
+                && r.transport_identity == route.transport_identity
+        };
+        self.connects
+            .values()
+            .any(|c| c.purpose == ConnectPurpose::Probe && same(&c.route))
+            || self.links.values().any(|l| {
+                l.purpose == Some(ConnectPurpose::Probe) && l.route.as_ref().is_some_and(same)
+            })
     }
 
     pub(super) fn send_probe(&mut self, cx: &mut Cx<'_>, link: LinkId) {
