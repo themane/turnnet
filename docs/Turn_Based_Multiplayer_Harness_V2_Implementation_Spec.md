@@ -2058,6 +2058,8 @@ Implement in this order.
 
 ## Phase 2 - Iroh core transport
 
+> **Planned (2026-12-20, Decisions §30):** Phases 2 and 3 are planned together in `Phase2_3_Implementation_Plan.md` (ROAD-003), on Iroh 1.7.x (IROH-012), with a TurnNet runtime crate that runs the driver loop (API-001). Step 21 (state transfer streams) stays in Phase 2 (STREAM-001).
+
 16. Iroh dependency integration and pinned baseline.
 17. TurnNet ALPN + endpoint runtime.
 18. Iroh connection manager and control streams.
@@ -2265,8 +2267,11 @@ Before V2 release confirm:
 
 # 70. External Iroh implementation references
 
-V2 architecture was aligned to the current stable Iroh surface as of 2026-09-05.
+V2 architecture was aligned to the current stable Iroh surface as of 2026-09-05. Phase 2 moves to Iroh 1.7.x (Decisions IROH-012); M9 added the 1.7.0 links below; the 1.1.0 links are kept for the baseline record.
 
+- Iroh 1.7.0 core (Phase 2 baseline, IROH-012): https://docs.rs/iroh/1.7.0/iroh/
+- Iroh 1.7.0 Endpoint builder: https://docs.rs/iroh/1.7.0/iroh/endpoint/struct.Builder.html
+- iroh-mdns-address-lookup 0.6.1 (Phase 3): https://docs.rs/iroh-mdns-address-lookup/0.6.1/iroh_mdns_address_lookup/
 - Iroh 1.1.0 core: https://docs.rs/iroh/1.1.0/iroh/
 - Iroh Endpoint: https://docs.rs/iroh/1.1.0/iroh/endpoint/struct.Endpoint.html
 - Iroh EndpointAddr: https://docs.rs/iroh/1.1.0/iroh/struct.EndpointAddr.html

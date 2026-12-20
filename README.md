@@ -10,6 +10,9 @@ turn-based games (2–8 players) on Android and iOS.
 Phase 1 ("semantics first"): Rust session core, protocol, and deterministic
 simulation. See [docs/Phase1_Implementation_Plan.md](docs/Phase1_Implementation_Plan.md).
 
+Next: Phases 2 and 3 (Iroh transport, then Local LAN with no Internet), planned in
+[docs/Phase2_3_Implementation_Plan.md](docs/Phase2_3_Implementation_Plan.md).
+
 ## Using TurnNet in your game
 
 TurnNet is the networking/session layer: you provide game rules as a

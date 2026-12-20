@@ -1,0 +1,234 @@
+---
+document: turnnet_v2_phase2_3_implementation_plan
+version: 1.0
+status: approved
+date: 2026-12-20
+working_name: TurnNet
+derived_from:
+  - Turn_Based_Multiplayer_Harness_V2_Decisions.md
+  - Turn_Based_Multiplayer_Harness_V2_Implementation_Spec.md
+  - Turn_Based_Multiplayer_Harness_V2_AI_Context.md
+  - Phase1_Implementation_Plan.md
+scope: phase_2_iroh_core_transport_and_phase_3_local_lan
+---
+
+# TurnNet V2 - Phase 2 and 3 Implementation Plan
+
+This plan covers **Phase 2 (Iroh core transport)** and **Phase 3 (Local LAN)**, Implementation Spec §64 steps 16–26. Its goal is the first half of ROAD-001: **TurnNet peers on the same Wi-Fi/LAN find each other, play, survive host death and reconnect, with no Internet and no relay.** The second half, running that on Android phones (C ABI, Kotlin wrapper, Android Iroh/JNI, real-device tests), gets its own plan after this one (Phase 5 for Android and `LOCAL_LAN`, ROAD-001/ROAD-002).
+
+Precedence: the V2 Decisions file > the V2 Implementation Spec > this plan. Items marked **[P-n]** are design choices this plan proposes; they are listed in §2 with their status.
+
+Milestones continue the Phase 1 numbering: **M9–M15**.
+
+---
+
+## 1. Scope
+
+### In scope
+
+1. Iroh 1.7.x as a pinned dependency (Spec step 16, Decisions IROH-012).
+2. A TurnNet-owned runtime crate, `turnnet-iroh`: one Iroh `Endpoint` per runtime with ALPN `turnnet/2`, relay disabled, and the driver loop that runs `SessionCore` (step 17, API-001).
+3. The Iroh connection manager: one QUIC connection per peer pair, one long-lived bidirectional control stream per connection (step 18).
+4. Route book, watching the local endpoint's addresses, and `PEER_ROUTE_UPDATE` when they change (step 19).
+5. The full peer mesh over Iroh at 2–8 peers (step 20).
+6. Dedicated QUIC streams for large state (step 21, STREAM-001).
+7. Iroh diagnostics and path events (step 22).
+8. Local LAN discovery: Iroh mDNS address lookup plus the existing TurnNet session probe (steps 23–24).
+9. Offline LAN tests with relay disabled and no Internet, including host migration and reconnect (steps 25–26).
+10. Multi-process tests in the Docker harness at 2, 4 and 8 peers from the first milestone that links peers over Iroh (TEST-010).
+
+### Out of scope here
+
+- Internet mode, relays, `TurnNetInvite` with Internet dialing data, hole punching (Phase 4).
+- C ABI, Kotlin, Android, iOS, OS network-change callbacks (Phase 5; Android first, next plan).
+- Nearby and Wi-Fi Aware (Phase 6).
+- Any custom TCP or WebRTC transport (Spec §64 forbids it).
+- Running TurnNet on real phones. Every summary in Phases 2–3 says so: tests run on the Linux dev machine, in one process and in Docker containers.
+
+---
+
+## 2. Decisions and proposals
+
+### Agreed with the owner (2026-12-20, before this plan)
+
+| ID | Question | Answer | Recorded as |
+|---|---|---|---|
+| Q1 | Iroh version | **1.7.x** (current stable), not 1.1.x. Workspace `rust-version` rises from 1.85 to 1.91 (Iroh 1.7 needs it; the dev machine has 1.99). `iroh-mdns-address-lookup` 0.6.x works with Iroh 1.x. | IROH-012 (amends IROH-001) |
+| Q2 | Driver loop | **TurnNet ships a runtime crate** with the driver loop, so games and the Android wrapper never write it. | API-001 |
+| Q3 | State transfer streams | **Build them in Phase 2**, as Spec §12.2 describes. | STREAM-001 |
+| Q4 | Plan scope | **One plan for Phases 2 and 3.** Android gets the next plan. | ROAD-003 |
+
+### Proposed by this plan (approved by the owner 2026-12-20)
+
+These change the public API or the wire protocol, so PROC-001 applies. Each is the simplest design found that meets the agreed answers; alternatives are noted. **The owner approved P-1 to P-6 as written on 2026-12-20** (Decisions §30, PLAN-P2-001).
+
+| ID | Proposal | Why | Milestone |
+|---|---|---|---|
+| P-1 | **Runtime API** (§4). `TurnNetRuntime::start(config)` owns one Iroh endpoint; `create_session`, `join_invite`, `join_discovered`, `restore` return a `SessionHandle` with `command()`, an event stream, `info()`, `peers()` and `export_recovery_blob()`. One active session per runtime at a time. | Turn-based games run one session at a time; one session keeps routing of incoming connections trivial. A second session needs a second runtime (and endpoint). | M10 |
+| P-2 | **Iroh route encoding.** `RouteDescriptor.address_data` for Iroh holds a new protobuf message `IrohAddress { repeated SocketAddr direct_addrs; optional string relay_url }`; `transport_identity` holds the 32-byte Iroh `EndpointId`. Defined in `turnnet.proto`, documented in `protocol.md`. `relay_url` stays empty until Phase 4. | Routes travel on the wire (`JOIN_REQUEST`, `PEER_ROUTE_UPDATE`, invites, the recovery blob), so the encoding must be fixed and versioned, not Iroh's own serde format, which can change between Iroh versions. | M9 |
+| P-3 | **Local route changes.** New core input `Input::LocalRouteChanged(RouteDescriptor)`. The core raises `route_generation`, sends `PEER_ROUTE_UPDATE` to linked members and keeps it for its recovery blob (Spec §10.2). No wire change. | Phase 1 only changes routes by restart. A phone whose Wi-Fi address changes (DHCP renewal) must tell the others without rejoining. | M11 |
+| P-4 | **State streams in the core** (§6). A state-carrying message whose frame is larger than `max_control_message_bytes` (64 KiB) is sent as `STATE_TRANSFER_BEGIN` on the control stream plus the frame on its own QUIC stream. New core output `Output::SendStream { link, transfer_id, frame }` and input `Input::StreamFrame { link, transfer_id, bytes }`. New config `state_transfer_timeout` (default 30 s). Smaller states stay inline, as today. | Putting this in the sans-IO core (not only in the Iroh adapter) lets the deterministic simulator test ordering, timeouts and bad transfers at 2, 4 and 8 peers with faults, as PROC-002 asks. `STATE_TRANSFER_BEGIN` is already in the proto, so the wire change is to start using it. Alternative: hide streams inside the Iroh adapter only. Rejected: the adapter would have to peek inside envelopes, and none of it could be tested in the simulator. | M12 |
+| P-5 | **mDNS publishing.** Only a runtime that is hosting and advertising publishes itself on mDNS, with a TurnNet tag in Iroh's mDNS user data (`turnnet/2`, no session data). Clients probe only tagged endpoints, then use the existing `SESSION_PROBE`/`SESSION_ADVERTISEMENT` exchange. | Keeps probes bounded on a busy Wi-Fi and keeps every secret out of mDNS (INV-006). Alternative: put the advertisement in mDNS itself. Rejected: LAN-004 says session data comes from the TurnNet probe, and mDNS records are public. | M14 |
+| P-6 | **Docker tests outside `cargo test`.** A test peer binary, `turnnet-peer` (dev/test only), plays a scripted game and prints one line per event. `docker/` scenario scripts run it in 2, 4 and 8 containers with faults and check that all peers end with the same state hash. They run before a milestone is reported done, like the soak (TEST-007), not in `cargo test` and not in CI. | Docker needs the daemon and takes minutes; `cargo test` stays fast and runs anywhere. | M10 |
+
+### Derived choices (internal, no question needed)
+
+| ID | Choice |
+|---|---|
+| D-1 | New crates: `turnnet-iroh` (runtime, Iroh link, LAN discovery; publishable later) and `turnnet-peer` (test binary, `publish = false`). `turnnet-core` stays sans-IO with no async code (ARCH-010). |
+| D-2 | Dependencies added: `iroh` 1.7 (`default-features = false`, `tls-ring`; no `portmapper` or `metrics` until Phase 4/7), `tokio` (needed by Iroh), and `iroh-mdns-address-lookup` 0.6 in M14. Nothing else. Exact versions pinned in `Cargo.lock` (IROH-001). |
+| D-3 | ALPN is exactly `turnnet/2`. The endpoint accepts no other ALPN, so unrelated Iroh traffic never reaches the decoder (Spec §8). |
+| D-4 | A fresh Iroh secret key per runtime start. A restarted device comes back with a new `EndpointId` and is rebound by the existing reconnect flow (REC-008 to REC-010). The key is never put in the recovery blob. |
+| D-5 | Relay mode is `Disabled` for every endpoint in Phases 2–3 (LAN-002). No DNS or pkarr address lookup is configured. |
+| D-6 | The core's `TransportIdentity` for Iroh links is the remote `EndpointId` that Iroh authenticated. Iroh's TLS gives that identity; `HELLO` is still checked against it (Spec §50.1). |
+| D-7 | Simultaneous dials: the transport reports both links; the core already keeps the one dialed by the lower `peer_id` (REC-009). The connection manager closes the other QUIC connection when the core says `Close`. |
+| D-8 | Outbound queues are bounded by `max_pending_outbound_bytes` (4 MiB per link). Over the bound, the link is closed with a diagnostic, never blocked forever. |
+
+### Still open (asked before the work that needs them)
+
+- **Wire and hash freeze.** Two Android phones running the same build do not need it, but the first release that mixes builds does. Ask before the Android plan's first device release.
+- **mDNS on real Wi-Fi.** Some routers block multicast between clients (LAN isolation, LAN-005). The fallback in the Decisions is manual invite/QR on LAN (LAN-006). Measured on phones in the Android plan; Phases 2–3 only diagnose it.
+
+---
+
+## 3. Repository layout after M15
+
+```text
+turnnet/
+  core/      turnnet-core   (sans-IO; gains P-3 and P-4)
+  sim/       turnnet-sim    (gains a model of state streams for P-4)
+  iroh/      turnnet-iroh   (new)
+    src/
+      runtime.rs     TurnNetRuntime, RuntimeConfig, one Endpoint (IROH-002)
+      driver.rs      the loop: inputs in, outputs out, timers from next_deadline()
+      handle.rs      SessionHandle, event stream
+      conn.rs        connection manager: one connection per pair, control stream, framing
+      stream.rs      state transfer streams (P-4)
+      route.rs       IrohAddress codec (P-2), local address watch (P-3)
+      discovery.rs   mDNS address lookup + tagging (P-5), feeds Input::Discovery
+      diag.rs        path events, LAN diagnostics
+    tests/           in-process tests: several runtimes on 127.0.0.1
+  peer/      turnnet-peer   (new, test binary for Docker)
+  docker/    harness (exists) + scenario scripts (new)
+```
+
+---
+
+## 4. Runtime API sketch (P-1)
+
+```rust
+pub struct RuntimeConfig {
+    pub profile: Profile,               // Profile::LocalLan only in Phases 2-3
+    pub bind: Option<SocketAddr>,       // default: any interface, any port
+    pub session: SessionConfig,         // the Phase 1 config, unchanged
+}
+
+impl TurnNetRuntime {
+    pub async fn start(config: RuntimeConfig) -> Result<Self, StartError>;
+    pub fn local_route(&self) -> RouteDescriptor;
+    pub async fn create_session(&self, opts: CreateSessionOptions,
+                                game: Box<dyn GameAdapter + Send>,
+                                policy: Box<dyn StateReplicationPolicy + Send>)
+        -> Result<SessionHandle, SessionError>;
+    pub async fn join_invite(&self, invite: TurnNetInvite, game, policy) -> Result<SessionHandle, _>;
+    pub async fn discover(&self, filter: DiscoveryFilter) -> DiscoveryStream;   // M14
+    pub async fn join_discovered(&self, s: DiscoveredSession, game, policy) -> Result<SessionHandle, _>;
+    pub async fn restore(&self, blob: &[u8], game, policy) -> Result<SessionHandle, _>;
+    pub async fn shutdown(self);
+}
+
+impl SessionHandle {
+    pub async fn command(&self, c: Command) -> Result<(), SessionClosed>;   // the Phase 1 Command
+    pub fn events(&mut self) -> impl Stream<Item = SessionEvent>;          // the Phase 1 SessionEvent
+    pub fn info(&self) -> SessionInfo;
+    pub fn peers(&self) -> Vec<PeerView>;
+    pub fn export_recovery_blob(&self) -> Bytes;
+    pub fn set_lifecycle(&self, l: Lifecycle);
+}
+```
+
+The game adapter runs only on the session's own task, inside `SessionCore::handle` (ARCH-008). Before M14, joins use `TurnNetInvite` with the host's LAN route (manual join, LAN-006); M14 adds discovery.
+
+---
+
+## 5. Link layer over Iroh
+
+- **Connect:** `Output::Connect(route)` → decode `IrohAddress` → `endpoint.connect(addr, b"turnnet/2")` → open the control bi-stream → `Input::LinkUp { observed_identity = remote EndpointId }`. Failure → `Input::ConnectFailed`.
+- **Accept:** incoming connection with ALPN `turnnet/2` → accept the control bi-stream → `Input::LinkUp { inbound: true }`.
+- **Bytes:** control-stream reads go to `Input::Frame` in any chunking (the core already reassembles and checks length before allocating).
+- **Close:** `Output::Close` closes the connection with a TurnNet error code; a lost connection gives `Input::LinkDown` with a mapped reason.
+- **Timers:** the driver sleeps until `next_deadline()` or the next input, then sends `Input::Tick`.
+- **Path events:** in LAN every path is `LOCAL_DIRECT`; path changes from Iroh are reported as diagnostics only, never as host or membership changes (IROH-009).
+
+---
+
+## 6. State transfer streams (P-4)
+
+**Sender (core).** When a `STATE_COMMIT`, `STATE_SYNC_RESPONSE`, `JOIN_ACCEPT` or `RECONNECT_ACCEPT` frame is larger than `max_control_message_bytes`:
+
+1. send `STATE_TRANSFER_BEGIN { transfer_id, commit_index, representation_kind, declared_length, representation_hash }` on the control stream, at the message's place in order;
+2. emit `Output::SendStream { link, transfer_id, frame }`; the Iroh adapter opens a new unidirectional QUIC stream and writes `transfer_id` then the frame.
+
+**Receiver (core).**
+
+1. On `BEGIN`: check `declared_length ≤ max_frame_bytes` and at most one open transfer per link; otherwise close the link (`FRAME_TOO_LARGE` / `MALFORMED`).
+2. Until the transfer completes, later control frames from that link are held in order. Heartbeats among them still count as the sender being alive (so a 16 MiB transfer on slow Wi-Fi does not trigger host suspicion), but their head is not acted on until the state arrives.
+3. On `Input::StreamFrame`: check the length matches `declared_length` and the decoded message matches `commit_index` and `representation_hash`; then handle it exactly as an inline message, then release the held frames.
+4. A stream frame with no matching `BEGIN`, a second copy, or a transfer not finished within `state_transfer_timeout` closes the link; normal reconnect and sync recover.
+
+**Adapter (Iroh).** The receiving adapter reads the `transfer_id`, checks the stream's length against the limit before buffering, and delivers the whole frame as one `Input::StreamFrame`. QUIC gives each stream its own flow control, so the control stream keeps moving while the state streams.
+
+**Simulator.** `turnnet-sim` models a stream as a separate channel with its own latency, bandwidth, loss of the stream, and delay, so every rule above is tested at 2, 4 and 8 peers over seeds before any Iroh code uses it.
+
+---
+
+## 7. Test plan
+
+Every milestone: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, `cargo test --workspace --features turnnet-core/unredacted-debug`, the Phase 1 soak (TEST-007), and the Docker scenarios that exist by then (P-6). Failure paths are tested, not only the happy path.
+
+| Layer | What | Counts |
+|---|---|---|
+| Simulator | P-3 route changes, P-4 state streams (order hold, heartbeat liveness, timeout, missing/duplicate/oversized/mismatched transfer, stream loss), with the Phase 1 faults and the invariant checker | 2, 4, 8 (all 2–8 where cheap), several seeds |
+| In-process Iroh (`cargo test`) | several runtimes on 127.0.0.1: create/join by invite, actions, mesh, host death (drop a runtime), restore with a new `EndpointId`, wrong ALPN rejected, garbage and oversized frames, dial to a dead address, bounded queues, 1 MiB and 16 MiB states | 2, 4, 8 |
+| Docker (`docker/*.sh`) | one process per container: join and play; netem latency and loss; partition and heal; kill the host → migration; kill and restart from the blob → reconnect; large state under a bandwidth limit; `--internal` network (no Internet); mDNS discovery (M14+) | 2, 4, 8 |
+
+Not tested in Phases 2–3: phones, real Wi-Fi routers, multicast-blocking routers, Android/iOS lifecycle, battery and resource use at 8 peers on devices.
+
+---
+
+## 8. Milestones
+
+| M | Content | Exit check |
+|---|---|---|
+| M9 ✅ | Workspace: `rust-version` 1.91, `iroh` 1.7 pinned, `turnnet-iroh` crate, endpoint with ALPN `turnnet/2` and relay disabled, `IrohAddress` codec (P-2) with golden vectors, `protocol.md` updated | endpoint starts with no Internet; wrong ALPN refused; route codec round-trip and rejects malformed input |
+| M10 | Connection manager, control stream, driver loop, `SessionHandle` (P-1); `turnnet-peer` and the first Docker scenario (P-6) | in-process create/join-by-invite/actions/leave at every count 2–8; failure paths of §7; Docker join-and-play at 2, 4, 8 |
+| M11 | Full mesh over Iroh, route book, `LocalRouteChanged` (P-3), host death and reconnect over Iroh | sim tests for P-3; in-process and Docker host kill → migration, kill + restart → reconnect, partition + heal, at 2, 4, 8 |
+| M12 | State transfer streams (P-4): core and sim first, then Iroh streams | sim suite of §6 at 2, 4, 8 over seeds; in-process 1 MiB and 16 MiB; Docker large state under a bandwidth limit with no false host suspicion |
+| M13 | Diagnostics and path events (step 22): path type, connection-loss reasons, redaction; Phase 2 docs sync and "as built" | diagnostics tests incl. redaction; full Docker suite; **Phase 2 done** |
+| M14 | mDNS address lookup (P-5), session probe over Iroh, `discover()`/`join_discovered()` | Docker discovery and join at 2, 4, 8; two hosts on one LAN both found; non-TurnNet endpoints ignored; probe timeouts reported as LAN diagnostics (LAN-005) |
+| M15 | Offline LAN acceptance (steps 25–26): `--internal` network, relay disabled, discovery + play + migration + reconnect; Docker fault soak; docs sync and "as built" | Spec §65 "Local LAN" items that do not need phones; **Phase 3 done**; then write the Android plan |
+
+Work on one branch per milestone; commit only when asked (CLAUDE.md §5).
+
+### M9 as built: deviations from this plan
+
+Built on branch `m9-iroh-endpoint` (2026-12-20).
+
+- **What exists:** `turnnet-iroh` with `TurnNetRuntime::start`, `local_route`, `endpoint_id`, `bound_sockets`, `shutdown`, and crate-internal `dial` / `next_incoming` for the M10 driver. `IrohRoute` encodes and checks `IrohAddress` routes (P-2). `protocol.md` §5 documents the ALPN, the route encoding with golden vectors, and the QUIC close codes. Workspace `rust-version` is 1.91; `Cargo.lock` pins `iroh` 1.7.0.
+- **Iroh setup:** the endpoint uses Iroh's `Minimal` preset (crypto provider only), with relays disabled and address lookup cleared, so nothing in it can reach the Internet.
+- **Added, not in the plan (derived, D-9):** a 5 s dial timeout (`DIAL_TIMEOUT`). Without it, dialing a device that has gone away waits for the 30 s QUIC idle timeout. The core already retries dials (REC-009).
+- **Added, not in the plan (derived, D-10):** accepted connections wait in a queue of 16 for the session driver. When it is full, a new connection is closed with code 1 (refused) instead of piling up.
+- **Route rules decided while building (derived, D-11):** routes drop addresses another device cannot dial as is: unspecified, multicast, broadcast, port 0, and IPv6 link-local (it needs a scope id). IPv4-mapped IPv6 is written as IPv4. The receiver rejects routes that are not canonical, so one route is always one byte string.
+- **Offline check:** `iroh/offline-test.sh` runs the crate's tests in a network namespace with only loopback (no Wi-Fi, no Internet, no DNS; `unshare -rn`, no root). All pass there.
+- **Checks run (2026-12-20):** `cargo fmt --check`, clippy with `-D warnings`, `cargo test --workspace` (247 passed) and with `unredacted-debug` (246; one redaction test is compiled out), the Phase 1 release soak (`--ignored`, 4 sweeps, all passed) and `iroh/offline-test.sh` (22 passed). Raising `rust-version` to 1.91 turned on one new clippy lint in `sim/tests/chaos.rs` (`is_multiple_of`); fixed, no behaviour change.
+- **Not done in M9, as planned:** no session runs over Iroh yet, and Docker is not used yet (no TurnNet peer binary until M10). The runtime API methods for sessions (`create_session` and so on) come in M10.
+
+---
+
+## 9. Risks
+
+- **mDNS in Docker.** Docker bridge networks normally pass multicast between containers, but this is checked first in M14; the fallback is a macvlan network in the harness. mDNS on loopback is not reliable, so discovery is tested only in Docker.
+- **Iroh 1.x API drift.** 1.7 differs from the 1.1 references in Spec §70; the spec's concepts (Endpoint, EndpointAddr, ALPN, relay mode, address lookup) are still there. M9 updates the references.
+- **Real sockets in `cargo test`.** In-process Iroh tests use loopback and random ports; they are kept short and seeded so failures can be rerun. Timing-sensitive checks belong in the simulator, not here.
+- **Held frames during a state transfer** (P-4) delay actions behind a large state. Intended: order matters more than speed for turn-based games.
+- **Docker is not a phone.** It proves multi-process behaviour, faults and no-Internet operation, not Wi-Fi radios, multicast-blocking routers or Android background limits. Those are the Android plan's device tests (TEST-011).

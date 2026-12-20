@@ -610,7 +610,7 @@ Extra tests:
 | M7 ✅ | Reconnect auth, route rebinding, recovery blob, lifecycle, C-7, cut-link splits (D6), idempotent re-accept (D14) | tests 8, 24–27, 9–10 with redial |
 | M8 ✅ | Seed sweep, invariant checker, docs, Decisions update | definition of done |
 
-After M8, before any Phase 2 work: raise Docker multi-process simulation with the owner (Decisions TEST-006). **Raised 2026-12-20:** the owner approved building the Docker harness before Phase 2 (TEST-010), and set the roadmap to phones first over the same Wi-Fi, Android first (ROAD-001, ROAD-002; Decisions §29). Every milestone follows PROC-001 (ask before deciding) and PROC-002 (tests are the review).
+After M8, before any Phase 2 work: raise Docker multi-process simulation with the owner (Decisions TEST-006). **Raised 2026-12-20:** the owner approved building the Docker harness before Phase 2 (TEST-010), and set the roadmap to phones first over the same Wi-Fi, Android first (ROAD-001, ROAD-002; Decisions §29). Phases 2 and 3 continue in `Phase2_3_Implementation_Plan.md` (M9–M15). Every milestone follows PROC-001 (ask before deciding) and PROC-002 (tests are the review).
 
 ### M3 as built: deviations from this plan
 
