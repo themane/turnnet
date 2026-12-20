@@ -2054,6 +2054,8 @@ Implement in this order.
 14. split-brain conflict fencing.
 15. reconnect + route rebinding + recovery blob.
 
+> **Order amended (2026-12-20, Decisions ROAD-001, ROAD-002, TEST-010):** after Phase 1 the work runs Phase 2 → Phase 3 → Phase 5 for Android and Local LAN only → Phase 4 → the rest of Phase 5 (iOS, Internet matrix) → Phase 6 → Phase 7. A Docker multi-process harness is built before Phase 2 code. The phase contents below are unchanged.
+
 ## Phase 2 - Iroh core transport
 
 16. Iroh dependency integration and pinned baseline.
