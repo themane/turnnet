@@ -266,3 +266,45 @@ These hashes provide integrity, convergence and branch detection. They do not pr
 
 - `representation_hash` may differ between peers for the same commit.
 - `reconnect_verifier` and `join_capability_verifier` are the only secret-derived values. They are compared in constant time.
+
+## 5. Iroh transport (Phase 2, M9)
+
+### 5.1 ALPN and endpoint
+
+- Every TurnNet Iroh endpoint offers and accepts exactly one ALPN: `turnnet/2` (Decisions IROH-003). Connections with any other ALPN are refused in the TLS handshake and never reach the session decoder.
+- In `LOCAL_LAN` the endpoint has relays disabled and no address lookup services (no DNS, no pkarr), so it never contacts the Internet (LAN-002). It starts without waiting for any online state (IROH-011).
+- The Iroh `EndpointId` is the link's transport identity, authenticated by Iroh's TLS. It is never a `peer_id` (IROH-004). A fresh key is made at each runtime start; it is never stored in the recovery blob.
+
+### 5.2 Iroh routes
+
+For `TRANSPORT_KIND_IROH`, a `RouteDescriptor` holds:
+
+| Field | Content |
+|---|---|
+| `transport_identity` | The 32-byte Iroh `EndpointId` (an ed25519 public key; must be a valid point). |
+| `address_data` | An encoded `IrohAddress` in canonical form. |
+
+`IrohAddress` canonical form:
+
+- `direct_addrs`: at most 16 `SocketAddress`es, sorted by (IPv4 before IPv6, address bytes, port) with no duplicates.
+- Each `SocketAddress` has `ip` of 4 or 16 bytes and `port` in 1..=65535. Not allowed: unspecified, multicast, IPv4 broadcast, IPv6 link-local (it would need a scope id), IPv4-mapped IPv6 (written as IPv4 instead).
+- `relay_url`: unset in `LOCAL_LAN`; if set, 1 to 1 024 bytes. Phases 2–3 keep it in the route but never dial it.
+- A receiver rejects a route that breaks any of these rules. Unknown protobuf fields are ignored (§1).
+- A sender builds its route from the endpoint's current addresses, drops the ones that are not allowed, and keeps the lowest 16 in canonical order. One route therefore has exactly one byte string, and the core can compare routes byte for byte.
+
+Golden vectors (in `iroh/src/route/tests.rs`):
+
+| Route | `address_data` (hex) |
+|---|---|
+| `192.168.1.20:49152` | `0a0a0a04c0a8011410808003` |
+| `10.0.0.2:7`, `[2001:db8::1]:7`, relay `https://r.example/` | `0a080a040a00000210070a140a1020010db800000000000000000000000110071212` followed by `68747470733a2f2f722e6578616d706c652f` |
+| no addresses | empty |
+
+### 5.3 QUIC close codes
+
+| Code | Meaning |
+|---|---|
+| 0 | Normal close. |
+| 1 | Refused: the runtime could not take the connection (its accept queue of 16 is full, or it is shutting down), or the ALPN was wrong. |
+
+A dial that gets no answer fails after 5 s (`DIAL_TIMEOUT`); the core retries on its own schedule (REC-009).
