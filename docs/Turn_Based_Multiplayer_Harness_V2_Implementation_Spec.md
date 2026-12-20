@@ -2058,6 +2058,8 @@ Implement in this order.
 
 ## Phase 2 - Iroh core transport
 
+> **Phase 2 done (2026-12-20):** steps 16–22 are built (M9–M13). Deviations are in the Phase 2–3 Plan's "as built" sections.
+>
 > **Planned (2026-12-20, Decisions §30):** Phases 2 and 3 are planned together in `Phase2_3_Implementation_Plan.md` (ROAD-003), on Iroh 1.7.x (IROH-012), with a TurnNet runtime crate that runs the driver loop (API-001). Step 21 (state transfer streams) stays in Phase 2 (STREAM-001).
 
 16. Iroh dependency integration and pinned baseline.

@@ -15,6 +15,7 @@ use tokio::sync::mpsc;
 use turnnet_core::routes::TransportIdentity;
 use turnnet_core::session::{CloseReason, ConnectId, LinkDownReason, LinkId, TransferId};
 
+use crate::handle::LinkLoss;
 use crate::route::identity_of;
 use crate::runtime::close_code;
 
@@ -37,7 +38,8 @@ pub(crate) enum LinkEvent {
     },
     ConnectFailed {
         connect: ConnectId,
-        reason: String,
+        purpose: turnnet_core::session::ConnectPurpose,
+        error: crate::runtime::DialError,
     },
     Frame {
         link: LinkId,
@@ -52,6 +54,7 @@ pub(crate) enum LinkEvent {
     Down {
         link: LinkId,
         reason: LinkDownReason,
+        cause: LinkLoss,
     },
 }
 
@@ -139,6 +142,26 @@ impl LinkWriter {
     /// Drops the link at once, without flushing.
     pub(crate) fn abort(self, code: u32) {
         self.conn.close(VarInt::from_u32(code), b"");
+    }
+
+    /// The remote's transport identity.
+    pub(crate) fn remote_identity(&self) -> TransportIdentity {
+        identity_of(self.conn.remote_id())
+    }
+
+    /// The connection's selected path and its round trip.
+    pub(crate) fn path(&self) -> (crate::handle::PathKind, Option<u32>) {
+        use crate::handle::PathKind;
+        let paths = self.conn.paths();
+        let Some(p) = paths.iter().find(|p| p.is_selected()) else {
+            return (PathKind::NoPath, None);
+        };
+        let kind = if p.is_relay() {
+            PathKind::Relayed
+        } else {
+            PathKind::LocalDirect
+        };
+        (kind, u32::try_from(p.rtt().as_millis()).ok())
     }
 
     #[cfg(test)]
@@ -311,29 +334,44 @@ async fn accept_streams(
 }
 
 async fn read_loop(mut recv: RecvStream, link: LinkId, events: mpsc::Sender<LinkEvent>) {
-    let reason = loop {
+    let cause = loop {
         match recv.read_chunk(READ_CHUNK).await {
             Ok(Some(bytes)) => {
                 if events.send(LinkEvent::Frame { link, bytes }).await.is_err() {
                     return;
                 }
             }
-            Ok(None) => break LinkDownReason::Closed,
-            Err(e) => break down_reason(&e),
+            Ok(None) => break LinkLoss::StreamFinished,
+            Err(e) => break loss_cause(&e),
         }
     };
-    let _ = events.send(LinkEvent::Down { link, reason }).await;
+    let reason = match cause {
+        LinkLoss::StreamFinished | LinkLoss::ClosedByPeer { code: 0 } => LinkDownReason::Closed,
+        _ => LinkDownReason::Failed,
+    };
+    let _ = events
+        .send(LinkEvent::Down {
+            link,
+            reason,
+            cause,
+        })
+        .await;
 }
 
-/// A clean close by the peer is `Closed`; anything else is `Failed`.
-fn down_reason(e: &ReadError) -> LinkDownReason {
+/// Sorts a read failure into a [`LinkLoss`].
+pub(crate) fn loss_cause(e: &ReadError) -> LinkLoss {
     match e {
-        ReadError::ConnectionLost(ConnectionError::ApplicationClosed(c))
-            if c.error_code == VarInt::from_u32(close_code::NORMAL) =>
-        {
-            LinkDownReason::Closed
-        }
-        _ => LinkDownReason::Failed,
+        ReadError::ConnectionLost(c) => match c {
+            ConnectionError::ApplicationClosed(a) => LinkLoss::ClosedByPeer {
+                code: u32::try_from(a.error_code.into_inner()).unwrap_or(u32::MAX),
+            },
+            ConnectionError::TimedOut => LinkLoss::TimedOut,
+            ConnectionError::Reset => LinkLoss::Reset,
+            ConnectionError::LocallyClosed => LinkLoss::LocallyClosed,
+            _ => LinkLoss::Transport,
+        },
+        ReadError::Reset(_) => LinkLoss::Reset,
+        _ => LinkLoss::Transport,
     }
 }
 

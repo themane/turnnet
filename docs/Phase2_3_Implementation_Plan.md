@@ -204,7 +204,7 @@ Not tested in Phases 2–3: phones, real Wi-Fi routers, multicast-blocking route
 | M10 ✅ | Connection manager, control stream, driver loop, `SessionHandle` (P-1); `turnnet-peer` and the first Docker scenario (P-6) | in-process create/join-by-invite/actions/leave at every count 2–8; failure paths of §7; Docker join-and-play at 2, 4, 8 |
 | M11 ✅ | Full mesh over Iroh, route book, `LocalRouteChanged` (P-3), host death and reconnect over Iroh | sim tests for P-3; in-process and Docker host kill → migration, kill + restart → reconnect, partition + heal, at 2, 4, 8 |
 | M12 ✅ | State transfer streams (P-4): core and sim first, then Iroh streams | sim suite of §6 at 2, 4, 8 over seeds; in-process 1 MiB and 16 MiB; Docker large state under a bandwidth limit with no false host suspicion |
-| M13 | Diagnostics and path events (step 22): path type, connection-loss reasons, redaction; Phase 2 docs sync and "as built" | diagnostics tests incl. redaction; full Docker suite; **Phase 2 done** |
+| M13 ✅ | Diagnostics and path events (step 22): path type, connection-loss reasons, redaction; Phase 2 docs sync and "as built" | diagnostics tests incl. redaction; full Docker suite; **Phase 2 done** |
 | M14 | mDNS address lookup (P-5), session probe over Iroh, `discover()`/`join_discovered()` | Docker discovery and join at 2, 4, 8; two hosts on one LAN both found; non-TurnNet endpoints ignored; probe timeouts reported as LAN diagnostics (LAN-005) |
 | M15 | Offline LAN acceptance (steps 25–26): `--internal` network, relay disabled, discovery + play + migration + reconnect; Docker fault soak; docs sync and "as built" | Spec §65 "Local LAN" items that do not need phones; **Phase 3 done**; then write the Android plan |
 
@@ -302,4 +302,42 @@ Built on branch `m12-state-streams` (2026-12-20).
   - In-process over Iroh: 1 MiB states at 2, 4 and 8 players with a late joiner, a 16 MiB state, and an oversized stream closing the link.
   - Docker: `big` at 2, 4 and 8.
 - **Not done in M12, as planned:** path diagnostics (M13), discovery (M14).
+
+### M13 as built: deviations from this plan
+
+Built on branch `m13-diagnostics` (2026-12-20).
+
+- **Runtime diagnostics, by layer (Spec §53.1):**
+  - `RuntimeDiagnostic::DialFailed { purpose, error }`. `DialError` is now a plain enum that says which layer failed: `Route`, `SelfDial`, `NoAddress`, `TimedOut`, `Refused { code }`, `Handshake`, `EndpointClosed`, `WrongAlpn` or `Transport`. It replaces the M9–M12 text error, which carried Iroh's own error text, and that can contain ids or addresses.
+  - `LinkLost { link, peer, cause }`, with `LinkLoss` = `ClosedByPeer { code }` (the TurnNet close codes of protocol.md §5.3), `StreamFinished`, `TimedOut`, `Reset`, `LocallyClosed` or `Transport`.
+  - `PathChanged { peer_id, from, to }`, and `LinkOverflow` as before.
+- **Path state (Spec §45.1):** `Snapshot::paths` lists each linked member with `PathKind` (`LocalDirect`, `Relayed`, `NoPath`) and the round-trip time of the selected path, in roster order. A path change is a diagnostic only, never a session change (IROH-009). In Local LAN every path is `LocalDirect`; `Relayed` appears from Phase 4.
+- **Links the core closes are not reported as lost.** A member that leaves cleanly, or a link the core drops on purpose, produces no `LinkLost`. Only links that went down from the other side or the network are reported. Found by a test that expected one for a clean leave.
+- **Redaction fixes found while building (core `Debug`, default build):**
+  - `StateRepresentation` printed the raw public state, private state and recovery material. It now prints their lengths.
+  - `RouteDescriptor` printed full IP addresses and `TransportIdentity` the full Iroh id. Now: address length only, and a short id prefix. Routes appear in invites, advertisements and events.
+  - All of them print in full with `unredacted-debug`, as ids already did.
+- **Tests:**
+  - Core: redaction of routes, short and empty identities, and state.
+  - In-process (`iroh/tests/diagnostics.rs`):
+    - paths at 2, 4 and 8 players;
+    - a dead member reported as lost with close code 5;
+    - a clean leave reporting nothing;
+    - a runtime with no session refusing with code 1;
+    - a dial to a gone device timing out, with its purpose;
+    - a whole session's events, diagnostics and snapshots containing no Iroh id, no IP address, no invite capability and no recovery-blob bytes.
+  - The wrong-identity dial now reports `Handshake`.
+- **Docs sync for Phase 2:** the Game Integration Guide has a new §5.7 (running a game over `turnnet-iroh`) and new status and §14 text. Also updated: Session API (inputs, outputs, diagnostics, redaction), protocol.md §5, the Spec and AI Context Phase 2 notes, and the README.
+- **Not done, as planned:** discovery and LAN-isolation diagnostics (M14). Path diagnostics are not checked in Docker: the paths there are direct LAN paths too, and the in-process tests cover them.
+
+### Phase 2 summary
+
+Phase 2 (Spec §64 steps 16–22) is complete: M9 endpoint, M10 driver, M11 mesh and reconnect, M12 state streams, M13 diagnostics.
+
+**Not tested in Phase 2:**
+- phones and real Wi-Fi routers;
+- Internet and relays;
+- discovery without an invite;
+- Android and iOS lifecycle;
+- resource use at 8 peers on devices.
 

@@ -17,10 +17,11 @@ use turnnet_core::session::{
 };
 
 use crate::conn::{LinkEvent, LinkLimits, LinkWriter, accept_control, open_control, start_link};
-use crate::handle::{Request, RuntimeDiagnostic, SessionHandle, Snapshot};
+use crate::handle::{PathKind, PeerPath, Request, RuntimeDiagnostic, SessionHandle, Snapshot};
 use crate::route::IrohRoute;
 use crate::runtime::{Inner, close_code};
 use iroh::Watcher;
+use turnnet_core::ids::PeerId;
 use turnnet_core::routes::RouteDescriptor;
 
 /// How many link events may wait for the driver. Readers block beyond this,
@@ -70,6 +71,8 @@ pub(crate) struct Driver {
     /// Events and diagnostics of the current step, sent after the snapshot.
     out_events: Vec<turnnet_core::session::SessionEvent>,
     out_diagnostics: Vec<RuntimeDiagnostic>,
+    /// The last path seen per linked member, to report changes.
+    last_paths: BTreeMap<PeerId, PathKind>,
 }
 
 impl Driver {
@@ -107,6 +110,7 @@ impl Driver {
             closing: Vec::new(),
             out_events: Vec::new(),
             out_diagnostics: Vec::new(),
+            last_paths: BTreeMap::new(),
         };
         tokio::spawn(driver.run(initial, req_rx, route_rx));
         SessionHandle {
@@ -273,16 +277,19 @@ impl Driver {
         let limits = self.link_limits();
         tokio::spawn(async move {
             let res = match inner.dial(&req.route).await {
-                Ok(conn) => open_control(conn).await.map_err(|e| e.to_string()),
-                Err(e) => Err(e.to_string()),
+                Ok(conn) => open_control(conn)
+                    .await
+                    .map_err(|_| crate::runtime::DialError::Transport),
+                Err(e) => Err(e),
             };
             match res {
                 Ok((c, s, r)) => start_link(c, s, r, link, Some(req.id), tx, limits).await,
-                Err(reason) => {
+                Err(error) => {
                     let _ = tx
                         .send(LinkEvent::ConnectFailed {
                             connect: req.id,
-                            reason,
+                            purpose: req.purpose,
+                            error,
                         })
                         .await;
                 }
@@ -320,9 +327,13 @@ impl Driver {
                     inbound,
                 });
             }
-            LinkEvent::ConnectFailed { connect, reason } => {
+            LinkEvent::ConnectFailed {
+                connect,
+                purpose,
+                error,
+            } => {
                 self.out_diagnostics
-                    .push(RuntimeDiagnostic::DialFailed { reason });
+                    .push(RuntimeDiagnostic::DialFailed { purpose, error });
                 self.input(Input::ConnectFailed { connect });
             }
             LinkEvent::Frame { link, bytes } => {
@@ -344,15 +355,78 @@ impl Driver {
                     });
                 }
             }
-            LinkEvent::Down { link, reason } => {
-                if self.links.remove(&link).is_some() {
+            LinkEvent::Down {
+                link,
+                reason,
+                cause,
+            } => {
+                if let Some(w) = self.links.remove(&link) {
+                    let peer = self.peer_of(&w.remote_identity());
+                    self.out_diagnostics
+                        .push(RuntimeDiagnostic::LinkLost { link, peer, cause });
                     self.input(Input::LinkDown { link, reason });
                 }
             }
         }
     }
 
+    /// The active member this transport identity belongs to, if any.
+    fn peer_of(&self, identity: &turnnet_core::routes::TransportIdentity) -> Option<PeerId> {
+        let me = self.core.my_peer_id();
+        self.core
+            .peers()
+            .iter()
+            .map(|p| p.peer_id)
+            .filter(|p| Some(*p) != me)
+            .find(|p| {
+                self.core
+                    .known_route(*p)
+                    .is_some_and(|(r, _)| r.transport_identity == *identity)
+            })
+    }
+
+    /// The path to each linked member, and a diagnostic for each change.
+    fn paths(&mut self) -> Vec<PeerPath> {
+        let mut out: Vec<PeerPath> = Vec::new();
+        for w in self.links.values() {
+            let Some(peer_id) = self.peer_of(&w.remote_identity()) else {
+                continue;
+            };
+            let (path, rtt_ms) = w.path();
+            let new = PeerPath {
+                peer_id,
+                path,
+                rtt_ms,
+            };
+            match out.iter_mut().find(|p| p.peer_id == peer_id) {
+                // Two links to one member (a simultaneous dial): keep a
+                // working path over none.
+                Some(existing) if existing.path == PathKind::NoPath => *existing = new,
+                Some(_) => {}
+                None => out.push(new),
+            }
+        }
+        let order: Vec<PeerId> = self.core.peers().iter().map(|p| p.peer_id).collect();
+        out.sort_by_key(|p| order.iter().position(|q| *q == p.peer_id));
+        for p in &out {
+            let before = self.last_paths.insert(p.peer_id, p.path);
+            if let Some(from) = before
+                && from != p.path
+            {
+                self.out_diagnostics.push(RuntimeDiagnostic::PathChanged {
+                    peer_id: p.peer_id,
+                    from,
+                    to: p.path,
+                });
+            }
+        }
+        self.last_paths
+            .retain(|peer, _| out.iter().any(|p| p.peer_id == *peer));
+        out
+    }
+
     fn publish(&mut self) {
+        let paths = self.paths();
         let head = self.core.info().map(|i| i.commit_index.get());
         let head_changed = head != self.last_head;
         self.last_head = head;
@@ -366,6 +440,7 @@ impl Driver {
             if head_changed {
                 s.head_state = core.head_state().cloned();
             }
+            s.paths = paths;
         });
     }
 }
@@ -378,6 +453,7 @@ fn snapshot_of(core: &SessionCore) -> Snapshot {
         host: core.current_host(),
         my_peer_id: core.my_peer_id(),
         head_state: core.head_state().cloned(),
+        paths: Vec::new(),
     }
 }
 

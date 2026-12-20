@@ -92,18 +92,72 @@ pub enum StartError {
     Bind(String),
 }
 
-#[derive(Debug, thiserror::Error)]
+/// Why a dial failed, by layer (Spec §53.1). Carries no addresses, ids or
+/// transport error text, so it is safe to log.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, thiserror::Error)]
 pub enum DialError {
+    /// The route itself is unusable (not Iroh, bad id, bad addresses).
     #[error(transparent)]
     Route(#[from] RouteError),
     #[error("cannot dial this runtime's own endpoint")]
     SelfDial,
-    #[error("connection failed: {0}")]
-    Connect(String),
+    /// The route has no address to try (Local LAN has no address lookup).
+    #[error("the route has no address")]
+    NoAddress,
+    /// No answer within [`DIAL_TIMEOUT`]: the device is gone, or the network
+    /// does not let the packets through (LAN isolation, a firewall).
     #[error("no answer within the dial timeout")]
     TimedOut,
+    /// The remote answered and closed the connection with a TurnNet close
+    /// code (protocol.md §5.3), e.g. `1` when it has no session.
+    #[error("refused by the remote (close code {code})")]
+    Refused { code: u32 },
+    /// The TLS handshake failed: the remote is not the endpoint the route
+    /// names, or it does not speak `turnnet/2`.
+    #[error("handshake failed: wrong identity or protocol")]
+    Handshake,
+    #[error("this runtime's endpoint is closed")]
+    EndpointClosed,
     #[error("peer negotiated an unexpected ALPN")]
     WrongAlpn,
+    /// Any other QUIC or transport failure.
+    #[error("transport error")]
+    Transport,
+}
+
+impl DialError {
+    fn from_connect(e: &iroh::endpoint::ConnectError) -> Self {
+        use iroh::endpoint::{ConnectError, ConnectWithOptsError, ConnectingError};
+        match e {
+            ConnectError::Connect { source, .. } => match source {
+                ConnectWithOptsError::SelfConnect { .. } => Self::SelfDial,
+                ConnectWithOptsError::NoAddress { .. } => Self::NoAddress,
+                ConnectWithOptsError::EndpointClosed { .. } => Self::EndpointClosed,
+                _ => Self::Transport,
+            },
+            ConnectError::Connecting { source, .. } => match source {
+                ConnectingError::ConnectionError { source, .. } => Self::from_connection(source),
+                ConnectingError::HandshakeFailure { .. } => Self::Handshake,
+                _ => Self::Transport,
+            },
+            ConnectError::Connection { source, .. } => Self::from_connection(source),
+            _ => Self::Transport,
+        }
+    }
+
+    fn from_connection(e: &iroh::endpoint::ConnectionError) -> Self {
+        use iroh::endpoint::ConnectionError as C;
+        match e {
+            C::ApplicationClosed(c) => Self::Refused {
+                code: u32::try_from(c.error_code.into_inner()).unwrap_or(u32::MAX),
+            },
+            C::TimedOut => Self::TimedOut,
+            // The remote's QUIC stack aborted during the handshake: a TLS
+            // identity or ALPN mismatch.
+            C::ConnectionClosed(_) | C::TransportError(_) => Self::Handshake,
+            _ => Self::Transport,
+        }
+    }
 }
 
 /// Why a session could not start.
@@ -145,7 +199,7 @@ impl Inner {
         )
         .await
         .map_err(|_| DialError::TimedOut)?
-        .map_err(|e| DialError::Connect(e.to_string()))?;
+        .map_err(|e| DialError::from_connect(&e))?;
         if conn.alpn() != ALPN {
             conn.close(VarInt::from_u32(close_code::REFUSED), b"alpn");
             return Err(DialError::WrongAlpn);

@@ -218,6 +218,16 @@ Contract:
 
 `Diagnostic` variants never change state: `CommandRejected`, `MalformedFrame`, `UnexpectedMessage`, `HelloIdentityMismatch`, `ProtocolMismatch`, `WrongSession`, `SenderMismatch`, `StaleTerm`, `DuplicateMessage`, `InvalidCommit`, `HostCommitFailed`, `SyncFailed`, `GameStateTooLarge`, `CommitGap`, `MeshAuthFailed`, `UnknownLink`, `UnknownConnect`, `ConnectFailed`, `ClockWentBackwards`, *(M6)* `OrphanTailDiscarded{base, discarded}` (a returning former host dropped commits only it held, C-13) and `ElectionIgnored{link, detail}`, *(M7)* `ReconnectRejected{link, reason}` (a reconnect or mesh hello was refused, by this device or by the remote), *(M11)* `LocalRouteChanged{route_generation}`, and *(M12)* `TransferFailed{link, detail}` (a state stream failed its checks or timed out; the link was closed).
 
+
+**Redaction *(M13)*.** `Debug` never prints secrets or game state, and prints ids only as short prefixes, unless `turnnet-core` is built with `unredacted-debug`:
+- `PeerId`, `SessionId` and the other ids show a short prefix.
+- `ReconnectSecret` and `JoinCapability` show nothing.
+- `TransportIdentity` shows a short prefix.
+- `RouteDescriptor.address_data` (IP addresses for Iroh) shows only its length.
+- `StateRepresentation` shows only the lengths of its states.
+
+So events, diagnostics and `turnnet-iroh` snapshots are safe to log.
+
 ## 7. Game and policy traits
 
 ```rust

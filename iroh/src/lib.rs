@@ -11,7 +11,9 @@ pub mod handle;
 pub mod route;
 pub mod runtime;
 
-pub use handle::{RuntimeDiagnostic, SessionClosed, SessionHandle, Snapshot};
+pub use handle::{
+    LinkLoss, PathKind, PeerPath, RuntimeDiagnostic, SessionClosed, SessionHandle, Snapshot,
+};
 pub use route::{IrohRoute, RouteError};
 pub use runtime::{
     ALPN, DialError, Profile, RuntimeConfig, SessionError, StartError, TurnNetRuntime,

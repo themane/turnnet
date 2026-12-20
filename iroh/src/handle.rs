@@ -3,8 +3,11 @@
 use tokio::sync::{mpsc, oneshot, watch};
 use turnnet_core::ids::PeerId;
 use turnnet_core::session::{
-    Command, Diagnostic, Lifecycle, LinkId, PeerView, SessionEvent, SessionInfo, SessionState,
+    Command, ConnectPurpose, Diagnostic, Lifecycle, LinkId, PeerView, SessionEvent, SessionInfo,
+    SessionState,
 };
+
+use crate::runtime::DialError;
 use turnnet_core::state::StateRepresentation;
 
 /// The session's driver has stopped; commands go nowhere.
@@ -12,18 +15,75 @@ use turnnet_core::state::StateRepresentation;
 #[error("the session has stopped")]
 pub struct SessionClosed;
 
-/// Developer diagnostics: the core's and the runtime's own. Never game data.
+/// Developer diagnostics: the core's and the runtime's own. They carry no
+/// game state, secrets, addresses or full ids (ids print as short prefixes),
+/// so they are safe to log (Spec §53).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum RuntimeDiagnostic {
     Core(Diagnostic),
     /// A dial the core asked for failed (the core retries on its own).
     DialFailed {
-        reason: String,
+        purpose: ConnectPurpose,
+        error: DialError,
+    },
+    /// A link went down, and why. `peer` is set for a member's link.
+    LinkLost {
+        link: LinkId,
+        peer: Option<PeerId>,
+        cause: LinkLoss,
     },
     /// A link's outbound queue went over its limit; the link was dropped (D-8).
     LinkOverflow {
         link: LinkId,
     },
+    /// The transport path to a member changed. A transport event only: it
+    /// never changes host, membership or game state (Decisions IROH-009).
+    PathChanged {
+        peer_id: PeerId,
+        from: PathKind,
+        to: PathKind,
+    },
+}
+
+/// Why a link went down (Spec §53.1, "QUIC connection closed").
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LinkLoss {
+    /// The remote closed it with a TurnNet close code (protocol.md §5.3);
+    /// `0` is a normal close.
+    ClosedByPeer { code: u32 },
+    /// The remote finished its control stream.
+    StreamFinished,
+    /// Nothing heard for the QUIC idle timeout (30 s): the device or the
+    /// network went away.
+    TimedOut,
+    /// The remote's QUIC stack reset the connection or the stream (often a
+    /// restarted process).
+    Reset,
+    /// This side closed it.
+    LocallyClosed,
+    /// Any other QUIC or transport failure.
+    Transport,
+}
+
+/// The transport path a link uses now (Spec §45.1). Path state is separate
+/// from session state.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PathKind {
+    /// A direct IP path on the local network.
+    LocalDirect,
+    /// Through a relay (Internet profile, Phase 4; never in Local LAN).
+    Relayed,
+    /// The connection has no usable path right now (it may come back).
+    NoPath,
+}
+
+/// The path to one linked member.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PeerPath {
+    pub peer_id: PeerId,
+    pub path: PathKind,
+    /// Round-trip time of the selected path, when known.
+    pub rtt_ms: Option<u32>,
 }
 
 /// The session as of the driver's last step.
@@ -34,8 +94,11 @@ pub struct Snapshot {
     pub peers: Vec<PeerView>,
     pub host: Option<PeerId>,
     pub my_peer_id: Option<PeerId>,
-    /// The head representation this device holds.
+    /// The head representation this device holds. Its `Debug` shows only
+    /// lengths (raw game state stays out of logs).
     pub head_state: Option<StateRepresentation>,
+    /// The transport path to each linked member, in roster order.
+    pub paths: Vec<PeerPath>,
 }
 
 pub(crate) enum Request {

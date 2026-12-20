@@ -162,10 +162,7 @@ async fn a_route_with_the_wrong_identity_does_not_connect() {
     let mut r = IrohRoute::from_descriptor(&b.local_route()).unwrap();
     r.endpoint_id = SecretKey::from_bytes(&[9; 32]).public();
     let res = within(30, a.dial(&r.to_descriptor())).await;
-    assert!(
-        matches!(res, Err(DialError::Connect(_) | DialError::TimedOut)),
-        "{res:?}"
-    );
+    assert!(matches!(res, Err(DialError::Handshake)), "{res:?}");
     a.shutdown().await;
     b.shutdown().await;
 }
@@ -178,10 +175,7 @@ async fn dialing_a_stopped_runtime_fails() {
     b.shutdown().await;
     let t0 = Instant::now();
     let res = within(30, a.dial(&route)).await;
-    assert!(
-        matches!(res, Err(DialError::TimedOut | DialError::Connect(_))),
-        "{res:?}"
-    );
+    assert!(matches!(res, Err(DialError::TimedOut)), "{res:?}");
     // Bounded by DIAL_TIMEOUT, not the 30 s QUIC idle timeout.
     let took = t0.elapsed();
     assert!(took < DIAL_TIMEOUT + Duration::from_secs(1), "{took:?}");
