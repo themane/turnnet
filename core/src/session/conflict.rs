@@ -87,12 +87,22 @@ impl SessionCore {
             });
         }
         cx.event(SessionEvent::AuthorityConflict(report));
+        self.send_conflict_notice(cx);
+    }
+
+    /// Sends this device's `AUTHORITY_CONFLICT` to every linked member. Sent
+    /// on fencing and then once per heartbeat interval in place of the
+    /// heartbeat (M8 D22): a notice lost in a split is sent again, so every
+    /// member that can still reach a fenced one fences too.
+    pub(super) fn send_conflict_notice(&mut self, cx: &mut Cx<'_>) {
+        let Some(report) = self.conflict else { return };
         let body = Body::AuthorityConflict(pb::AuthorityConflict {
-            kind: kind_to_pb(kind) as i32,
+            kind: kind_to_pb(report.kind) as i32,
             local_head: Some(head_to_pb(report.local_head)),
-            remote_head: remote_head.map(head_to_pb),
+            remote_head: report.remote_head.map(head_to_pb),
             local_host_peer_id: report.local_host.as_bytes().to_vec(),
-            remote_host_peer_id: remote_host
+            remote_host_peer_id: report
+                .remote_host
                 .map(|p| p.as_bytes().to_vec())
                 .unwrap_or_default(),
         });

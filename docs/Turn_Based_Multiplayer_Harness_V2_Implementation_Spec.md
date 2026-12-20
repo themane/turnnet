@@ -1165,6 +1165,8 @@ Candidate proposes `old_term + 1`.
 
 No candidate may use an old term to reclaim authority.
 
+Phase 1 as built (Decisions HM-016): `old_term` is the highest term the candidate knows, its own or any term seen on an authenticated member link (the term floor). Two elections that never heard of each other then cannot both win the same term.
+
 The new term starts at `HOST_ANNOUNCE`, before the new host's first commit, so a peer's authority term can be above its head commit's term; envelopes carry the authority term (Decisions HM-015). After the first term, a host re-sends `HOST_ANNOUNCE` to members that show an older term, recover from `Degraded`, or have not confirmed they follow it (Decisions HM-014).
 
 # 29. Migration barrier
@@ -1223,6 +1225,8 @@ On detected authority conflict:
 6. do not automatically merge or pick a winner that would silently discard committed turns.
 
 A future app/game recovery policy may explicitly select a branch or restart. That is outside default V2 automatic behavior.
+
+Phase 1 as built (Decisions HM-017, HM-018): a fenced device repeats its `AUTHORITY_CONFLICT` notice to every linked member once per heartbeat interval instead of heartbeating, so a notice lost in a split is sent again. A host that receives a sync request from a member whose head is not on the host's chain fences.
 
 ## 30.3 Higher-term validation
 
@@ -1634,7 +1638,7 @@ Requirements:
 - after return, attempt reconnect/state sync;
 - distinguish graceful lifecycle interruption from protocol corruption.
 
-Phase 1 as built (REL-005): `Lifecycle::Background` makes the device not `host_capable`; a backgrounded host keeps its role while its links work. `SessionInterrupted` is raised when a backgrounded device has no links left.
+Phase 1 as built (REL-007): `Lifecycle::Background` makes the device not `host_capable`; a backgrounded host keeps its role while its links work. `SessionInterrupted` is raised when a backgrounded device has no links left.
 
 # 49. Transport frame and payload policy
 

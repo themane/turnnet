@@ -29,6 +29,7 @@ fn duplicate_message_id_is_ignored() {
         w.set_default_faults(Faults {
             drop_per_mille: 0,
             duplicate_per_mille: 1000,
+            ..Default::default()
         });
         let mut ids = Vec::new();
         for &n in &nodes[1..] {

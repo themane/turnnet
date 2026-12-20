@@ -4,7 +4,7 @@
 //! with one host and no conflict, and an in-flight action commits at most once.
 //!
 //! The kept test runs a few seeds, including 53002, which found a busy loop
-//! (a redial due while a dial was in flight). The 32-seed sweep is `--ignored`
+//! (a redial due while a dial was in flight). The 1 000-run sweep is `--ignored`
 //! (soak, plan §9).
 
 mod common;
@@ -28,10 +28,10 @@ fn fault_chain() {
 }
 
 #[test]
-#[ignore = "soak: 32 seeds x 5 player counts"]
+#[ignore = "soak: 200 seeds x 5 player counts (D17)"]
 fn fault_chain_sweep() {
     for players in [2u32, 3, 4, 5, 8] {
-        for seed in 0..32u64 {
+        for seed in 0..200u64 {
             chain(players, seed);
         }
     }
@@ -45,7 +45,8 @@ fn chain(players: u32, seed: u64) {
             let (mut w, nodes) = session_of(s, players);
             let me = *nodes.last().unwrap();
             w.partition(&[&[me], &without(&nodes, &[me])]);
-            w.run_for(3_000 + seed * 500);
+            // 3 s to 18.5 s: below the 60 s grace period.
+            w.run_for(3_000 + seed % 32 * 500);
             assert!(play(&mut w, nodes[0], &[1]).is_ok());
             w.heal();
             assert!(

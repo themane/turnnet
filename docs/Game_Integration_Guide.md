@@ -11,7 +11,7 @@ audience:
 
 How to build a 2–8 player turn-based multiplayer game on TurnNet.
 
-> **Status: preview.** TurnNet is in Phase 1. Milestones M1 to M7 are implemented: identities, protocol, commit chain, the session core with create, discover, join, member mesh, heartbeats, actions and commits, catch-up sync, leave/remove and invites, hidden-information replication policies, host migration, graceful host transfer, split-brain fencing, reconnect and redial, route rebinding, the recovery blob and lifecycle reports. M8 (the long seed sweep and final docs) and everything after are still **planned**. The session API in this guide follows from [Phase1_Implementation_Plan.md](Phase1_Implementation_Plan.md) §4. Names and signatures may change before release. Code marked *planned* will not compile yet.
+> **Status: preview.** Phase 1 of TurnNet (M1 to M8) is complete: identities, protocol, commit chain, the session core with create, discover, join, member mesh, heartbeats, actions and commits, catch-up sync, leave/remove and invites, hidden-information replication policies, host migration, graceful host transfer, split-brain fencing, reconnect and redial, route rebinding, the recovery blob and lifecycle reports, all tested in the deterministic simulator (including a 1 000-seed randomized fault soak). Real transports (Iroh, Nearby, Wi-Fi Aware) and the mobile SDKs (§6) come in later phases, so today you drive the sans-IO core yourself. The session API in this guide follows [Session_API.md](Session_API.md). Names and signatures may change before release. Code marked *planned* will not compile yet.
 >
 > Sections 1–4 and the checklist (§16) describe how the library works and how to design your game. They don't depend on API details and are safe to follow now.
 
@@ -525,23 +525,57 @@ All timers are policy values and are not part of the wire protocol. Tune them fo
 
 ---
 
-## 12. Testing your game *(scenario builder planned; the simulator works today)*
+## 12. Testing your game
 
-Use `turnnet-sim` to run whole multiplayer sessions in one process, deterministically, with no phones:
+`turnnet-sim` runs whole multiplayer sessions in one process, deterministically, with no phones. One seed drives every random choice, so a failing seed replays exactly.
+
+**What it runs today.** The simulator tests TurnNet itself, with its own fixture games: a counter anyone may add to (`Rules::Counter`), a strict turn-order game, and a hidden-cards game with `PublicPrivatePolicy`. It cannot run your own `GameAdapter`. Test your game's rules with ordinary unit tests of `validate_and_apply` (§3.2, §3.4). A `Scenario` builder is not part of Phase 1 (Plan D19).
 
 ```rust
-let mut sim = Scenario::new(seed)
-    .players(4)
-    .game(|| TicTacToe::default())
-    .build();
-sim.create_and_join_all();
-sim.submit(peer(1), Move::new(0, 0).encode());
-sim.kill_host();                         // host migration
-sim.run_until_stable();
-sim.assert_all_states_equal();
+use turnnet_core::config::{ClientOptions, CreateSessionOptions};
+use turnnet_core::session::{Command, DiscoveryFilter, SessionEvent, SessionState};
+use turnnet_sim::{Faults, SimWorld};
+
+let mut w = SimWorld::new(seed);
+let host = w.add_host(CreateSessionOptions {
+    max_players: 4,
+    app_id: b"com.example.ludo/v1".to_vec(),
+    initial_game_state: b"init".to_vec(),
+    ..Default::default()
+});
+let client = w.add_client(ClientOptions {
+    app_id: b"com.example.ludo/v1".to_vec(),
+    ..Default::default()
+});
+
+// Discover and join.
+w.command(client, Command::StartDiscovery(DiscoveryFilter::default()));
+w.run_until_pred(5_000, |w| {
+    w.node(client).game.events.iter().any(|e| matches!(e, SessionEvent::SessionDiscovered(_)))
+});
+let found = w.node(client).game.events.iter().find_map(|e| match e {
+    SessionEvent::SessionDiscovered(d) => Some(d.clone()),
+    _ => None,
+}).unwrap();
+w.command(client, Command::JoinDiscovered(found));
+w.run_until_pred(10_000, |w| w.node(client).core.state() == SessionState::ConnectedClient);
+
+// A move, with 5% frame loss.
+w.set_default_faults(Faults { drop_per_mille: 50, ..Default::default() });
+w.command(client, Command::SubmitAction { payload: vec![1], action_id: None });
+w.run_for(10_000);
 ```
 
-Today `turnnet-sim` offers `SimWorld` with latency, jitter, per-direction frame loss and duplication (`Faults`), blackholes, partitions, silent splits (`silent_split`/`heal`: links stay up, frames vanish) and node death, plus a record of every delivered message with its decoded body and raw frame. `SimWorld::set_default_policy` selects the replication policy new nodes run, so you can assert that private bytes never reach the wrong device. Host migration works today with `SimWorld::kill`. App restarts work with `SimWorld::save_blob` and `SimWorld::restart_from_blob`, which brings the node back with a new transport identity. The `Scenario` builder above and reordering are planned. Test at least 2, 4 and 8 players. Bugs in your `validate_and_apply` are much easier to find here than on devices.
+`SimWorld` offers:
+
+- latency and jitter (`set_latency`), and per-direction frame faults (`Faults`): loss, duplication and **reordering** (`reorder_per_mille`; outside the link contract, for robustness tests);
+- `partition` (cuts links), `silent_split` (links stay up, frames vanish), `heal`, `blackhole`, `drop_next(from, to, MessageType)`;
+- `kill`, `save_blob` and `restart_from_blob` (comes back with a new transport identity), `Command::SetLifecycle`;
+- `set_default_policy` (replication policy) and `set_default_rules` (fixture game);
+- a record of every delivered message (`delivered`), with its decoded body and raw frame, to check that private bytes never reach the wrong device;
+- an invariant checker that runs after every step and fails the run on any safety violation: counters going backwards, an action committed twice, followers of one host disagreeing, two hosts in one term.
+
+The helpers in `sim/tests/common/mod.rs` (`session_of`, `play`, `wait_new_host`, `one_host`, …) show the usual patterns, and `sim/tests/chaos.rs` runs random fault schedules. Test at 2, 4 and 8 players.
 
 ---
 
@@ -555,9 +589,15 @@ Today `turnnet-sim` offers `SimWorld` with latency, jitter, per-direction frame 
 
 ---
 
-## 14. Using what exists today (M1)
+## 14. Using what exists today
 
-The currently implemented crate, `turnnet-core`, provides the low-level building blocks. They are mostly internal to the upcoming session core:
+Phase 1 ships the sans-IO session core, `turnnet-core`, and the simulator, `turnnet-sim` (not published). There is no real transport yet: Iroh arrives in Phase 2, Nearby and Wi-Fi Aware with the mobile SDKs. Until then:
+
+- design your state and action formats with §3, and unit-test `validate_and_apply`;
+- try the session API (§5) against `turnnet-sim`, which plays the transport (§12);
+- read [state_commit_model.md](state_commit_model.md), [host_migration.md](host_migration.md) and [recovery.md](recovery.md) for what TurnNet guarantees.
+
+The low-level building blocks are public too:
 
 ```rust
 use turnnet_core::ids::{PeerId, SessionId};
@@ -571,8 +611,6 @@ for frame in decoder.feed(&bytes_from_stream)? {
     let envelope = decode_envelope(&frame, &FrameLimits::default())?;
 }
 ```
-
-Game developers should wait for the session API (M3–M4) before integrating. The design guidance in §3 can be applied to your game's state and action formats now.
 
 ---
 

@@ -520,11 +520,12 @@ Default election for a suspected/dead host:
 4. require `host_capable = true`;
 5. require `migration_eligible = true`;
 6. choose the smallest `join_order` among equally eligible reachable candidates;
-7. proposed new host uses `term + 1` and references the exact base commit index/hash;
+7. proposed new host uses `term + 1` and references the exact base commit index/hash, where `term` is the highest term the candidate has seen on any authenticated member link, not only its own (term floor, HM-016);
 8. peers acknowledge the migration barrier;
 9. default casual policy may resume with at least two mutually reachable session members including the new host;
 10. new host publishes `HOST_ANNOUNCE` and resumes commits; its term starts there, before its first commit (HM-015);
-11. after the first term, a host re-announces to members that show an older term, recover from `Degraded`, or have not confirmed they follow it (HM-014), so a returning old host or a healed split follows or fences.
+11. after the first term, a host re-announces to members that show an older term, recover from `Degraded`, or have not confirmed they follow it (HM-014), so a returning old host or a healed split follows or fences;
+12. a fenced device repeats its conflict notice every heartbeat interval (HM-017), and a host fences when a member asks to sync from a head that is not on its chain (HM-018).
 
 Stale action context (default reject) means the head's state version differs from `expected_state_version`, or was produced in a term above `expected_term`; membership commits and host changes alone do not make a move stale (ACT-007).
 
@@ -791,7 +792,7 @@ If the QUIC connection actually fails:
 
 Mobile suspension is platform-dependent. If the OS prevents reliable networking, surface `SessionInterrupted`. Do not promise background continuity after indefinite suspension/force-kill.
 
-As built in Phase 1 (REL-005): wrappers report `Lifecycle::Foreground`/`Background`. In the background a device is not `host_capable`; a host keeps its role while its links work. `SessionInterrupted` is raised when a backgrounded device has no links left; returning to the foreground redials at once.
+As built in Phase 1 (REL-007): wrappers report `Lifecycle::Foreground`/`Background`. In the background a device is not `host_capable`; a host keeps its role while its links work. `SessionInterrupted` is raised when a backgrounded device has no links left; returning to the foreground redials at once.
 
 ## 27. Payload/framing policy
 

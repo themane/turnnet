@@ -485,7 +485,8 @@ impl SessionCore {
         {
             return self.cannot_reconstruct(cx);
         }
-        let Some(new_term) = s.term.next() else {
+        // D21: above every term a member has been heard in, not just ours.
+        let Some(new_term) = s.term.max(s.term_floor).next() else {
             return;
         };
         let base = Base::at(new_term, me, head);

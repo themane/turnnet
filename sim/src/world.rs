@@ -50,11 +50,19 @@ pub struct Faults {
     pub drop_per_mille: u32,
     /// Frames delivered twice, back to back.
     pub duplicate_per_mille: u32,
+    /// Frames held back by an extra 1..=`REORDER_MAX_MS` and delivered out of
+    /// order: later frames on the same link may overtake them (M8 D20). This
+    /// breaks the `PeerLink` in-order contract on purpose. A held frame that
+    /// arrives after its link went down vanishes.
+    pub reorder_per_mille: u32,
 }
+
+/// Longest extra delay of a reordered frame.
+pub const REORDER_MAX_MS: u64 = 400;
 
 impl Faults {
     pub const fn is_none(&self) -> bool {
-        self.drop_per_mille == 0 && self.duplicate_per_mille == 0
+        self.drop_per_mille == 0 && self.duplicate_per_mille == 0 && self.reorder_per_mille == 0
     }
 }
 
@@ -126,6 +134,7 @@ pub struct SimWorld {
     default_policy: SimPolicy,
     frames_dropped: u64,
     frames_duplicated: u64,
+    frames_reordered: u64,
     /// Envelopes each node received, in delivery order.
     delivered: BTreeMap<NodeId, Vec<Delivered>>,
     base_latency_ms: u64,
@@ -185,6 +194,7 @@ impl SimWorld {
             default_policy: SimPolicy::default(),
             frames_dropped: 0,
             frames_duplicated: 0,
+            frames_reordered: 0,
             delivered: BTreeMap::new(),
             base_latency_ms: 20,
             jitter_ms: 10,
@@ -430,6 +440,10 @@ impl SimWorld {
                 self.group.insert(*n, i as u32 + 1);
             }
         }
+        if !self.sides.is_empty() {
+            let old = std::mem::take(&mut self.sides);
+            self.invariants.earlier.push(old);
+        }
         self.sides = self.group.clone();
         self.invariants.sides = self.sides.clone();
     }
@@ -451,6 +465,7 @@ impl SimWorld {
     pub fn forget_split(&mut self) {
         self.sides.clear();
         self.invariants.sides.clear();
+        self.invariants.earlier.clear();
     }
 
     /// Silently drops frames from `from` to `to` (one direction). Links stay up.
@@ -480,6 +495,11 @@ impl SimWorld {
     /// Frames dropped and duplicated by faults so far.
     pub fn fault_counts(&self) -> (u64, u64) {
         (self.frames_dropped, self.frames_duplicated)
+    }
+
+    /// Frames delivered out of order by `Faults::reorder_per_mille` so far.
+    pub fn frames_reordered(&self) -> u64 {
+        self.frames_reordered
     }
 
     /// Every envelope `node` received so far, duplicates included.
@@ -563,7 +583,7 @@ impl SimWorld {
             Ev::Deliver { node, input } => self.deliver(node, input),
             Ev::Wake { node } => self.wake(node),
         }
-        if let Err(e) = invariants::check(&mut self.nodes, &self.invariants) {
+        if let Err(e) = invariants::check(&mut self.nodes, &mut self.invariants, self.now) {
             panic!(
                 "invariant violated at {} (seed {}): {e}",
                 self.now, self.seed
@@ -865,14 +885,19 @@ impl SimWorld {
             1
         };
         for _ in 0..copies {
-            self.schedule_on_link(
-                rn,
-                rl,
-                Input::Frame {
-                    link: rl,
-                    bytes: frame.clone(),
-                },
-            );
+            let input = Input::Frame {
+                link: rl,
+                bytes: frame.clone(),
+            };
+            if rn != RAW && self.roll(faults.reorder_per_mille) {
+                // Not recorded in `last_delivery`: later frames may overtake it.
+                self.frames_reordered += 1;
+                let extra = 1 + self.rng.next_u64() % REORDER_MAX_MS;
+                let at = self.now.saturating_add(self.latency() + extra);
+                self.schedule(at, Ev::Deliver { node: rn, input });
+            } else {
+                self.schedule_on_link(rn, rl, input);
+            }
         }
     }
 

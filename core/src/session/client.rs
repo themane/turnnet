@@ -453,6 +453,7 @@ impl SessionCore {
             auth_state: None,
             host,
             term: head.term,
+            term_floor: head.term,
             term_base: None,
             joinable: a.joinable,
             chain,

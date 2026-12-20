@@ -4,7 +4,7 @@ use super::core::{Cx, SessionCore};
 use super::dedupe::Dedupe;
 use super::events::Diagnostic;
 use super::types::{CloseReason, ConnectId, ConnectPurpose, LinkId, Millis};
-use crate::ids::{MessageId, PeerId};
+use crate::ids::{MessageId, PeerId, Term};
 use crate::protocol::{EnvelopeError, FrameDecoder, decode_envelope, pb, pb::envelope::Body};
 use crate::routes::{RouteDescriptor, TransportIdentity, TransportKind};
 
@@ -253,6 +253,14 @@ impl SessionCore {
                 | Body::HostTransfer(_)
                 | Body::AuthorityConflict(_)
         );
+        // Remember the highest term any member speaks in (D21), whatever
+        // the message, before the term gate drops it.
+        if bound.is_some()
+            && let Some(s) = self.session.as_mut()
+            && env.term > s.term_floor.get()
+        {
+            s.term_floor = Term::new(env.term);
+        }
         if let Some(peer) = bound
             && !authority_msg
             && let Some(s) = &self.session
