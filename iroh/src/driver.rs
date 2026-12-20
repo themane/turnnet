@@ -13,10 +13,12 @@ use iroh::endpoint::Connection;
 use tokio::sync::{mpsc, watch};
 use turnnet_core::game::GameAdapter;
 use turnnet_core::session::{
-    ConnectRequest, Input, LinkDownReason, LinkId, Millis, Output, SessionCore, SessionState,
+    ConnectId, ConnectPurpose, ConnectRequest, Input, LinkDownReason, LinkId, Millis, Output,
+    SessionCore, SessionState,
 };
 
 use crate::conn::{LinkEvent, LinkLimits, LinkWriter, accept_control, open_control, start_link};
+use crate::discovery::{LanDiscovery, LanEvent};
 use crate::handle::{PathKind, PeerPath, Request, RuntimeDiagnostic, SessionHandle, Snapshot};
 use crate::route::IrohRoute;
 use crate::runtime::{Inner, close_code};
@@ -73,6 +75,10 @@ pub(crate) struct Driver {
     out_diagnostics: Vec<RuntimeDiagnostic>,
     /// The last path seen per linked member, to report changes.
     last_paths: BTreeMap<PeerId, PathKind>,
+    /// mDNS publishing and scanning (plan P-5).
+    lan: LanDiscovery,
+    /// Probe dials still in progress, to tell discovery how they ended.
+    probe_connects: std::collections::BTreeSet<ConnectId>,
 }
 
 impl Driver {
@@ -92,6 +98,7 @@ impl Driver {
         let (route_tx, route_rx) = mpsc::channel(4);
         tokio::spawn(watch_local_route(inner.clone(), route_tx));
         let last_head = core.info().map(|i| i.commit_index.get());
+        let lan = LanDiscovery::new(inner.lan.clone(), inner.endpoint.id());
         let driver = Self {
             inner,
             core,
@@ -111,6 +118,8 @@ impl Driver {
             out_events: Vec::new(),
             out_diagnostics: Vec::new(),
             last_paths: BTreeMap::new(),
+            lan,
+            probe_connects: Default::default(),
         };
         tokio::spawn(driver.run(initial, req_rx, route_rx));
         SessionHandle {
@@ -135,6 +144,7 @@ impl Driver {
                 break true;
             }
             let deadline = self.core.next_deadline().map(|m| self.clock.instant_at(m));
+            let refresh = self.lan.next_refresh();
             let inner = self.inner.clone();
             tokio::select! {
                 req = requests.recv() => match req {
@@ -146,7 +156,16 @@ impl Driver {
                 },
                 Some(ev) = self.link_rx.recv() => self.on_link_event(ev),
                 // The core ignores a route equal to its current one.
-                Some(route) = routes.recv() => self.input(Input::LocalRouteChanged(route)),
+                Some(route) = routes.recv() => {
+                    self.lan.local_route_changed(&route, &mut self.out_diagnostics);
+                    self.input(Input::LocalRouteChanged(route));
+                }
+                ev = self.lan.next_event() => self.on_lan_event(ev),
+                () = sleep_until(refresh), if refresh.is_some() => {
+                    let inputs = self.lan.on_refresh(Instant::now(), &mut self.out_diagnostics);
+                    self.queued.extend(inputs);
+                    self.drain();
+                }
                 conn = async { inner.incoming.lock().await.recv().await } => match conn {
                     Some(c) => self.on_incoming(c),
                     // The runtime shut down.
@@ -249,8 +268,13 @@ impl Driver {
                         self.closing.push(t);
                     }
                 }
-                // Local LAN discovery arrives in M14 (plan P-5).
-                Output::Advertise(_) | Output::Discover(_) => {}
+                Output::Advertise(ad) => self.lan.advertise(ad.as_ref(), &mut self.out_diagnostics),
+                Output::Discover(f) => {
+                    self.lan.discover(f.is_some(), &mut self.out_diagnostics);
+                    if f.is_none() {
+                        self.probe_connects.clear();
+                    }
+                }
                 Output::Event(e) => self.out_events.push(e),
                 Output::Diagnostic(d) => self.out_diagnostics.push(RuntimeDiagnostic::Core(d)),
             }
@@ -271,6 +295,9 @@ impl Driver {
     }
 
     fn connect(&mut self, req: ConnectRequest) {
+        if req.purpose == ConnectPurpose::Probe {
+            self.probe_connects.insert(req.id);
+        }
         let link = self.alloc_link();
         let inner = self.inner.clone();
         let tx = self.link_tx.clone();
@@ -319,6 +346,9 @@ impl Driver {
                 inbound,
                 writer,
             } => {
+                if connect.is_some_and(|c| self.probe_connects.remove(&c)) {
+                    self.lan.probe_result(None);
+                }
                 self.links.insert(link, writer);
                 self.input(Input::LinkUp {
                     link,
@@ -332,6 +362,9 @@ impl Driver {
                 purpose,
                 error,
             } => {
+                if self.probe_connects.remove(&connect) {
+                    self.lan.probe_result(Some(error));
+                }
                 self.out_diagnostics
                     .push(RuntimeDiagnostic::DialFailed { purpose, error });
                 self.input(Input::ConnectFailed { connect });
@@ -367,6 +400,14 @@ impl Driver {
                     self.input(Input::LinkDown { link, reason });
                 }
             }
+        }
+    }
+
+    fn on_lan_event(&mut self, ev: LanEvent) {
+        let inputs = self.lan.on_event(ev, Instant::now());
+        if !inputs.is_empty() {
+            self.queued.extend(inputs);
+            self.drain();
         }
     }
 

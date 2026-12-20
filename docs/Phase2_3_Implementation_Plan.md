@@ -71,6 +71,15 @@ These change the public API or the wire protocol, so PROC-001 applies. Each is t
 | P-5 | **mDNS publishing.** Only a runtime that is hosting and advertising publishes itself on mDNS, with a TurnNet tag in Iroh's mDNS user data (`turnnet/2`, no session data). Clients probe only tagged endpoints, then use the existing `SESSION_PROBE`/`SESSION_ADVERTISEMENT` exchange. | Keeps probes bounded on a busy Wi-Fi and keeps every secret out of mDNS (INV-006). Alternative: put the advertisement in mDNS itself. Rejected: LAN-004 says session data comes from the TurnNet probe, and mDNS records are public. | M14 |
 | P-6 | **Docker tests outside `cargo test`.** A test peer binary, `turnnet-peer` (dev/test only), plays a scripted game and prints one line per event. `docker/` scenario scripts run it in 2, 4 and 8 containers with faults and check that all peers end with the same state hash. They run before a milestone is reported done, like the soak (TEST-007), not in `cargo test` and not in CI. | Docker needs the daemon and takes minutes; `cargo test` stays fast and runs anywhere. | M10 |
 
+### M14 questions (answered by the owner 2026-12-20, all as recommended)
+
+| ID | Question | Answer | Recorded as |
+|---|---|---|---|
+| M14-A | How is a TurnNet endpoint tagged on mDNS? | Its own DNS-SD service name `turnnet-v2`, instead of P-5's `turnnet/2` user-data tag. | LAN-007 |
+| M14-B | Add `discover()` / `join_discovered()` to the runtime? | No. Use `idle_session()` and the existing discovery commands and events. | API-002 |
+| M14-C | Register mDNS as Iroh's address resolver for dials? | No. Discovery only; dials use routes. | LAN-008 |
+| M14-D | Add `futures-core` as a direct dependency? | Yes, to read the mDNS event stream (already in the lock file). | DEP-M14 |
+
 ### Derived choices (internal, no question needed)
 
 | ID | Choice |
@@ -205,7 +214,7 @@ Not tested in Phases 2–3: phones, real Wi-Fi routers, multicast-blocking route
 | M11 ✅ | Full mesh over Iroh, route book, `LocalRouteChanged` (P-3), host death and reconnect over Iroh | sim tests for P-3; in-process and Docker host kill → migration, kill + restart → reconnect, partition + heal, at 2, 4, 8 |
 | M12 ✅ | State transfer streams (P-4): core and sim first, then Iroh streams | sim suite of §6 at 2, 4, 8 over seeds; in-process 1 MiB and 16 MiB; Docker large state under a bandwidth limit with no false host suspicion |
 | M13 ✅ | Diagnostics and path events (step 22): path type, connection-loss reasons, redaction; Phase 2 docs sync and "as built" | diagnostics tests incl. redaction; full Docker suite; **Phase 2 done** |
-| M14 | mDNS address lookup (P-5), session probe over Iroh, `discover()`/`join_discovered()` | Docker discovery and join at 2, 4, 8; two hosts on one LAN both found; non-TurnNet endpoints ignored; probe timeouts reported as LAN diagnostics (LAN-005) |
+| M14 ✅ | mDNS address lookup (P-5), session probe over Iroh, `discover()`/`join_discovered()` | Docker discovery and join at 2, 4, 8; two hosts on one LAN both found; non-TurnNet endpoints ignored; probe timeouts reported as LAN diagnostics (LAN-005) |
 | M15 | Offline LAN acceptance (steps 25–26): `--internal` network, relay disabled, discovery + play + migration + reconnect; Docker fault soak; docs sync and "as built" | Spec §65 "Local LAN" items that do not need phones; **Phase 3 done**; then write the Android plan |
 
 Work on one branch per milestone; commit only when asked (CLAUDE.md §5).
@@ -227,7 +236,7 @@ Built on branch `m9-iroh-endpoint` (2026-12-20).
 
 ## 9. Risks
 
-- **mDNS in Docker.** Docker bridge networks normally pass multicast between containers, but this is checked first in M14; the fallback is a macvlan network in the harness. mDNS on loopback is not reliable, so discovery is tested only in Docker.
+- **mDNS in Docker.** Docker bridge networks normally pass multicast between containers, but this is checked first in M14; the fallback is a macvlan network in the harness. mDNS on loopback is not reliable, so discovery is tested only in Docker. *(M14: the bridge passes multicast; no macvlan needed. An `--internal` network needs a multicast route, see "M14 as built".)*
 - **Iroh 1.x API drift.** 1.7 differs from the 1.1 references in Spec §70; the spec's concepts (Endpoint, EndpointAddr, ALPN, relay mode, address lookup) are still there. M9 updates the references.
 - **Real sockets in `cargo test`.** In-process Iroh tests use loopback and random ports; they are kept short and seeded so failures can be rerun. Timing-sensitive checks belong in the simulator, not here.
 - **Held frames during a state transfer** (P-4) delay actions behind a large state. Intended: order matters more than speed for turn-based games.
@@ -341,3 +350,50 @@ Phase 2 (Spec §64 steps 16–22) is complete: M9 endpoint, M10 driver, M11 mesh
 - Android and iOS lifecycle;
 - resource use at 8 peers on devices.
 
+### M14 as built: deviations from this plan
+
+Built on branch `m14-discovery` (2026-12-20). The owner's answers M14-A to M14-D are in §2 and Decisions §30 (LAN-007, API-002, LAN-008, DEP-M14).
+
+- **What exists:**
+  - `iroh/src/discovery.rs`:
+    - Hosts publish on mDNS under the service `turnnet-v2` while the core says `Advertise(Some)`, and stop on `None`, at the session end or when the process stops.
+    - The record follows the host's address changes.
+    - Clients scan the same service and turn each record into `EndpointFound`, with the usual route rules (D-11). An expired record becomes `EndpointLost`.
+    - Known endpoints are reported again every 3 s, and at most 32 are followed.
+  - The driver executes `Output::Advertise` and `Output::Discover`.
+  - Two new runtime diagnostics: `MdnsUnavailable { advertising }` and `LanIsolationSuspected { endpoints_seen, probes_timed_out }`.
+  - `protocol.md` §5.6 documents what is published and how probes work.
+  - `turnnet-peer` gained the roles `discover`, `scan` and `decoy`, and the flags `--app`, `--name` and `--pick`.
+  - New Docker suite: `docker/discover.sh`.
+- **Core change (derived, D-15):** at most one probe per endpoint (same transport identity) at a time; repeated `EndpointFound` reports are ignored while one is in flight. Without it, every mDNS refresh opened another QUIC connection. No wire change. The simulator's negative control fails without it.
+- **No new runtime methods** (API-002): discovery uses `idle_session()` plus the existing commands, so `discover()` and `join_discovered()` from the P-1 sketch do not exist.
+- **Loopback is never published (derived, D-16).** The real mDNS publisher leaves out loopback addresses and publishes nothing if only loopback is left. Otherwise every in-process test that hosts a session (bound to 127.0.0.1) would announce itself on the developer's real network, with addresses useless to anyone else.
+- **What counts as LAN isolation (derived, D-17):** only probe dials that time out with no answer at all, while endpoints are seen, for 10 s. A refusal, a failed handshake or a link that comes up shows that packets get through. Nothing seen at all (an empty LAN, or mDNS blocked) is not reported as isolation, since it cannot be told apart from an empty network.
+- **Found in Docker: mDNS needs a route for multicast.** On an `--internal` network, a container has no default route, so the kernel cannot join 224.0.0.251 and nothing is found, with no error. The harness now adds `224.0.0.0/4 dev eth0` on internal networks (`tn_mroute`), which stands in for the gateway a real Wi-Fi router hands out. **Known limit:** a device on a network with no default route and no multicast route finds nothing and gets no diagnostic. On phones on Wi-Fi this should not happen; it is checked on devices in the Android plan.
+- **Dependencies:** `iroh-mdns-address-lookup` 0.6.1 and `futures-core` 0.3, as approved. The mDNS crate brings in 10 crates new to `Cargo.lock`: `swarm-discovery`, `hickory-proto` (DNS packets), `acto`, `parking_lot`, `parking_lot_core`, `lock_api`, `scopeguard`, `smol_str`, `critical-section` and `redox_syscall`. `turnnet-peer` (test only) also uses `iroh` and the mDNS crate directly, for its decoy.
+- **Tests:**
+  - Simulator (`sim/tests/discovery.rs`):
+    - one probe per endpoint at a time;
+    - a refresh shows a changed player count (2, 4, 8);
+    - 2, 4 and 8 hosts on one network all found, with the app filter;
+    - a lost probe or advertisement recovered by the next refresh (2, 4, 8);
+    - after host migration a late joiner finds and joins the new host (3, 4, 8: migration needs two survivors, HM-011);
+    - an ended session reported lost (2, 4, 8).
+  - Unit (`iroh/src/discovery/tests.rs`, no network): canonical routes, self and mismatched records, undialable addresses, the 32-endpoint cap, the refresh, when isolation is and is not suspected, and publishing for as long as advertising lasts.
+  - In-process over real QUIC, with an in-memory mDNS:
+    - discover, join and play at 2, 4 and 8;
+    - two hosts plus a third of another app, with the filter;
+    - endpoints that are not TurnNet hosts (other ALPN, an idle runtime, a client, a record lying about its id) are ignored;
+    - probes that never get an answer give `LanIsolationSuspected`;
+    - blocked mDNS finds nothing and reports no isolation;
+    - the record follows the session end and the host migration (3, 4, 8).
+  - Docker (`docker/discover.sh`, real mDNS): `join` at 2, 4 and 8 (clean and with netem), `two`, `decoys` at 2, 4 and 6, `migrate` at 4 and 8 containers, `isolation`, and the negative `control`.
+- **Checks run (2026-12-20):**
+  - `cargo fmt --check` and clippy with `-D warnings`;
+  - `cargo test --workspace` (328 passed) and with `unredacted-debug` (325; redaction tests are compiled out);
+  - the release soak (6 sweeps);
+  - `iroh/offline-test.sh` (77 tests, no network);
+  - the `turnnet-iroh` tests three times in a row;
+  - one Docker run of `docker/play.sh`, all of `docker/faults.sh` (with the new multicast route in the harness) and all of `docker/discover.sh`, back to back: 89 checks, all passed, none failed. Each discovery scenario had also passed on its own before that.
+- **Not tested:** real Wi-Fi routers and access points that isolate clients (imitated by dropping one UDP port), IPv6-only networks, phones. `MdnsUnavailable` is covered only by code review: no test machine refused the mDNS socket.
+- **Not done in M14, as planned:** the offline LAN acceptance run and the fault soak (M15).

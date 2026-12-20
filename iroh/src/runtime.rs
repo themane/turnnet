@@ -2,7 +2,8 @@
 //! at most one active session on it (plan P-1).
 //!
 //! In `LOCAL_LAN` the endpoint has relays disabled and no address lookup, so it
-//! never needs or contacts the Internet (LAN-002).
+//! never needs or contacts the Internet (LAN-002). mDNS discovery runs beside
+//! the endpoint, not as its address lookup (LAN-008, `discovery.rs`).
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -19,6 +20,7 @@ use turnnet_core::routes::RouteDescriptor;
 use turnnet_core::session::{Command, Env, Input, SessionCore};
 use turnnet_core::visibility::StateReplicationPolicy;
 
+use crate::discovery::Lan;
 use crate::driver::{Clock, Driver};
 use crate::handle::SessionHandle;
 use crate::route::{IrohRoute, RouteError};
@@ -181,6 +183,8 @@ pub(crate) struct Inner {
     pub(crate) endpoint: Endpoint,
     pub(crate) config: RuntimeConfig,
     pub(crate) incoming: Mutex<mpsc::Receiver<Connection>>,
+    /// Where Local LAN discovery comes from (mDNS; an in-memory LAN in tests).
+    pub(crate) lan: Lan,
     /// Whether a session holds this runtime (one at a time).
     active: AtomicBool,
 }
@@ -228,6 +232,13 @@ impl TurnNetRuntime {
     /// Binds the endpoint and starts accepting `turnnet/2` connections.
     /// Returns without waiting for any Internet readiness (Decisions IROH-011).
     pub async fn start(config: RuntimeConfig) -> Result<Self, StartError> {
+        Self::start_with_lan(config, Lan::Mdns).await
+    }
+
+    pub(crate) async fn start_with_lan(
+        config: RuntimeConfig,
+        lan: Lan,
+    ) -> Result<Self, StartError> {
         let Profile::LocalLan = config.profile;
         // `Minimal`: only the crypto provider; no relays, no address lookup.
         let mut builder = Endpoint::builder(presets::Minimal)
@@ -249,6 +260,7 @@ impl TurnNetRuntime {
             endpoint,
             config,
             incoming: Mutex::new(rx),
+            lan,
             active: AtomicBool::new(false),
         });
         let accept_task = tokio::spawn(accept_loop(inner.clone(), tx));

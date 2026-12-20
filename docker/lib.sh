@@ -56,7 +56,17 @@ tn_up() {
     docker run -d --name "$(tn_name "$i")" --hostname "$(tn_name "$i")" \
       --network "$TN_NET" --ip "$(tn_ip "$i")" --cap-add NET_ADMIN \
       --label "$TN_LABEL" "$TN_IMAGE" >/dev/null
+    tn_mroute "$i"
   done
+}
+
+# An --internal network has no default route, so the kernel does not know
+# where multicast goes and mDNS cannot join 224.0.0.251. A real Wi-Fi router
+# gives a gateway even with its uplink unplugged; this route stands in for
+# it (multicast only: the Internet stays unreachable). Found in M14.
+tn_mroute() {
+  [[ ${TN_INTERNAL:-0} == 1 ]] || return 0
+  tn_exec "$1" ip route replace 224.0.0.0/4 dev eth0
 }
 
 # Remove every harness container and network. Safe to call twice.
@@ -115,7 +125,16 @@ tn_heal() {
 
 # Process death and restart of peer i.
 tn_kill() { docker kill "$(tn_name "$1")" >/dev/null; }
-tn_restart() { docker start "$(tn_name "$1")" >/dev/null; }
+tn_restart() { docker start "$(tn_name "$1")" >/dev/null; tn_mroute "$1"; }
+
+# Drop peer i's outgoing UDP to port $2 (e.g. 7000, TurnNet's QUIC in the
+# scenarios; 5353, mDNS), leaving everything else through. Like a Wi-Fi that
+# isolates its clients but forwards multicast, or the other way round.
+tn_drop_udp_port() {
+  tn_exec "$1" tc qdisc replace dev eth0 root handle 1: prio
+  tn_exec "$1" tc filter add dev eth0 parent 1: protocol ip prio 1 u32 \
+    match ip protocol 17 0xff match ip dport "$2" 0xffff action drop
+}
 
 # True if peer i reaches peer j within one second.
 tn_reach() { tn_exec "$1" ping -c1 -W1 "$(tn_ip "$2")" >/dev/null 2>&1; }
