@@ -7,8 +7,16 @@ turn-based games (2–8 players) on Android and iOS.
 
 ## Status
 
-Phase 1 ("semantics first"): Rust session core, protocol, and deterministic
-simulation. See [docs/Phase1_Implementation_Plan.md](docs/Phase1_Implementation_Plan.md).
+- **Phase 1 ✅** ("semantics first"): Rust session core, protocol, and deterministic
+  simulation. See [docs/Phase1_Implementation_Plan.md](docs/Phase1_Implementation_Plan.md).
+- **Phase 2 ✅** (Iroh core transport, M9–M13): `turnnet-iroh` runs sessions over Iroh
+  QUIC on a local network with no Internet and no relay. It covers join by invite, the full
+  mesh, host migration, restart from the recovery blob, address changes, large states on
+  their own streams, and diagnostics. It is tested in one process and as 2–8 Docker
+  containers with network faults.
+- **Next: Phase 3** (M14–M15): discovery on the local network (mDNS + session probe) and
+  the offline LAN acceptance tests. Then the Android SDK. See
+  [docs/Phase2_3_Implementation_Plan.md](docs/Phase2_3_Implementation_Plan.md).
 
 ## Using TurnNet in your game
 
@@ -21,9 +29,9 @@ recovery — with no backend server.
 design your game state and rules, the session lifecycle, events, hidden
 information, recovery, invites, configuration, testing, and a checklist.
 
-> Phase 1 (M1 to M8) is complete: the session core and simulator are built and tested.
-> There is no real network transport yet. Next: Iroh over the same Wi-Fi, then the
-> Android SDK (Decisions §29).
+> Phases 1 and 2 (M1 to M13) are complete: the session core, the simulator, and the
+> Iroh runtime for the same Wi-Fi/LAN (join by invite). Not yet: discovery without an
+> invite (Phase 3), phones (the Android SDK comes next), Internet play, same room.
 
 ## Building
 

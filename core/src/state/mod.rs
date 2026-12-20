@@ -31,13 +31,45 @@ use crate::ids::Hash32;
 /// The state a peer holds for the head commit, in the shape the policy
 /// delivered it (plan §4.4). Under trusted full replication `public_state` is
 /// the whole authoritative state.
-#[derive(Clone, PartialEq, Eq, Debug)]
+///
+/// `Debug` shows only the lengths of the states, unless `unredacted-debug` is
+/// enabled: raw game state, hidden cards and recovery material stay out of
+/// logs (Spec §53).
+#[derive(Clone, PartialEq, Eq)]
 pub struct StateRepresentation {
     pub kind: RepresentationKind,
     pub public_state: Vec<u8>,
     pub private_state: Option<Vec<u8>>,
     pub recovery_material: Option<Vec<u8>>,
     pub representation_hash: Hash32,
+}
+
+impl std::fmt::Debug for StateRepresentation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut d = f.debug_struct("StateRepresentation");
+        d.field("kind", &self.kind);
+        if cfg!(feature = "unredacted-debug") {
+            d.field("public_state", &self.public_state)
+                .field("private_state", &self.private_state)
+                .field("recovery_material", &self.recovery_material);
+        } else {
+            let len = |v: &Option<Vec<u8>>| v.as_ref().map(Vec::len);
+            d.field(
+                "public_state",
+                &format_args!("<{} bytes>", self.public_state.len()),
+            )
+            .field(
+                "private_state",
+                &format_args!("{:?} bytes", len(&self.private_state)),
+            )
+            .field(
+                "recovery_material",
+                &format_args!("{:?} bytes", len(&self.recovery_material)),
+            );
+        }
+        d.field("representation_hash", &self.representation_hash)
+            .finish()
+    }
 }
 
 impl StateRepresentation {
@@ -79,5 +111,28 @@ impl StateRepresentation {
             self.recovery_material.as_deref(),
         );
         expected.ct_eq(&self.representation_hash)
+    }
+}
+
+#[cfg(test)]
+#[cfg(not(feature = "unredacted-debug"))]
+mod debug_tests {
+    use super::*;
+
+    #[test]
+    fn debug_hides_state_bytes() {
+        let r = StateRepresentation::new(
+            RepresentationKind::PublicPrivate,
+            b"public-board".to_vec(),
+            Some(b"secret-hand".to_vec()),
+            Some(b"recovery-key".to_vec()),
+        );
+        let s = format!("{r:?}");
+        for word in ["public-board", "secret-hand", "recovery-key"] {
+            let bytes = format!("{:?}", word.as_bytes());
+            assert!(!s.contains(&bytes), "{s}");
+        }
+        assert!(s.contains("<12 bytes>"), "{s}");
+        assert!(s.contains("Some(11) bytes"), "{s}");
     }
 }

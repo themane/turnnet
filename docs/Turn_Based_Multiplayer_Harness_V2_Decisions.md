@@ -72,7 +72,7 @@ V2 keeps the V1 session model—authoritative host, deterministic host migration
 
 | ID | Decision | Status |
 |---|---|---|
-| IROH-001 | V2 architecture targets the stable Iroh 1.1.x API family; the implementation lockfile pins exact versions used by a release. | **Required** |
+| IROH-001 | V2 architecture targets the stable Iroh 1.x API family (1.1.x at baseline; **1.7.x from Phase 2, see IROH-012**); the implementation lockfile pins exact versions used by a release. | **Required** |
 | IROH-002 | Use one Iroh `Endpoint` per TurnNet networking runtime/process where practical and multiplex TurnNet peer connections through it. | **Required** |
 | IROH-003 | Use a TurnNet-owned ALPN for protocol selection. V2 major ALPN is conceptually `turnnet/2`. | **Required** |
 | IROH-004 | Use Iroh `EndpointId`/`EndpointAddr` as transport identity/addressing, not as canonical TurnNet `peer_id`. | **Required** |
@@ -420,4 +420,23 @@ Agreed with the project owner after Phase 1 (M1–M8) was merged. These decision
 
 **TEST-010 as built (2026-12-20):** `docker/` holds the harness (`lib.sh`), a placeholder peer image and a smoke test (`smoke.sh`), documented in `docker/README.md`. The smoke test passes at every count from 2 to 8. Deviation: partitions and cut links use blackhole routes inside each container, not `tc netem` (netem shapes one interface and cannot cut one peer pair); netem is used for latency and loss. Partial loss and jitter are not checked exactly, being random.
 
-Still open (to be asked before the work that needs them, per PROC-001): whether TurnNet ships a ready-made driver loop with the transport (a public API addition); whether the simulator should run an app's own `GameAdapter` (revisits Plan D19); when the wire and hash encodings are frozen and how installs with different protocol versions are handled.
+Still open (to be asked before the work that needs them, per PROC-001): ~~whether TurnNet ships a ready-made driver loop with the transport~~ (answered: API-001, §30); whether the simulator should run an app's own `GameAdapter` (revisits Plan D19); when the wire and hash encodings are frozen and how installs with different protocol versions are handled.
+
+## 30. Phase 2 and 3 planning (2026-12-20)
+
+Agreed with the project owner before the Phase 2 code; detail in `Phase2_3_Implementation_Plan.md` §2.
+
+| ID | Decision | Status |
+|---|---|---|
+| IROH-012 | Phase 2 uses **Iroh 1.7.x** (the current stable release), not 1.1.x; amends IROH-001. The workspace `rust-version` rises from 1.85 to 1.91, which Iroh 1.7 needs. `iroh-mdns-address-lookup` 0.6.x is the mDNS crate (works with Iroh 1.x). Chosen over staying on 1.1.x, which would need an upgrade before shipping. [Q1] | **Required** |
+| API-001 | **TurnNet ships the driver loop** as a public async runtime crate (`turnnet-iroh`): it owns the Iroh endpoint, runs `SessionCore`, its timers and the game adapter, and gives the app a session handle with commands and an event stream. Games and the Android wrapper never write the loop. Chosen over shipping only an Iroh `PeerLink`. Resolves the §29 open item. [Q2] | **Required** |
+| STREAM-001 | **State transfer streams are built in Phase 2** (Spec §12.2, step 21): a large state goes on its own QUIC stream announced by `STATE_TRANSFER_BEGIN`; small states stay inline on the control stream. Chosen over deferring them to Phase 7. The exact design is proposal P-4 of the Phase 2–3 plan, which needs owner approval before M12. [Q3] | **Required** |
+| ROAD-003 | **One plan covers Phases 2 and 3** (Iroh transport and Local LAN), ending with desktop processes that discover each other and play on a LAN with no Internet, tested in-process and in Docker. Android (Phase 5 for `LOCAL_LAN`, ROAD-001) gets the next plan. [Q4] | **Required** |
+| PLAN-P2-001 | The owner approved the Phase 2–3 plan's proposals **P-1 to P-6** as written (runtime API with one session per runtime; `IrohAddress` route encoding in `turnnet.proto`; `Input::LocalRouteChanged`; state streams in the core with `Output::SendStream`/`Input::StreamFrame` and `state_transfer_timeout`; only advertising hosts publish on mDNS with a `turnnet/2` tag; Docker scenarios run before a milestone is reported done, outside `cargo test`). | **Required** |
+
+Derived during M11 without a question, then accepted by the owner on 2026-12-20 (see the Phase 2–3 Plan's "M11 as built"):
+
+| ID | Decision | Status |
+|---|---|---|
+| REC-012 | After its own route changes (P-3), a device dials every member it has no link to, whatever the join order, until a new link to that member is authenticated, and sends its own `PEER_ROUTE_UPDATE` once on that first new link. The host passes a member's own route update on to the other members, and rebinds a member's route on `RECONNECT_HELLO` when the address differs, not only when the transport identity does. A device's own route generation counts up from the `assigned_route_generation` of its host's last `RECONNECT_ACCEPT`. Refines REC-009 to REC-011; no wire change. Found by the simulator: without these, a member that missed the update (it had no link at the time, or the update was lost with a breaking link) kept the old address and, being the newer of the pair, could never reach the mover again. | **Required** |
+

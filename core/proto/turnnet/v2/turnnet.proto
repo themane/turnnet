@@ -122,11 +122,27 @@ enum ErrorCode {
 // ---------------------------------------------------------------------------
 
 // Transport-neutral dialing information. `address_data` is opaque to the core
-// and interpreted by the transport (e.g. a serialized Iroh EndpointAddr).
+// and interpreted by the transport (for Iroh: an encoded `IrohAddress`).
 message RouteDescriptor {
   TransportKind transport_kind = 1;
   bytes transport_identity = 2;
   bytes address_data = 3;
+}
+
+// `RouteDescriptor.address_data` for TRANSPORT_KIND_IROH (Phase 2, P-2).
+// `RouteDescriptor.transport_identity` holds the 32-byte Iroh EndpointId.
+// Canonical form (protocol.md §5): `direct_addrs` sorted and unique, at most 16.
+message IrohAddress {
+  repeated SocketAddress direct_addrs = 1;
+  // Relay URL for Internet mode (Phase 4). Unset in LOCAL_LAN.
+  optional string relay_url = 2;
+}
+
+message SocketAddress {
+  // 4 bytes (IPv4) or 16 bytes (IPv6), network order.
+  bytes ip = 1;
+  // 1..=65535.
+  uint32 port = 2;
 }
 
 message PeerRoute {

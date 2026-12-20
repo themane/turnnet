@@ -1111,6 +1111,10 @@ Implement V2 in this order:
 
 **Order after step 9 (amended 2026-12-20, Decisions ROAD-001, ROAD-002, TEST-010):** a Docker multi-process harness first; then steps 10–12; then step 15 and step 16 for Android and Local LAN only (real-device tests on Android phones); then steps 13–14; then iOS and the Internet device matrix (rest of 15–16); then 17–19. The first game targets Android phones on the same Wi-Fi.
 
+**Phase 2 is done (M9–M13, 2026-12-20).** `turnnet-iroh` (runtime, driver, links, state streams, diagnostics) and `turnnet-peer` (Docker test peer) exist. The as-built notes are in the Phase 2–3 Plan. Next: M14 (mDNS discovery). REC-012 (route changes) is in Decisions §30.
+
+**Phases 2 and 3 (planned 2026-12-20, Decisions §30):** one plan, `docs/Phase2_3_Implementation_Plan.md` (milestones M9–M15). Use Iroh 1.7.x (IROH-012, MSRV 1.91). TurnNet ships the driver loop in the `turnnet-iroh` runtime crate (API-001). State transfer streams are built in Phase 2 (STREAM-001). Proposals P-1 to P-6 in that plan change the API or wire and need owner approval before their milestone.
+
 Do not implement WebRTC/TCP fallback unless a future explicit decision changes V2.
 
 ## 37. V2 acceptance criteria

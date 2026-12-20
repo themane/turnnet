@@ -109,13 +109,12 @@ impl SessionCore {
     }
 
     fn host_accept(&mut self, cx: &mut Cx<'_>, link: LinkId, peer: PeerId, h: &pb::ReconnectHello) {
-        // Route rebinding: same peer_id, new transport (REC-004).
+        // Route rebinding: same peer_id, new transport (REC-004), or the same
+        // transport at a new address that its own update could not announce
+        // because it had no links when it moved (P-3).
         let mut generation = self.route_gen.get(&peer).copied().unwrap_or(0);
         if let Some(route) = self.hello_route(link, h) {
-            let moved = self
-                .routes
-                .get(&peer)
-                .is_some_and(|r| r.transport_identity != route.transport_identity);
+            let moved = self.routes.get(&peer).is_some_and(|r| *r != route);
             if moved {
                 generation += 1;
                 self.route_gen.insert(peer, generation);
@@ -130,7 +129,7 @@ impl SessionCore {
         let Some(s) = &self.session else { return };
         let mut routes = vec![pb::PeerRoute {
             peer_id: s.host.as_bytes().to_vec(),
-            route_generation: 0,
+            route_generation: self.route_gen.get(&s.host).copied().unwrap_or(0),
             route: Some(self.env.local_route.to_pb()),
             updated_at_ms: self.now.0,
         }];
@@ -323,6 +322,14 @@ impl SessionCore {
         if let Some(route) = self.links.get(&link).and_then(|l| l.route.clone()) {
             self.learn_route(peer, route, None);
         }
+        // The host may have rebound our route (REC-004); later updates of our
+        // own route must count up from its generation.
+        if a.current_host_peer_id == peer.as_bytes()
+            && let Some(me) = self.my_peer_id()
+        {
+            let g = self.route_gen.entry(me).or_insert(0);
+            *g = (*g).max(a.assigned_route_generation);
+        }
         self.bind_link(cx, link, peer);
     }
 
@@ -457,7 +464,14 @@ impl SessionCore {
         if !active || Some(peer) == self.my_peer_id() {
             return;
         }
-        if self.learn_route(peer, route, Some(pr.route_generation)) && pr.route_generation > 0 {
+        if self.learn_route(peer, route.clone(), Some(pr.route_generation))
+            && pr.route_generation > 0
+        {
+            // A member reporting its own new route: the host passes it on, so
+            // members not linked to it right now learn it too (P-3).
+            if sender == peer && self.is_host() {
+                self.broadcast_route(cx, peer, &route, pr.route_generation);
+            }
             cx.event(SessionEvent::PeerRouteChanged {
                 peer_id: peer,
                 route_generation: pr.route_generation,
@@ -469,10 +483,86 @@ impl SessionCore {
         }
     }
 
+    /// `Input::LocalRouteChanged` (plan P-3, Spec §10.2).
+    pub(super) fn on_local_route_changed(&mut self, cx: &mut Cx<'_>, route: RouteDescriptor) {
+        if route == self.env.local_route {
+            return;
+        }
+        self.env.local_route = route.clone();
+        let Some(me) = self.my_peer_id().filter(|_| self.session.is_some()) else {
+            // Not a member yet: the new route goes into the next join request.
+            return cx.diag(Diagnostic::LocalRouteChanged {
+                route_generation: 0,
+            });
+        };
+        let generation = self.route_gen.get(&me).copied().unwrap_or(0) + 1;
+        self.route_gen.insert(me, generation);
+        let targets: Vec<LinkId> = self.peers.values().filter_map(|p| p.link).collect();
+        for l in targets {
+            let update = pb::PeerRouteUpdate {
+                route: Some(pb::PeerRoute {
+                    peer_id: me.as_bytes().to_vec(),
+                    route_generation: generation,
+                    route: Some(route.to_pb()),
+                    updated_at_ms: self.now.0,
+                }),
+                sent_at_ms: self.now.0,
+            };
+            self.send_body(cx, l, Body::PeerRouteUpdate(update));
+        }
+        cx.diag(Diagnostic::LocalRouteChanged {
+            route_generation: generation,
+        });
+        // A member we are not linked to cannot get the update now, and a link
+        // that looks up may already be broken (the move can break it), so the
+        // update can be lost and leave a member with our old route. Until a
+        // new link to a member is authenticated, we dial it ourselves whenever
+        // we have none, whatever the join order (REC-012). Simultaneous dials
+        // are settled as usual (REC-009).
+        self.dial_after_move = self
+            .session
+            .as_ref()
+            .map(|s| {
+                s.roster
+                    .active()
+                    .map(|m| m.peer_id)
+                    .filter(|p| *p != me)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for p in self.dial_after_move.clone() {
+            self.start_mesh_dial(cx, p);
+        }
+        // Scanners dial the advertised route.
+        if self.is_host() {
+            self.refresh_advertisement(cx);
+        }
+    }
+
     // ---- link state changes ----
 
     /// A member's link was authenticated (any direction).
     pub(super) fn member_linked(&mut self, cx: &mut Cx<'_>, peer: PeerId) {
+        // First link to this member since our route changed: it may hold our
+        // route without its generation (learned from the link alone, the
+        // update lost on a broken link). Send the update on this link.
+        if self.dial_after_move.remove(&peer)
+            && let (Some(me), Some(l)) = (
+                self.my_peer_id(),
+                self.peers.get(&peer).and_then(|p| p.link),
+            )
+        {
+            let update = pb::PeerRouteUpdate {
+                route: Some(pb::PeerRoute {
+                    peer_id: me.as_bytes().to_vec(),
+                    route_generation: self.route_gen.get(&me).copied().unwrap_or(0),
+                    route: Some(self.env.local_route.to_pb()),
+                    updated_at_ms: self.now.0,
+                }),
+                sent_at_ms: self.now.0,
+            };
+            self.send_body(cx, l, Body::PeerRouteUpdate(update));
+        }
         let my_host = self.current_host() == Some(peer) && !self.is_host() && !self.abdicated;
         if my_host {
             let electing = self.election.as_ref().is_some_and(|e| {

@@ -1,11 +1,11 @@
 [workspace]
 resolver = "3"
-members = ["core", "sim"]
+members = ["core", "sim", "iroh", "peer"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.91"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/themane/turnnet"
 publish = false
@@ -19,6 +19,9 @@ rand_core = "0.9"
 thiserror = "2"
 proptest = "1"
 rand_chacha = "0.9"
+# Phase 2 (Decisions IROH-012): Iroh 1.7.x, exact versions pinned in Cargo.lock.
+iroh = { version = "1.7", default-features = false, features = ["tls-ring"] }
+tokio = { version = "1", features = ["rt", "macros", "time", "sync"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

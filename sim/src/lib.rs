@@ -14,4 +14,4 @@ pub use fixtures::{
     Counter, HiddenCards, MAX_CARD, PUBLIC_PRIVATE_POLICY_ID, PublicPrivatePolicy, RecordingGame,
     Rules, SimPolicy, reason,
 };
-pub use world::{Delivered, Faults, NodeId, RAW, REORDER_MAX_MS, SimNode, SimWorld};
+pub use world::{Delivered, Faults, NodeId, RAW, REORDER_MAX_MS, SimNode, SimWorld, StreamFaults};

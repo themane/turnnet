@@ -38,7 +38,7 @@ frame = length:u32be || envelope_bytes[length]
 - The default `max_frame_bytes` is 1 MiB + 64 KiB. The library hard cap is 16 MiB + 64 KiB. An application can lower these limits but cannot raise them.
 - Messages that do not carry state are also limited by `max_control_message_bytes`: 64 KiB by default and as the hard cap.
   - In Phase 1, state travels inline, so only `JoinAccept`, `ReconnectAccept`, `StateCommit` and `StateSyncResponse` may exceed it.
-  - Phase 2 moves large state to dedicated QUIC streams (`StateTransferBegin`).
+  - Since M12, a state-carrying message whose frame is larger than `max_control_message_bytes` goes on its own stream, announced by `STATE_TRANSFER_BEGIN` (§5.5).
 - Any framing error poisons the stream decoder, and the link must be closed. Stream framing cannot be resynchronized.
 - Iroh QUIC handles transport segmentation, so TurnNet does no packet fragmentation over QUIC (FRAME-003). Native nearby adapters may fragment below this layer (FRAME-004).
 
@@ -190,6 +190,16 @@ A dialer that gets `NOT_A_MEMBER` from its own host ends with `SessionEnded{Remo
 
 **`PEER_ROUTE_UPDATE{peer_id, route_generation, route}`** is accepted from the current host or from the peer itself, over an authenticated link. A route with a generation replaces the stored one only if the generation is higher (or none was stored). A route proven by an authenticated link from that peer replaces it too. Route updates never change membership and carry no secrets (Spec §37). A member that learns a new route for an unlinked peer redials it if it is the newer of the two.
 
+**Own route changes *(M11, P-3)*.** When a device's own route changes (same transport identity, new addresses; `Input::LocalRouteChanged`), it raises its own `route_generation` and sends `PEER_ROUTE_UPDATE` with its own `peer_id` to every linked member. Its generation counts up from the highest it knows for itself, including the `assigned_route_generation` of its host's last `RECONNECT_ACCEPT`. Then:
+
+- The host passes a member's own update on to every other linked member, so members not linked to the mover learn it too.
+- Until a new link to a member is authenticated, the mover dials that member itself whenever it has no link to it, whatever the join order, and sends its `PEER_ROUTE_UPDATE` once on that first new link (REC-012). Simultaneous dials are settled as above.
+- A host that accepts a `RECONNECT_HELLO` whose route differs from the one it stored rebinds it (`route_generation` + 1, `PEER_ROUTE_UPDATE` to everyone) even when the transport identity is the same: a device that moved while it had no links could not announce the move itself.
+- A host whose own route changes also re-advertises (`Output::Advertise`).
+- A device that is not a member yet only remembers the new route; its join request carries it.
+
+No wire change: these use the M7 messages.
+
 **Recovery blob.** `RecoveryBlobV1` is a protobuf message in `turnnet.proto`, stored by the app and never sent on the wire:
 
 | Field | Content |
@@ -266,3 +276,82 @@ These hashes provide integrity, convergence and branch detection. They do not pr
 
 - `representation_hash` may differ between peers for the same commit.
 - `reconnect_verifier` and `join_capability_verifier` are the only secret-derived values. They are compared in constant time.
+
+## 5. Iroh transport (Phase 2, M9)
+
+### 5.1 ALPN and endpoint
+
+- Every TurnNet Iroh endpoint offers and accepts exactly one ALPN: `turnnet/2` (Decisions IROH-003). Connections with any other ALPN are refused in the TLS handshake and never reach the session decoder.
+- In `LOCAL_LAN` the endpoint has relays disabled and no address lookup services (no DNS, no pkarr), so it never contacts the Internet (LAN-002). It starts without waiting for any online state (IROH-011).
+- The Iroh `EndpointId` is the link's transport identity, authenticated by Iroh's TLS. It is never a `peer_id` (IROH-004). A fresh key is made at each runtime start; it is never stored in the recovery blob.
+
+### 5.2 Iroh routes
+
+For `TRANSPORT_KIND_IROH`, a `RouteDescriptor` holds:
+
+| Field | Content |
+|---|---|
+| `transport_identity` | The 32-byte Iroh `EndpointId` (an ed25519 public key; must be a valid point). |
+| `address_data` | An encoded `IrohAddress` in canonical form. |
+
+`IrohAddress` canonical form:
+
+- `direct_addrs`: at most 16 `SocketAddress`es, sorted by (IPv4 before IPv6, address bytes, port) with no duplicates.
+- Each `SocketAddress` has `ip` of 4 or 16 bytes and `port` in 1..=65535. Not allowed: unspecified, multicast, IPv4 broadcast, IPv6 link-local (it would need a scope id), IPv4-mapped IPv6 (written as IPv4 instead).
+- `relay_url`: unset in `LOCAL_LAN`; if set, 1 to 1 024 bytes. Phases 2–3 keep it in the route but never dial it.
+- A receiver rejects a route that breaks any of these rules. Unknown protobuf fields are ignored (§1).
+- A sender builds its route from the endpoint's current addresses, drops the ones that are not allowed, and keeps the lowest 16 in canonical order. One route therefore has exactly one byte string, and the core can compare routes byte for byte.
+
+Golden vectors (in `iroh/src/route/tests.rs`):
+
+| Route | `address_data` (hex) |
+|---|---|
+| `192.168.1.20:49152` | `0a0a0a04c0a8011410808003` |
+| `10.0.0.2:7`, `[2001:db8::1]:7`, relay `https://r.example/` | `0a080a040a00000210070a140a1020010db800000000000000000000000110071212` followed by `68747470733a2f2f722e6578616d706c652f` |
+| no addresses | empty |
+
+### 5.3 QUIC close codes
+
+| Code | Meaning |
+|---|---|
+| 0 | Normal close. |
+| 1 | Refused: the runtime could not take the connection (no session is running, its accept queue of 16 is full, it is shutting down, or the connection opened no control stream within 10 s), or the ALPN was wrong. |
+| 2 | Violation: the core closed the link because the remote broke the protocol (bad framing, bad message, failed authentication). *(M10)* |
+| 3 | Timeout: the core closed the link after one of its timeouts (for example an unbound link past `join_timeout`). *(M10)* |
+| 4 | Overflow: the link's outbound queue went over its limit (at least 4 MiB, and at least two maximum frames). *(M10)* |
+| 5 | Aborted: the session stopped without a goodbye (the app dropped or aborted it). *(M10)* |
+
+A dial that gets no answer fails after 5 s (`DIAL_TIMEOUT`); the core retries on its own schedule (REC-009). A peer that closes with code 0 is reported to the core as `LinkDown{Closed}`; any other end of a link is `LinkDown{Failed}`.
+
+### 5.4 Control stream *(M10)*
+
+- Each link is one QUIC connection with one long-lived bidirectional stream, opened by the dialer (Spec §12.1). QUIC announces a stream only once data is sent on it; the dialer's `HELLO` (§3.2) is that first data.
+- The stream carries TurnNet frames (§2) back to back, in both directions. Chunk boundaries mean nothing; the core reassembles frames.
+- A graceful close finishes the stream after the last queued frame, waits up to 2 s for the peer to acknowledge it, then closes the connection with code 0.
+
+### 5.5 State transfer streams *(M12, Decisions STREAM-001, plan P-4)*
+
+**When.** A `STATE_COMMIT`, `STATE_SYNC_RESPONSE`, `JOIN_ACCEPT` or `RECONNECT_ACCEPT` whose whole frame (length prefix included) is longer than `max_control_message_bytes` + 4 bytes. Smaller ones, and every other message, stay on the control stream. For the reference games (card games, Ludo) states are small, so this is rare.
+
+**Sender.** At the message's place in the control stream it sends `STATE_TRANSFER_BEGIN`:
+
+| Field | Value |
+|---|---|
+| `transfer_id` | 16 random bytes |
+| `commit_index` | The commit the state belongs to (the last commit carried; 0 if none) |
+| `representation_kind`, `representation_hash` | Of the carried head state (0 and empty if none) |
+| `declared_length` | Length of the whole frame, prefix included |
+
+Then it opens a new unidirectional QUIC stream on the same connection and writes the 16-byte `transfer_id` followed by the whole frame, and finishes the stream.
+
+**Receiver.**
+
+1. A `BEGIN` is accepted only after the `HELLO` exchange. `transfer_id` must be 16 bytes; `declared_length` must be above 4 and at most `max_frame_bytes` + 4. Otherwise the link is closed (`ERROR{FRAME_TOO_LARGE}`).
+2. Every later control message from the link, a later `BEGIN` included, is held in order until the state arrives. At most 1 024 are held, or the link is closed. Held messages from the bound peer still count as signs of life, so a state that takes long to arrive does not make the sender look dead. A held heartbeat from the host also cancels a pending suspicion.
+3. The state stream is read with a size cap of `max_frame_bytes` + 4 bytes: a longer stream closes the connection (QUIC close code 2) while it is read, before it is all buffered.
+4. The frame must have exactly `declared_length` bytes, a length prefix that agrees, decode as a state-carrying message, and carry the `BEGIN`'s `commit_index` and `representation_hash`. It is then handled as if it had arrived inline, and the held messages after it are handled in order.
+5. Streams are not ordered with the control stream, so a stream may arrive before its `BEGIN`. Up to 4 such stream frames per link wait for their `BEGIN`; a fifth, or a repeated `transfer_id`, closes the link.
+6. A `BEGIN` whose state has not arrived, or an early stream whose `BEGIN` has not, after `state_transfer_timeout` (default 30 s) closes the link. The normal reconnect and state sync then recover.
+
+Any failure raises `Diagnostic::TransferFailed{link, detail}`. A graceful close of a link waits up to 2 s for its state streams to be written and acknowledged.
+

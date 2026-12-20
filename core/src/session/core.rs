@@ -2,8 +2,6 @@
 
 use std::collections::BTreeMap;
 
-use bytes::Bytes;
-
 use super::convert;
 use super::dedupe::Dedupe;
 use super::events::{CommandError, Diagnostic, PeerConnectivity, SessionEvent};
@@ -159,6 +157,10 @@ pub struct SessionCore {
     /// After a restore: dial every unlinked member, not only older ones,
     /// until the host link is back (others still hold our old route).
     pub(super) dial_all: bool,
+    /// After this device's own route changed: members it dials even when it
+    /// is the older side, until a link to each is back. Their copy of our
+    /// route may be the old one if our update was lost (P-3, REC-012).
+    pub(super) dial_after_move: std::collections::BTreeSet<PeerId>,
     /// Route generation per member (Spec §37).
     pub(super) route_gen: BTreeMap<PeerId, u64>,
     /// Host only: secrets of admitted members not heard from yet, so a lost
@@ -327,6 +329,7 @@ impl SessionCore {
             lifecycle: super::types::Lifecycle::Foreground,
             interrupted_reported: false,
             dial_all: false,
+            dial_after_move: std::collections::BTreeSet::new(),
             route_gen: BTreeMap::new(),
             pending_accept: BTreeMap::new(),
         }
@@ -440,6 +443,12 @@ impl SessionCore {
             Input::ConnectFailed { connect } => self.on_connect_failed(&mut cx, connect),
             Input::Frame { link, bytes } => self.on_bytes(&mut cx, link, &bytes),
             Input::Discovery(ev) => self.on_discovery(&mut cx, ev),
+            Input::LocalRouteChanged(route) => self.on_local_route_changed(&mut cx, route),
+            Input::StreamFrame {
+                link,
+                transfer_id,
+                bytes,
+            } => self.on_stream_frame(&mut cx, link, transfer_id, bytes),
             Input::Tick => self.on_tick(&mut cx),
             Input::Command(c) => self.on_command(&mut cx, c),
         }
@@ -599,6 +608,16 @@ impl SessionCore {
             .collect()
     }
 
+    /// The route this device would dial `peer` on, with its generation
+    /// (`0` if never updated). For this device itself: its own current route.
+    pub fn known_route(&self, peer: PeerId) -> Option<(&RouteDescriptor, u64)> {
+        let g = self.route_gen.get(&peer).copied().unwrap_or(0);
+        if Some(peer) == self.my_peer_id() {
+            return Some((&self.env.local_route, g));
+        }
+        self.routes.get(&peer).map(|r| (r, g))
+    }
+
     pub fn commit_chain(&self) -> Option<&CommitChain> {
         self.session.as_ref().map(|s| &s.chain)
     }
@@ -632,6 +651,9 @@ impl SessionCore {
             if let Some(d) = l.deadline {
                 consider(d);
             }
+        }
+        for t in self.transfer_deadlines() {
+            consider(t);
         }
         if let Some(t) = self.join.as_ref().and_then(|j| j.next_deadline()) {
             consider(t);
@@ -700,10 +722,7 @@ impl SessionCore {
 
     pub(super) fn send_env(&mut self, cx: &mut Cx<'_>, link: LinkId, env: &pb::Envelope) {
         match crate::protocol::encode_envelope(env, &self.env.config.frame_limits()) {
-            Ok(frame) => cx.out.push(Output::Send {
-                link,
-                frame: Bytes::from(frame),
-            }),
+            Ok(frame) => self.send_frame(cx, link, env, frame),
             Err(e) => cx.diag(Diagnostic::MalformedFrame {
                 link,
                 detail: format!("outbound: {e}"),

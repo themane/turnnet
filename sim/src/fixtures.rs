@@ -34,6 +34,10 @@ pub enum Rules {
     /// `HiddenCardGame`: the payload is a card the actor draws into its hidden
     /// hand. Pair it with [`PublicPrivatePolicy`].
     HiddenCards,
+    /// `Counter`, with every new state padded to this many bytes, for
+    /// large-state tests (state transfer streams, plan P-4). The counter
+    /// still reads from the first 24 bytes.
+    PaddedCounter(u32),
 }
 
 /// A counter state: 8-byte big-endian value, then the last mover's id (if any).
@@ -125,8 +129,14 @@ impl GameAdapter for RecordingGame {
         }
         c.value += step;
         c.last = Some(actor);
+        let mut new_state = c.encode();
+        if let Rules::PaddedCounter(n) = self.rules {
+            // Varies with the value, so each state is different.
+            let fill = (c.value % 251) as u8;
+            new_state.resize((n as usize).max(new_state.len()), fill);
+        }
         ActionOutcome::Accepted {
-            new_state: c.encode(),
+            new_state,
             event: None,
         }
     }

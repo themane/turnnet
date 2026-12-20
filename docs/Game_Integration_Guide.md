@@ -1,8 +1,8 @@
 ---
 document: turnnet_game_integration_guide
-version: 0.1
+version: 0.2
 status: preview
-date: 2026-10-02
+date: 2026-12-20
 audience:
   - game developers integrating TurnNet
 ---
@@ -11,7 +11,7 @@ audience:
 
 How to build a 2–8 player turn-based multiplayer game on TurnNet.
 
-> **Status: preview.** Phase 1 of TurnNet (M1 to M8) is complete: identities, protocol, commit chain, the session core with create, discover, join, member mesh, heartbeats, actions and commits, catch-up sync, leave/remove and invites, hidden-information replication policies, host migration, graceful host transfer, split-brain fencing, reconnect and redial, route rebinding, the recovery blob and lifecycle reports, all tested in the deterministic simulator (including a 1 000-seed randomized fault soak). Real transports (Iroh, Nearby, Wi-Fi Aware) and the mobile SDKs (§6) come in later phases, so today you drive the sans-IO core yourself. The session API in this guide follows [Session_API.md](Session_API.md). Names and signatures may change before release. Code marked *planned* will not compile yet.
+> **Status: preview.** Phase 1 of TurnNet (M1 to M8) is complete: identities, protocol, commit chain, the session core with create, discover, join, member mesh, heartbeats, actions and commits, catch-up sync, leave/remove and invites, hidden-information replication policies, host migration, graceful host transfer, split-brain fencing, reconnect and redial, route rebinding, the recovery blob and lifecycle reports, all tested in the deterministic simulator (including a 1 000-seed randomized fault soak). **Phase 2 (M9 to M13) is complete:** `turnnet-iroh` runs sessions over Iroh QUIC on a local network with no Internet and no relay, and drives the core for you (§5.7). Discovery without an invite (Phase 3), the mobile SDKs (§6), Internet play and same-room transports come later. The session API in this guide follows [Session_API.md](Session_API.md). Names and signatures may change before release. Code marked *planned* will not compile yet.
 >
 > Sections 1–4 and the checklist (§16) describe how the library works and how to design your game. They don't depend on API details and are safe to follow now.
 
@@ -25,7 +25,9 @@ How to build a 2–8 player turn-based multiplayer game on TurnNet.
 | Host migration, host transfer, conflict fencing, `End` | ✅ M6 |
 | Reconnect, route rebinding, recovery blob, lifecycle, grace periods | ✅ M7 |
 | In-process simulator for testing games (`turnnet-sim`) | ✅ M4 (frame loss and duplication), M6 (silent split), M7 (restart from blob) |
-| Iroh transport (`LOCAL_LAN`, `INTERNET`) | Phases 2–4 |
+| Iroh transport and runtime, `LOCAL_LAN`, join by invite (`turnnet-iroh`) | ✅ Phase 2 (M9–M13) |
+| `LOCAL_LAN` discovery (mDNS + session probe) | Phase 3 |
+| Iroh `INTERNET` (relay fallback) | Phase 4 |
 | Android (Kotlin) / iOS (Swift) SDKs | Phase 5 |
 | Same-room (Google Nearby, Wi-Fi Aware) | Phase 6 |
 
@@ -343,6 +345,45 @@ Bytes read from a link go in as `Input::Frame` in whatever chunks you read them;
 - `Command::RemovePeer(peer)`: host only; removes a member, for example after the grace period expires. The removed device gets `SessionEnded { reason: Removed }`.
 - `Command::End`: host only; ends the session for everyone (`SessionEnded { reason: Ended }`). After an `AuthorityConflict`, any device may `End` its own copy.
 
+### 5.7 Running over the network: `turnnet-iroh` *(Phase 2)*
+
+You don't have to write the driver loop of §5.5 yourself: `turnnet-iroh` runs it, with Iroh QUIC as the transport. One `TurnNetRuntime` owns one network endpoint and runs one session at a time. In `LocalLan` it never contacts the Internet (no relay, no address lookup).
+
+```rust
+use turnnet_iroh::{RuntimeConfig, TurnNetRuntime};
+
+// Host.
+let rt = TurnNetRuntime::start(RuntimeConfig::default()).await?;   // any interface, random port
+let mut host = rt.create_session(create_opts, Box::new(MyGame::new()), Box::new(TrustedFullReplication)).await?;
+host.command(Command::CreateInvite(InviteOptions::default()))?;
+// ... SessionEvent::InviteCreated(invite) arrives; show invite.encode() as a QR code.
+
+// Each other player, on its own device.
+let rt = TurnNetRuntime::start(RuntimeConfig::default()).await?;
+let mut me = rt.join_invite(client_opts, invite, Box::new(MyGame::new()), Box::new(TrustedFullReplication)).await?;
+
+// Everyone.
+while let Some(event) = me.next_event().await {
+    match event {
+        SessionEvent::StateCommitted { .. } => redraw(&me.snapshot()),
+        SessionEvent::SessionEnded { .. } => break,
+        _ => {}
+    }
+}
+```
+
+- **Commands** (`me.command(Command::SubmitAction { .. })`) are the Phase 1 commands; results arrive as events.
+- **The snapshot** (`me.snapshot()`) holds the session state, `info()`, `peers()`, the head state and the path to each linked player (`paths`: direct or relayed, with round-trip time). It is updated before an event is handed out, so after `ActionCommitted` the snapshot already shows the move: never move twice on an old snapshot.
+- **Diagnostics** (`me.next_diagnostic()`) carry the core's diagnostics plus the runtime's: `DialFailed { purpose, error }`, where the error says which layer failed (timed out, refused, handshake, no address). `LinkLost { peer, cause }` says why a link dropped. `PathChanged` and `LinkOverflow` complete the list. They contain no addresses, full ids, secrets or game state, so they are safe to log.
+- **Recovery:** keep `me.export_recovery_blob().await?` up to date (on each new commit is plenty); after a crash, `rt.restore(&blob, game, policy)` brings the same player back with a new network identity.
+- **Stopping:** `Command::Leave` leaves cleanly. Dropping the handle, or `abort()`, stops like a crash, and the others see the player as gone.
+- **Lifecycle:** report `me.set_lifecycle(Lifecycle::Background)` when your app goes to the background.
+- **Large states:** states above 64 KiB travel on their own QUIC stream automatically. You see nothing different, except that heartbeats keep flowing while a big state transfers.
+- **Address changes:** when the device's Wi-Fi address changes, the runtime tells the other players by itself.
+- **Turns:** TurnNet has no turn order. Decide whose turn it is in your game from the committed state. A move made on an old state is refused as `StaleContext`; try again once you have the new state.
+
+`turnnet-peer` (crate `peer/`) is a complete small example: a turn-based counter game with invite, restore, removal of players who stay out of touch, and machine-readable output.
+
 ---
 
 ## 6. Mobile SDKs (Phase 5, preview of shape)
@@ -520,6 +561,7 @@ Invites matter in sessions created with `JoinPolicy::RequireCapability`; an `Ope
 | Max action payload | 64 KiB | |
 | Max state payload | 1 MiB | Hard cap 16 MiB |
 | Max control message | 64 KiB | Library-owned; cannot be raised |
+| `state_transfer_timeout` | 30 s | *(M12)* A state larger than 64 KiB travels on its own stream; if it has not arrived this long after it was announced, the link is dropped and reconnect/sync recover |
 
 All timers are policy values and are not part of the wire protocol. Tune them for your game's pace.
 
@@ -591,11 +633,20 @@ The helpers in `sim/tests/common/mod.rs` (`session_of`, `play`, `wait_new_host`,
 
 ## 14. Using what exists today
 
-Phase 1 ships the sans-IO session core, `turnnet-core`, and the simulator, `turnnet-sim` (not published). There is no real transport yet: Iroh arrives in Phase 2, Nearby and Wi-Fi Aware with the mobile SDKs. Until then:
+Phase 2 ships three crates:
+
+- `turnnet-core`, the sans-IO session core;
+- `turnnet-sim`, the deterministic simulator (not published);
+- `turnnet-iroh`, the runtime that plays sessions over Iroh QUIC on a local network (§5.7).
+
+There are no mobile SDKs yet (Phase 5), so today you can:
 
 - design your state and action formats with §3, and unit-test `validate_and_apply`;
-- try the session API (§5) against `turnnet-sim`, which plays the transport (§12);
+- test whole sessions, faults included, against `turnnet-sim` (§12);
+- run real multi-device sessions between desktop processes on one network with `turnnet-iroh`. `docker/` in the repository runs 2–8 of them in containers with network faults;
 - read [state_commit_model.md](state_commit_model.md), [host_migration.md](host_migration.md) and [recovery.md](recovery.md) for what TurnNet guarantees.
+
+Joining needs an invite until Phase 3 adds discovery on the local network.
 
 The low-level building blocks are public too:
 

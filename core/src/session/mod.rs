@@ -18,6 +18,7 @@ mod mesh;
 mod reconnect;
 mod recovery;
 mod sync;
+mod transfer;
 mod types;
 
 use bytes::Bytes;
@@ -30,6 +31,7 @@ pub use self::events::{
     SessionEndReason, SessionEvent,
 };
 pub use self::recovery::RestoreError;
+pub use self::transfer::{MAX_EARLY as MAX_EARLY_STREAMS, TransferId};
 pub use self::types::{
     CloseReason, ConnectId, ConnectPurpose, ConnectRequest, Lifecycle, LinkDownReason, LinkId,
     Millis, SessionState,
@@ -127,6 +129,22 @@ pub enum Input {
         bytes: Bytes,
     },
     Discovery(DiscoveryEvent),
+    /// This device's own route changed: same transport identity, new
+    /// addresses (a new Wi-Fi address after a DHCP renewal, say). The core
+    /// raises its own `route_generation`, tells every linked member with
+    /// `PEER_ROUTE_UPDATE`, and uses the new route from now on (Spec §10.2,
+    /// plan P-3). Membership does not change. A route equal to the current
+    /// one is ignored.
+    LocalRouteChanged(RouteDescriptor),
+    /// A whole frame that arrived on its own transport stream, for the
+    /// `STATE_TRANSFER_BEGIN` with this id (plan P-4). Not chunked: the
+    /// driver delivers the stream's bytes in one piece, after checking they
+    /// are no larger than `max_frame_bytes` plus the 4-byte length prefix.
+    StreamFrame {
+        link: LinkId,
+        transfer_id: TransferId,
+        bytes: Bytes,
+    },
     /// Call at or after `next_deadline()`.
     Tick,
     Command(Command),
@@ -149,6 +167,15 @@ pub struct SessionAdvertisement {
 pub enum Output {
     Send {
         link: LinkId,
+        frame: Bytes,
+    },
+    /// Send `frame` (a whole length-prefixed frame) on a new transport
+    /// stream of `link`, tagged with `transfer_id`, and deliver it to the
+    /// other side as `Input::StreamFrame` (plan P-4). Its
+    /// `STATE_TRANSFER_BEGIN` went out as a `Send` just before.
+    SendStream {
+        link: LinkId,
+        transfer_id: TransferId,
         frame: Bytes,
     },
     Connect(ConnectRequest),

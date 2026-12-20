@@ -25,6 +25,8 @@ pub(super) struct Link {
     pub bound: Option<PeerId>,
     /// Unauthenticated links are dropped at this time.
     pub deadline: Option<Millis>,
+    /// State transfer streams in progress (P-4).
+    pub transfers: super::transfer::LinkTransfers,
 }
 
 impl SessionCore {
@@ -84,6 +86,7 @@ impl SessionCore {
                 hello_ok: false,
                 bound: None,
                 deadline,
+                transfers: Default::default(),
             },
         );
         if !inbound {
@@ -189,7 +192,7 @@ impl SessionCore {
                 break;
             }
             match decode_envelope(&body, &limits) {
-                Ok(env) => self.process_envelope(cx, link, env),
+                Ok(env) => self.dispatch_decoded(cx, link, env),
                 Err(e) => {
                     cx.diag(Diagnostic::MalformedFrame {
                         link,
@@ -209,7 +212,12 @@ impl SessionCore {
         }
     }
 
-    fn process_envelope(&mut self, cx: &mut Cx<'_>, link: LinkId, mut env: pb::Envelope) {
+    pub(super) fn process_envelope(
+        &mut self,
+        cx: &mut Cx<'_>,
+        link: LinkId,
+        mut env: pb::Envelope,
+    ) {
         let Some(body) = env.body.take() else { return };
         let (hello_ok, bound) = match self.links.get(&link) {
             Some(l) => (l.hello_ok, l.bound),

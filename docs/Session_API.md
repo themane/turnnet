@@ -78,6 +78,8 @@ pub enum Input {
     ConnectFailed { connect: ConnectId },
     Frame { link, bytes: Bytes },
     Discovery(DiscoveryEvent),      // EndpointFound(route) | EndpointLost(route)
+    LocalRouteChanged(RouteDescriptor),  // M11 (P-3)
+    StreamFrame { link, transfer_id: TransferId, bytes: Bytes },  // M12 (P-4)
     Tick,
     Command(Command),
 }
@@ -90,6 +92,8 @@ pub enum Input {
 | `ConnectFailed` | The dial for `connect` failed. |
 | `Frame` | Bytes read from the link, in **any chunking**. The core reassembles frames. A bad frame closes that link and produces a `Diagnostic`; it never fails the call. |
 | `Discovery` | The platform found or lost an advertising endpoint. |
+| `LocalRouteChanged(route)` *(M11)* | This device's own route changed: same transport identity, new addresses. The core tells the members (protocol.md §3.9) and uses it from now on; it raises `Diagnostic::LocalRouteChanged{route_generation}`. A route equal to the current one is ignored. `turnnet-iroh` sends this itself when the endpoint's addresses change. |
+| `StreamFrame` *(M12)* | A whole frame that arrived on its own transport stream, tagged with the `transfer_id` the sender gave it (protocol.md §5.5). Deliver it in one piece, after checking it is at most `max_frame_bytes` + 4 bytes. It may come before or after its `STATE_TRANSFER_BEGIN` on the link's control stream. |
 | `Tick` | Call at or after `next_deadline()`. Extra ticks are harmless. |
 
 `handle` never returns `Result`. Bad input becomes a `Diagnostic`, a closed link, or an event.
@@ -136,6 +140,7 @@ After `SessionEnded` the core is in `Ended`: it closes inbound links, refuses ev
 ```rust
 pub enum Output {
     Send { link, frame: Bytes },
+    SendStream { link, transfer_id, frame: Bytes },  // M12 (P-4)
     Connect(ConnectRequest),                     // { id, route, purpose }
     Close { link, reason },
     Advertise(Option<SessionAdvertisement>),
@@ -150,6 +155,7 @@ Execute outputs **in order**. A `Close` must happen after the `Send`s before it:
 | Output | Driver action |
 |---|---|
 | `Send` | Write to the link. If the link is gone, drop silently. |
+| `SendStream` *(M12)* | Send `frame` on a new transport stream of the link, tagged with `transfer_id`, so the other side gets it as `Input::StreamFrame`. Its `STATE_TRANSFER_BEGIN` was just `Send`. Used for state-carrying messages larger than `max_control_message_bytes`; smaller ones stay inline. |
 | `Connect` | Dial `route`. Report `LinkUp{connect: Some(id)}` or `ConnectFailed`. The core owns retry policy. `purpose` is `Probe`, `Join`, `Mesh{peer}` or *(M7)* `Reconnect{peer}`. |
 | `Close` | Flush, then close. |
 | `Advertise(Some(ad))` | Start or update advertising. Re-sent whenever the player count or `joinable` changes. `ad.route` is what scanners will dial. `None` stops it. |
@@ -210,7 +216,17 @@ Contract:
 
 ## 6. Diagnostics
 
-`Diagnostic` variants never change state: `CommandRejected`, `MalformedFrame`, `UnexpectedMessage`, `HelloIdentityMismatch`, `ProtocolMismatch`, `WrongSession`, `SenderMismatch`, `StaleTerm`, `DuplicateMessage`, `InvalidCommit`, `HostCommitFailed`, `SyncFailed`, `GameStateTooLarge`, `CommitGap`, `MeshAuthFailed`, `UnknownLink`, `UnknownConnect`, `ConnectFailed`, `ClockWentBackwards`, *(M6)* `OrphanTailDiscarded{base, discarded}` (a returning former host dropped commits only it held, C-13) and `ElectionIgnored{link, detail}`, and *(M7)* `ReconnectRejected{link, reason}` (a reconnect or mesh hello was refused, by this device or by the remote).
+`Diagnostic` variants never change state: `CommandRejected`, `MalformedFrame`, `UnexpectedMessage`, `HelloIdentityMismatch`, `ProtocolMismatch`, `WrongSession`, `SenderMismatch`, `StaleTerm`, `DuplicateMessage`, `InvalidCommit`, `HostCommitFailed`, `SyncFailed`, `GameStateTooLarge`, `CommitGap`, `MeshAuthFailed`, `UnknownLink`, `UnknownConnect`, `ConnectFailed`, `ClockWentBackwards`, *(M6)* `OrphanTailDiscarded{base, discarded}` (a returning former host dropped commits only it held, C-13) and `ElectionIgnored{link, detail}`, *(M7)* `ReconnectRejected{link, reason}` (a reconnect or mesh hello was refused, by this device or by the remote), *(M11)* `LocalRouteChanged{route_generation}`, and *(M12)* `TransferFailed{link, detail}` (a state stream failed its checks or timed out; the link was closed).
+
+
+**Redaction *(M13)*.** `Debug` never prints secrets or game state, and prints ids only as short prefixes, unless `turnnet-core` is built with `unredacted-debug`:
+- `PeerId`, `SessionId` and the other ids show a short prefix.
+- `ReconnectSecret` and `JoinCapability` show nothing.
+- `TransportIdentity` shows a short prefix.
+- `RouteDescriptor.address_data` (IP addresses for Iroh) shows only its length.
+- `StateRepresentation` shows only the lengths of its states.
+
+So events, diagnostics and `turnnet-iroh` snapshots are safe to log.
 
 ## 7. Game and policy traits
 
@@ -248,6 +264,7 @@ pub fn is_host(&self) -> bool;
 pub fn commit_chain(&self) -> Option<&CommitChain>;
 pub fn roster(&self) -> Option<&Roster>;
 pub fn head_state(&self) -> Option<&StateRepresentation>;
+pub fn known_route(&self, peer: PeerId) -> Option<(&RouteDescriptor, u64)>;  // M11: route + generation; own peer: own route
 pub fn invite_uses(&self, id: InviteId) -> Option<u32>;    // host that issued it
 pub fn next_deadline(&self) -> Option<Millis>;
 pub fn export_recovery_blob(&self) -> Option<Vec<u8>>;     // M7; None without a live session

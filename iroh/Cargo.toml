@@ -1,0 +1,26 @@
+[package]
+name = "turnnet-iroh"
+description = "TurnNet V2 runtime over Iroh QUIC: endpoint, peer links, driver loop, Local LAN discovery."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+turnnet-core = { path = "../core" }
+iroh.workspace = true
+tokio.workspace = true
+prost.workspace = true
+bytes.workspace = true
+thiserror.workspace = true
+# OsRng for ids, reconnect secrets and invite capabilities.
+rand_core = { workspace = true, features = ["os_rng"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+turnnet-sim = { path = "../sim" }
+
+[lints]
+workspace = true

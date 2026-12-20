@@ -181,7 +181,7 @@ impl Chaos {
         let mut a = Vec::new();
         let mut b = Vec::new();
         for &d in &live {
-            if self.rng.next_u64() % 2 == 0 {
+            if self.rng.next_u64().is_multiple_of(2) {
                 a.push(self.devices[d].node);
             } else {
                 b.push(self.devices[d].node);
