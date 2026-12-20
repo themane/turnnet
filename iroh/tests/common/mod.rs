@@ -49,6 +49,11 @@ pub fn game() -> Box<RecordingGame> {
     Box::new(RecordingGame::with_rules(Rules::Counter))
 }
 
+/// The counter game with every state padded to `bytes` (large-state tests).
+pub fn padded_game(bytes: u32) -> Box<RecordingGame> {
+    Box::new(RecordingGame::with_rules(Rules::PaddedCounter(bytes)))
+}
+
 pub fn policy() -> Box<TrustedFullReplication> {
     Box::new(TrustedFullReplication)
 }

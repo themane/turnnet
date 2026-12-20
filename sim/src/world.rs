@@ -57,6 +57,23 @@ pub struct Faults {
     pub reorder_per_mille: u32,
 }
 
+/// How state transfer streams (plan P-4) behave. A stream is a separate
+/// channel: it is not ordered with its link's control frames, so it may
+/// arrive before or after its `STATE_TRANSFER_BEGIN`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct StreamFaults {
+    /// Added to the link latency for every stream.
+    pub extra_delay_ms: u64,
+    /// Stream bandwidth; a stream of `n` bytes takes `n / bytes_per_ms`
+    /// longer. `0` means unlimited.
+    pub bytes_per_ms: u64,
+    /// Streams that never arrive (the transport lost or reset them).
+    pub drop_per_mille: u32,
+    /// Deliver streams at once, without the link latency, so they arrive
+    /// before their `STATE_TRANSFER_BEGIN`.
+    pub ahead_of_control: bool,
+}
+
 /// Longest extra delay of a reordered frame.
 pub const REORDER_MAX_MS: u64 = 400;
 
@@ -150,6 +167,9 @@ pub struct SimWorld {
     /// Each node's current address (`RouteDescriptor::address_data`). A dial
     /// succeeds only with the current one, as on a real network.
     addresses: BTreeMap<NodeId, Vec<u8>>,
+    stream_faults: StreamFaults,
+    streams_sent: u64,
+    streams_dropped: u64,
 }
 
 fn identity(id: NodeId) -> TransportIdentity {
@@ -208,6 +228,9 @@ impl SimWorld {
             invariants: invariants::Scope::default(),
             drop_once: Vec::new(),
             addresses: BTreeMap::new(),
+            stream_faults: StreamFaults::default(),
+            streams_sent: 0,
+            streams_dropped: 0,
         }
     }
 
@@ -320,6 +343,15 @@ impl SimWorld {
     /// Issues an app command to a node now.
     pub fn command(&mut self, node: NodeId, command: Command) {
         self.deliver(node, Input::Command(command));
+    }
+
+    pub fn set_stream_faults(&mut self, f: StreamFaults) {
+        self.stream_faults = f;
+    }
+
+    /// `(sent, dropped)` state transfer streams so far.
+    pub fn stream_counts(&self) -> (u64, u64) {
+        (self.streams_sent, self.streams_dropped)
     }
 
     /// Hands a node any input now, as its driver would.
@@ -766,7 +798,9 @@ impl SimWorld {
         }
         // A link that no longer exists on this side swallows late deliveries.
         let link = match &input {
-            Input::Frame { link, .. } | Input::LinkDown { link, .. } => Some(*link),
+            Input::Frame { link, .. }
+            | Input::LinkDown { link, .. }
+            | Input::StreamFrame { link, .. } => Some(*link),
             _ => None,
         };
         if let Some(l) = link
@@ -778,14 +812,28 @@ impl SimWorld {
         if let Input::LinkDown { link, .. } = &input {
             self.ends.remove(&(node, *link));
         }
-        if let Input::Frame { link, bytes } = &input
+        if let Input::Frame { link, bytes } | Input::StreamFrame { link, bytes, .. } = &input
             && let Some(from) = self.ends.get(&(node, *link)).map(|e| e.remote.0)
         {
             self.record(node, from, bytes);
         }
         self.trace.update(&self.now.0.to_be_bytes());
         self.trace.update(&node.0.to_be_bytes());
-        self.trace.update(format!("{input:?}").as_bytes());
+        match &input {
+            // Debug-printing a large state would be slow; hash its bytes.
+            Input::StreamFrame {
+                link,
+                transfer_id,
+                bytes,
+            } => {
+                self.trace.update(&link.0.to_be_bytes());
+                self.trace.update(&transfer_id.0);
+                self.trace.update(bytes);
+            }
+            _ => {
+                self.trace.update(format!("{input:?}").as_bytes());
+            }
+        }
         let now = self.now;
         let n = &mut self.nodes[node.0 as usize];
         let outputs = n.core.handle(now, input, &mut n.game);
@@ -797,7 +845,12 @@ impl SimWorld {
         let Some(body) = frame.get(FRAME_HEADER_LEN..) else {
             return;
         };
-        let Ok(env) = decode_envelope(body, &FrameLimits::default()) else {
+        // The hard caps, so no delivered state is too large to be recorded.
+        let limits = FrameLimits::new(
+            FrameLimits::HARD_MAX_FRAME_BYTES,
+            FrameLimits::HARD_MAX_CONTROL_MESSAGE_BYTES,
+        );
+        let Ok(env) = decode_envelope(body, &limits) else {
             return;
         };
         let Some(b) = env.body.as_ref() else { return };
@@ -871,6 +924,11 @@ impl SimWorld {
         for out in outputs {
             match out {
                 Output::Send { link, frame } => self.send(node, link, frame),
+                Output::SendStream {
+                    link,
+                    transfer_id,
+                    frame,
+                } => self.send_stream(node, link, transfer_id, frame),
                 Output::Connect(req) => self.connect(node, req),
                 Output::Close { link, .. } => self.close(node, link),
                 Output::Advertise(Some(ad)) => {
@@ -967,6 +1025,55 @@ impl SimWorld {
                 self.schedule_on_link(rn, rl, input);
             }
         }
+    }
+
+    fn send_stream(
+        &mut self,
+        node: NodeId,
+        link: LinkId,
+        transfer_id: turnnet_core::session::TransferId,
+        frame: Bytes,
+    ) {
+        self.trace.update(&frame);
+        let Some(end) = self.ends.get(&(node, link)).copied() else {
+            return;
+        };
+        let (rn, rl) = end.remote;
+        if rn == RAW
+            || !self.ends.contains_key(&(rn, rl))
+            || self.blackholed.contains(&(node, rn))
+            || !self.reachable(node, rn)
+        {
+            return;
+        }
+        self.streams_sent += 1;
+        let f = self.stream_faults;
+        if self.roll(f.drop_per_mille) {
+            self.streams_dropped += 1;
+            return;
+        }
+        let transfer = (frame.len() as u64)
+            .checked_div(f.bytes_per_ms)
+            .unwrap_or(0);
+        let latency = if f.ahead_of_control {
+            0
+        } else {
+            self.latency()
+        };
+        let at = self
+            .now
+            .saturating_add(latency + f.extra_delay_ms + transfer);
+        self.schedule(
+            at,
+            Ev::Deliver {
+                node: rn,
+                input: Input::StreamFrame {
+                    link: rl,
+                    transfer_id,
+                    bytes: frame,
+                },
+            },
+        );
     }
 
     fn close(&mut self, node: NodeId, link: LinkId) {

@@ -82,6 +82,7 @@ across a container restart) and thinks 300 ms before each move
 | `cut` | one member is cut off from everyone for 3 s | it reconnects and all finish with the same head |
 | `isolate` | the host is cut off from everyone for 20 s, past the election timeout | the others elect; after healing the old host follows; all finish with the same head |
 | `move` | a member's address changes mid-game (it leaves the first network) | everyone learns its new address; all finish with the same head |
+| `big` *(M12)* | 1 MiB states with every peer limited to 20 Mbit/s; at 2 peers also 16 MiB states at 50 Mbit/s | no false host change while states stream in; all finish with the same head |
 
-Not tested yet: large states (M12); discovery without an invite (M14).
+Not tested yet: discovery without an invite (M14).
 

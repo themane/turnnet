@@ -13,6 +13,8 @@
 #            timeout), then healed: the others elect; the old host follows
 #   move     a member's address changes (it leaves the first network and
 #            keeps only its address on a second one) in the middle of a game
+#   big      1 MiB states under a 20 Mbit/s limit (2 peers: also 16 MiB at
+#            50 Mbit/s); no false host change while states stream in
 # Each passes when every surviving peer ends with `ENDED Ended` and all of
 # them print the same DONE line.
 #
@@ -58,16 +60,17 @@ log_has() { tn_peer_log "$1" | grep -q "^$2"; }
 seq_list() { seq -s ' ' "$1" "$2"; }
 
 # Starts a game of n players; every peer keeps its blob at /tmp/blob.
-start_game() { # n moves remove_after
-  local n=$1 moves=$2 rm=$3 i inv
+start_game() { # n moves remove_after [pad bytes]
+  local n=$1 moves=$2 rm=$3 pad=${4:-0} i inv
   tn_up "$n"
   tn_peer_run 1 host --players "$n" --moves "$moves" --bind 0.0.0.0:7000 \
-    --invite-out /tmp/invite --blob /tmp/blob --remove-after "$rm" --timeout 240 --move-delay "$DELAY" 
+    --invite-out /tmp/invite --blob /tmp/blob --remove-after "$rm" --timeout 240 --move-delay "$DELAY" \
+    --pad "$pad" 
   tn_peer_wait 1 20 INVITE || { echo "    host gave no invite"; return 1; }
   inv=$(tn_exec 1 cat /tmp/invite)
   for ((i = 2; i <= n; i++)); do
     tn_peer_run "$i" join --invite "$inv" --moves "$moves" --bind 0.0.0.0:7000 \
-      --blob /tmp/blob --remove-after "$rm" --timeout 240 --move-delay "$DELAY" 
+      --blob /tmp/blob --remove-after "$rm" --timeout 240 --move-delay "$DELAY" --pad "$pad" 
   done
   for ((i = 1; i <= n; i++)); do tn_peer_wait "$i" 30 READY || { echo "    peer $i not ready"; dump 1; return 1; }; done
 }
@@ -134,6 +137,24 @@ sc_isolate() { # n
   fi
 }
 
+# Large states (plan P-4) under a bandwidth limit on every peer: 1 MiB
+# states at 20 Mbit/s; at 2 peers also 16 MiB states at 50 Mbit/s. Nobody
+# may suspect the host while a state streams in.
+sc_big() { # n
+  local n=$1 moves=$(($1 * 2)) i
+  start_game "$n" "$moves" 60 $((1024 * 1024 - 4096)) || return 1
+  for ((i = 1; i <= n; i++)); do tn_netem "$i" rate 20mbit delay 10ms; done
+  all_agree "$moves" $(seq_list 1 "$n") || return 1
+  for ((i = 1; i <= n; i++)); do log_has "$i" HOST_CHANGED && { echo "    peer $i: false host change"; return 1; }; done
+  if (( n == 2 )); then
+    tn_down
+    start_game 2 2 60 $((16 * 1024 * 1024 - 4096)) || return 1
+    tn_netem 1 rate 50mbit delay 10ms; tn_netem 2 rate 50mbit delay 10ms
+    all_agree 2 1 2 || return 1
+    ! log_has 1 HOST_CHANGED && ! log_has 2 HOST_CHANGED
+  fi
+}
+
 sc_move() { # n
   local n=$1 moves=$(($1 * 6)) i mover
   mover=$n
@@ -163,7 +184,7 @@ while (( $# )); do
   if [[ $1 == -- ]]; then shift; counts=("$@"); break; fi
   scenarios+=("$1"); shift
 done
-(( ${#scenarios[@]} )) || scenarios=(restart hostkill cut isolate move)
+(( ${#scenarios[@]} )) || scenarios=(restart hostkill cut isolate move big)
 (( ${#counts[@]} )) || counts=(2 4 8)
 
 tn_build_peer

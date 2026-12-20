@@ -77,6 +77,11 @@ impl RuntimeConfig {
     pub fn max_pending_outbound_bytes(&self) -> usize {
         MIN_PENDING_OUTBOUND_BYTES.max(self.session.max_frame_bytes.saturating_mul(2))
     }
+
+    /// Longest state stream accepted: one whole frame (plan P-4).
+    pub fn max_stream_bytes(&self) -> usize {
+        self.session.max_frame_bytes + turnnet_core::protocol::FRAME_HEADER_LEN
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

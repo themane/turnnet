@@ -520,6 +520,7 @@ Invites matter in sessions created with `JoinPolicy::RequireCapability`; an `Ope
 | Max action payload | 64 KiB | |
 | Max state payload | 1 MiB | Hard cap 16 MiB |
 | Max control message | 64 KiB | Library-owned; cannot be raised |
+| `state_transfer_timeout` | 30 s | *(M12)* A state larger than 64 KiB travels on its own stream; if it has not arrived this long after it was announced, the link is dropped and reconnect/sync recover |
 
 All timers are policy values and are not part of the wire protocol. Tune them for your game's pace.
 

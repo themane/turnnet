@@ -38,7 +38,7 @@ frame = length:u32be || envelope_bytes[length]
 - The default `max_frame_bytes` is 1 MiB + 64 KiB. The library hard cap is 16 MiB + 64 KiB. An application can lower these limits but cannot raise them.
 - Messages that do not carry state are also limited by `max_control_message_bytes`: 64 KiB by default and as the hard cap.
   - In Phase 1, state travels inline, so only `JoinAccept`, `ReconnectAccept`, `StateCommit` and `StateSyncResponse` may exceed it.
-  - Phase 2 moves large state to dedicated QUIC streams (`StateTransferBegin`).
+  - Since M12, a state-carrying message whose frame is larger than `max_control_message_bytes` goes on its own stream, announced by `STATE_TRANSFER_BEGIN` (§5.5).
 - Any framing error poisons the stream decoder, and the link must be closed. Stream framing cannot be resynchronized.
 - Iroh QUIC handles transport segmentation, so TurnNet does no packet fragmentation over QUIC (FRAME-003). Native nearby adapters may fragment below this layer (FRAME-004).
 
@@ -328,3 +328,30 @@ A dial that gets no answer fails after 5 s (`DIAL_TIMEOUT`); the core retries on
 - Each link is one QUIC connection with one long-lived bidirectional stream, opened by the dialer (Spec §12.1). QUIC announces a stream only once data is sent on it; the dialer's `HELLO` (§3.2) is that first data.
 - The stream carries TurnNet frames (§2) back to back, in both directions. Chunk boundaries mean nothing; the core reassembles frames.
 - A graceful close finishes the stream after the last queued frame, waits up to 2 s for the peer to acknowledge it, then closes the connection with code 0.
+
+### 5.5 State transfer streams *(M12, Decisions STREAM-001, plan P-4)*
+
+**When.** A `STATE_COMMIT`, `STATE_SYNC_RESPONSE`, `JOIN_ACCEPT` or `RECONNECT_ACCEPT` whose whole frame (length prefix included) is longer than `max_control_message_bytes` + 4 bytes. Smaller ones, and every other message, stay on the control stream. For the reference games (card games, Ludo) states are small, so this is rare.
+
+**Sender.** At the message's place in the control stream it sends `STATE_TRANSFER_BEGIN`:
+
+| Field | Value |
+|---|---|
+| `transfer_id` | 16 random bytes |
+| `commit_index` | The commit the state belongs to (the last commit carried; 0 if none) |
+| `representation_kind`, `representation_hash` | Of the carried head state (0 and empty if none) |
+| `declared_length` | Length of the whole frame, prefix included |
+
+Then it opens a new unidirectional QUIC stream on the same connection and writes the 16-byte `transfer_id` followed by the whole frame, and finishes the stream.
+
+**Receiver.**
+
+1. A `BEGIN` is accepted only after the `HELLO` exchange. `transfer_id` must be 16 bytes; `declared_length` must be above 4 and at most `max_frame_bytes` + 4. Otherwise the link is closed (`ERROR{FRAME_TOO_LARGE}`).
+2. Every later control message from the link, a later `BEGIN` included, is held in order until the state arrives. At most 1 024 are held, or the link is closed. Held messages from the bound peer still count as signs of life, so a state that takes long to arrive does not make the sender look dead. A held heartbeat from the host also cancels a pending suspicion.
+3. The state stream is read with a size cap of `max_frame_bytes` + 4 bytes: a longer stream closes the connection (QUIC close code 2) while it is read, before it is all buffered.
+4. The frame must have exactly `declared_length` bytes, a length prefix that agrees, decode as a state-carrying message, and carry the `BEGIN`'s `commit_index` and `representation_hash`. It is then handled as if it had arrived inline, and the held messages after it are handled in order.
+5. Streams are not ordered with the control stream, so a stream may arrive before its `BEGIN`. Up to 4 such stream frames per link wait for their `BEGIN`; a fifth, or a repeated `transfer_id`, closes the link.
+6. A `BEGIN` whose state has not arrived, or an early stream whose `BEGIN` has not, after `state_transfer_timeout` (default 30 s) closes the link. The normal reconnect and state sync then recover.
+
+Any failure raises `Diagnostic::TransferFailed{link, detail}`. A graceful close of a link waits up to 2 s for its state streams to be written and acknowledged.
+

@@ -281,6 +281,7 @@ impl SessionCore {
         for link in expired {
             self.fail_link(cx, link, CloseReason::Timeout);
         }
+        self.tick_transfers(cx);
         self.tick_join(cx);
         self.tick_actions(cx);
         self.tick_sync();

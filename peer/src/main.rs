@@ -33,6 +33,7 @@
 //!   turnnet-peer join    --invite HEX --moves M [common]
 //!   turnnet-peer restore --blob PATH --moves M [common]
 //! common: [--bind ADDR] [--timeout S] [--blob PATH] [--remove-after S] [--move-delay MS]
+//!         [--pad BYTES]
 
 use std::io::Write;
 use std::process::ExitCode;
@@ -72,6 +73,9 @@ struct Args {
     /// Thinking time before each move, so a game lasts long enough for a
     /// fault to land in the middle of it.
     move_delay: Duration,
+    /// Pad every state to this many bytes (large-state tests, plan P-4).
+    /// Above 1 MiB the session limits are raised to the 16 MiB hard cap.
+    pad: u32,
 }
 
 fn parse() -> Result<Args, String> {
@@ -93,6 +97,7 @@ fn parse() -> Result<Args, String> {
         timeout: Duration::from_secs(120),
         remove_after: Duration::from_secs(10),
         move_delay: Duration::ZERO,
+        pad: 0,
     };
     while let Some(flag) = it.next() {
         let v = it.next().ok_or(format!("{flag} needs a value"))?;
@@ -110,6 +115,7 @@ fn parse() -> Result<Args, String> {
             "--bind" => a.bind = Some(v.parse().map_err(|_| "bad --bind")?),
             "--timeout" => a.timeout = secs(&v)?,
             "--remove-after" => a.remove_after = secs(&v)?,
+            "--pad" => a.pad = v.parse().map_err(|_| "bad --pad")?,
             "--move-delay" => {
                 a.move_delay = Duration::from_millis(v.parse().map_err(|_| "bad --move-delay")?)
             }
@@ -229,13 +235,24 @@ async fn main() -> ExitCode {
 }
 
 async fn run(a: &Args) -> Result<String, String> {
+    let mut session = turnnet_core::config::SessionConfig::default();
+    if a.pad as usize > session.max_state_payload {
+        session.max_state_payload = 16 * 1024 * 1024;
+        session.max_frame_bytes = 16 * 1024 * 1024 + 64 * 1024;
+    }
     let rt = TurnNetRuntime::start(RuntimeConfig {
         bind: a.bind,
+        session,
         ..Default::default()
     })
     .await
     .map_err(|e| e.to_string())?;
-    let game = Box::new(RecordingGame::with_rules(Rules::Counter));
+    let rules = if a.pad > 0 {
+        Rules::PaddedCounter(a.pad)
+    } else {
+        Rules::Counter
+    };
+    let game = Box::new(RecordingGame::with_rules(rules));
     let policy = Box::new(TrustedFullReplication);
     let client = ClientOptions {
         app_id: APP.to_vec(),

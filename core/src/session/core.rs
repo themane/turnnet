@@ -2,8 +2,6 @@
 
 use std::collections::BTreeMap;
 
-use bytes::Bytes;
-
 use super::convert;
 use super::dedupe::Dedupe;
 use super::events::{CommandError, Diagnostic, PeerConnectivity, SessionEvent};
@@ -446,6 +444,11 @@ impl SessionCore {
             Input::Frame { link, bytes } => self.on_bytes(&mut cx, link, &bytes),
             Input::Discovery(ev) => self.on_discovery(&mut cx, ev),
             Input::LocalRouteChanged(route) => self.on_local_route_changed(&mut cx, route),
+            Input::StreamFrame {
+                link,
+                transfer_id,
+                bytes,
+            } => self.on_stream_frame(&mut cx, link, transfer_id, bytes),
             Input::Tick => self.on_tick(&mut cx),
             Input::Command(c) => self.on_command(&mut cx, c),
         }
@@ -649,6 +652,9 @@ impl SessionCore {
                 consider(d);
             }
         }
+        for t in self.transfer_deadlines() {
+            consider(t);
+        }
         if let Some(t) = self.join.as_ref().and_then(|j| j.next_deadline()) {
             consider(t);
         }
@@ -716,10 +722,7 @@ impl SessionCore {
 
     pub(super) fn send_env(&mut self, cx: &mut Cx<'_>, link: LinkId, env: &pb::Envelope) {
         match crate::protocol::encode_envelope(env, &self.env.config.frame_limits()) {
-            Ok(frame) => cx.out.push(Output::Send {
-                link,
-                frame: Bytes::from(frame),
-            }),
+            Ok(frame) => self.send_frame(cx, link, env, frame),
             Err(e) => cx.diag(Diagnostic::MalformedFrame {
                 link,
                 detail: format!("outbound: {e}"),

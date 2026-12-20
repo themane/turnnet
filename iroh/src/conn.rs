@@ -13,7 +13,7 @@ use bytes::Bytes;
 use iroh::endpoint::{Connection, ConnectionError, ReadError, RecvStream, SendStream, VarInt};
 use tokio::sync::mpsc;
 use turnnet_core::routes::TransportIdentity;
-use turnnet_core::session::{CloseReason, ConnectId, LinkDownReason, LinkId};
+use turnnet_core::session::{CloseReason, ConnectId, LinkDownReason, LinkId, TransferId};
 
 use crate::route::identity_of;
 use crate::runtime::close_code;
@@ -43,6 +43,12 @@ pub(crate) enum LinkEvent {
         link: LinkId,
         bytes: Bytes,
     },
+    /// A whole state frame read from its own uni stream (plan P-4).
+    Stream {
+        link: LinkId,
+        transfer_id: TransferId,
+        bytes: Bytes,
+    },
     Down {
         link: LinkId,
         reason: LinkDownReason,
@@ -51,6 +57,7 @@ pub(crate) enum LinkEvent {
 
 enum WriteOp {
     Frame(Bytes),
+    Stream(TransferId, Bytes),
     Close(CloseReason),
 }
 
@@ -69,9 +76,19 @@ impl std::fmt::Debug for WriteOp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Frame(b) => write!(f, "Frame({} bytes)", b.len()),
+            Self::Stream(_, b) => write!(f, "Stream({} bytes)", b.len()),
             Self::Close(r) => write!(f, "Close({r:?})"),
         }
     }
+}
+
+/// Per-link byte limits.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LinkLimits {
+    /// Frames queued but not yet written (plan D-8).
+    pub outbound: usize,
+    /// Longest state stream accepted (one whole frame, plan P-4).
+    pub stream: usize,
 }
 
 /// The link's outbound queue is over its byte limit (plan D-8).
@@ -91,6 +108,21 @@ impl LinkWriter {
         // A closed channel means the writer already stopped (the link is going
         // down; the reader reports it).
         if self.tx.send(WriteOp::Frame(frame)).is_err() {
+            self.pending.fetch_sub(len, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    /// Queues a whole frame for its own uni stream (plan P-4). Counts
+    /// against the same outbound limit as control frames.
+    pub(crate) fn send_stream(&self, id: TransferId, frame: Bytes) -> Result<(), Overflow> {
+        let len = frame.len();
+        let before = self.pending.fetch_add(len, Ordering::SeqCst);
+        if before + len > self.limit {
+            self.pending.fetch_sub(len, Ordering::SeqCst);
+            return Err(Overflow);
+        }
+        if self.tx.send(WriteOp::Stream(id, frame)).is_err() {
             self.pending.fetch_sub(len, Ordering::SeqCst);
         }
         Ok(())
@@ -125,8 +157,12 @@ pub(crate) async fn start_link(
     link: LinkId,
     connect: Option<ConnectId>,
     events: mpsc::Sender<LinkEvent>,
-    limit: usize,
+    limits: LinkLimits,
 ) {
+    let LinkLimits {
+        outbound: limit,
+        stream: max_stream_bytes,
+    } = limits;
     let (tx, rx) = mpsc::unbounded_channel();
     let pending = Arc::new(AtomicUsize::new(0));
     let task = tokio::spawn(write_loop(conn.clone(), send, rx, pending.clone()));
@@ -148,6 +184,12 @@ pub(crate) async fn start_link(
         conn.close(VarInt::from_u32(close_code::REFUSED), b"");
         return;
     }
+    tokio::spawn(accept_streams(
+        conn.clone(),
+        link,
+        events.clone(),
+        max_stream_bytes,
+    ));
     tokio::spawn(read_loop(recv, link, events));
 }
 
@@ -179,8 +221,19 @@ async fn write_loop(
     mut rx: mpsc::UnboundedReceiver<WriteOp>,
     pending: Arc<AtomicUsize>,
 ) {
+    let mut streams = tokio::task::JoinSet::new();
     while let Some(op) = rx.recv().await {
         match op {
+            WriteOp::Stream(id, frame) => {
+                // Its own stream, so the control stream keeps moving.
+                let conn = conn.clone();
+                let pending = pending.clone();
+                streams.spawn(async move {
+                    let len = frame.len();
+                    let _ = write_stream(&conn, id, &frame).await;
+                    pending.fetch_sub(len, Ordering::SeqCst);
+                });
+            }
             WriteOp::Frame(b) => {
                 let len = b.len();
                 let ok = send.write_all(&b).await.is_ok();
@@ -190,6 +243,11 @@ async fn write_loop(
                 }
             }
             WriteOp::Close(reason) => {
+                // State streams already handed out finish first.
+                let _ = tokio::time::timeout(CLOSE_FLUSH, async {
+                    while streams.join_next().await.is_some() {}
+                })
+                .await;
                 if send.finish().is_ok() {
                     let _ = tokio::time::timeout(CLOSE_FLUSH, send.stopped()).await;
                 }
@@ -205,6 +263,51 @@ async fn write_loop(
     }
     // The driver dropped the writer without closing: drop the link.
     conn.close(VarInt::from_u32(close_code::NORMAL), b"");
+}
+
+/// One uni stream: the 16-byte transfer id, then the whole frame.
+async fn write_stream(conn: &Connection, id: TransferId, frame: &[u8]) -> Result<(), ()> {
+    let mut s = conn.open_uni().await.map_err(|_| ())?;
+    s.write_all(&id.0).await.map_err(|_| ())?;
+    s.write_all(frame).await.map_err(|_| ())?;
+    s.finish().map_err(|_| ())?;
+    let _ = tokio::time::timeout(CLOSE_FLUSH, s.stopped()).await;
+    Ok(())
+}
+
+/// Accepts the link's state streams. A stream longer than the frame limit
+/// (checked while reading, before it is all buffered) closes the link.
+async fn accept_streams(
+    conn: Connection,
+    link: LinkId,
+    events: mpsc::Sender<LinkEvent>,
+    max_stream_bytes: usize,
+) {
+    while let Ok(mut r) = conn.accept_uni().await {
+        let conn = conn.clone();
+        let events = events.clone();
+        tokio::spawn(async move {
+            let mut id = [0u8; 16];
+            if r.read_exact(&mut id).await.is_err() {
+                return;
+            }
+            match r.read_to_end(max_stream_bytes).await {
+                Ok(bytes) => {
+                    let _ = events
+                        .send(LinkEvent::Stream {
+                            link,
+                            transfer_id: TransferId(id),
+                            bytes: Bytes::from(bytes),
+                        })
+                        .await;
+                }
+                Err(iroh::endpoint::ReadToEndError::TooLong) => {
+                    conn.close(VarInt::from_u32(close_code::VIOLATION), b"stream too long");
+                }
+                Err(_) => {}
+            }
+        });
+    }
 }
 
 async fn read_loop(mut recv: RecvStream, link: LinkId, events: mpsc::Sender<LinkEvent>) {
@@ -252,7 +355,19 @@ mod tests {
         let (_, s, r) = open_control(conn.clone()).await.unwrap();
         let (tx, mut rx) = mpsc::channel(4);
         let limit = 1024 * 1024;
-        start_link(conn, s, r, LinkId(0), Some(ConnectId(0)), tx, limit).await;
+        start_link(
+            conn,
+            s,
+            r,
+            LinkId(0),
+            Some(ConnectId(0)),
+            tx,
+            LinkLimits {
+                outbound: limit,
+                stream: limit,
+            },
+        )
+        .await;
         let Some(LinkEvent::Up { writer, .. }) = rx.recv().await else {
             panic!("no Up event");
         };

@@ -16,7 +16,7 @@ use turnnet_core::session::{
     ConnectRequest, Input, LinkDownReason, LinkId, Millis, Output, SessionCore, SessionState,
 };
 
-use crate::conn::{LinkEvent, LinkWriter, accept_control, open_control, start_link};
+use crate::conn::{LinkEvent, LinkLimits, LinkWriter, accept_control, open_control, start_link};
 use crate::handle::{Request, RuntimeDiagnostic, SessionHandle, Snapshot};
 use crate::route::IrohRoute;
 use crate::runtime::{Inner, close_code};
@@ -216,6 +216,26 @@ impl Driver {
                         });
                     }
                 }
+                Output::SendStream {
+                    link,
+                    transfer_id,
+                    frame,
+                } => {
+                    let Some(w) = self.links.get(&link) else {
+                        continue;
+                    };
+                    if w.send_stream(transfer_id, frame).is_err() {
+                        if let Some(w) = self.links.remove(&link) {
+                            w.abort(close_code::OVERFLOW);
+                        }
+                        self.out_diagnostics
+                            .push(RuntimeDiagnostic::LinkOverflow { link });
+                        self.queued.push_back(Input::LinkDown {
+                            link,
+                            reason: LinkDownReason::Failed,
+                        });
+                    }
+                }
                 Output::Connect(req) => self.connect(req),
                 Output::Close { link, reason } => {
                     if let Some(w) = self.links.remove(&link)
@@ -233,6 +253,13 @@ impl Driver {
         }
     }
 
+    fn link_limits(&self) -> LinkLimits {
+        LinkLimits {
+            outbound: self.inner.config.max_pending_outbound_bytes(),
+            stream: self.inner.config.max_stream_bytes(),
+        }
+    }
+
     fn alloc_link(&mut self) -> LinkId {
         let l = LinkId(self.next_link);
         self.next_link += 1;
@@ -243,14 +270,14 @@ impl Driver {
         let link = self.alloc_link();
         let inner = self.inner.clone();
         let tx = self.link_tx.clone();
-        let limit = self.inner.config.max_pending_outbound_bytes();
+        let limits = self.link_limits();
         tokio::spawn(async move {
             let res = match inner.dial(&req.route).await {
                 Ok(conn) => open_control(conn).await.map_err(|e| e.to_string()),
                 Err(e) => Err(e.to_string()),
             };
             match res {
-                Ok((c, s, r)) => start_link(c, s, r, link, Some(req.id), tx, limit).await,
+                Ok((c, s, r)) => start_link(c, s, r, link, Some(req.id), tx, limits).await,
                 Err(reason) => {
                     let _ = tx
                         .send(LinkEvent::ConnectFailed {
@@ -266,12 +293,12 @@ impl Driver {
     fn on_incoming(&mut self, conn: Connection) {
         let link = self.alloc_link();
         let tx = self.link_tx.clone();
-        let limit = self.inner.config.max_pending_outbound_bytes();
+        let limits = self.link_limits();
         tokio::spawn(async move {
             // An accepted connection that never opens its control stream is
             // closed by `accept_control`; the core never hears of it.
             if let Some((c, s, r)) = accept_control(conn).await {
-                start_link(c, s, r, link, None, tx, limit).await;
+                start_link(c, s, r, link, None, tx, limits).await;
             }
         });
     }
@@ -302,6 +329,19 @@ impl Driver {
                 // Frames of a link the core closed are dropped.
                 if self.links.contains_key(&link) {
                     self.input(Input::Frame { link, bytes });
+                }
+            }
+            LinkEvent::Stream {
+                link,
+                transfer_id,
+                bytes,
+            } => {
+                if self.links.contains_key(&link) {
+                    self.input(Input::StreamFrame {
+                        link,
+                        transfer_id,
+                        bytes,
+                    });
                 }
             }
             LinkEvent::Down { link, reason } => {

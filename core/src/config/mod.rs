@@ -57,6 +57,9 @@ pub struct SessionConfig {
     pub message_dedupe_window: usize,
     /// Whether this device may become host after a migration. Lifecycle may flip it.
     pub host_capable: bool,
+    /// Longest a large state may take on its own stream after its
+    /// `STATE_TRANSFER_BEGIN` before the link is dropped (plan P-4).
+    pub state_transfer_timeout_ms: u64,
 }
 
 impl Default for SessionConfig {
@@ -78,6 +81,7 @@ impl Default for SessionConfig {
             max_action_payload: 64 * 1024,
             message_dedupe_window: 4096,
             host_capable: true,
+            state_transfer_timeout_ms: 30_000,
         }
     }
 }

@@ -203,7 +203,7 @@ Not tested in Phases 2–3: phones, real Wi-Fi routers, multicast-blocking route
 | M9 ✅ | Workspace: `rust-version` 1.91, `iroh` 1.7 pinned, `turnnet-iroh` crate, endpoint with ALPN `turnnet/2` and relay disabled, `IrohAddress` codec (P-2) with golden vectors, `protocol.md` updated | endpoint starts with no Internet; wrong ALPN refused; route codec round-trip and rejects malformed input |
 | M10 ✅ | Connection manager, control stream, driver loop, `SessionHandle` (P-1); `turnnet-peer` and the first Docker scenario (P-6) | in-process create/join-by-invite/actions/leave at every count 2–8; failure paths of §7; Docker join-and-play at 2, 4, 8 |
 | M11 ✅ | Full mesh over Iroh, route book, `LocalRouteChanged` (P-3), host death and reconnect over Iroh | sim tests for P-3; in-process and Docker host kill → migration, kill + restart → reconnect, partition + heal, at 2, 4, 8 |
-| M12 | State transfer streams (P-4): core and sim first, then Iroh streams | sim suite of §6 at 2, 4, 8 over seeds; in-process 1 MiB and 16 MiB; Docker large state under a bandwidth limit with no false host suspicion |
+| M12 ✅ | State transfer streams (P-4): core and sim first, then Iroh streams | sim suite of §6 at 2, 4, 8 over seeds; in-process 1 MiB and 16 MiB; Docker large state under a bandwidth limit with no false host suspicion |
 | M13 | Diagnostics and path events (step 22): path type, connection-loss reasons, redaction; Phase 2 docs sync and "as built" | diagnostics tests incl. redaction; full Docker suite; **Phase 2 done** |
 | M14 | mDNS address lookup (P-5), session probe over Iroh, `discover()`/`join_discovered()` | Docker discovery and join at 2, 4, 8; two hosts on one LAN both found; non-TurnNet endpoints ignored; probe timeouts reported as LAN diagnostics (LAN-005) |
 | M15 | Offline LAN acceptance (steps 25–26): `--internal` network, relay disabled, discovery + play + migration + reconnect; Docker fault soak; docs sync and "as built" | Spec §65 "Local LAN" items that do not need phones; **Phase 3 done**; then write the Android plan |
@@ -280,4 +280,26 @@ Built on branch `m11-mesh-reconnect` (2026-12-20).
   - A 300 ms thinking time per move makes a game last long enough for a fault to land mid-game. Without it, the game was over before the fault.
 - **Checks run (2026-12-20):** `cargo fmt --check`, clippy with `-D warnings`, `cargo test --workspace` (285 passed) and with `unredacted-debug` (284), the release soak (5 sweeps, now with 600 route-change runs), `iroh/offline-test.sh` (52 tests, no network), the in-process fault tests five times in a row, `docker/faults.sh` (all 5 scenarios at 2, 4 and 8 peers, plus its negative control, twice: before and after the removal-policy change) and `docker/play.sh` at 2, 4 and 8.
 - **Not done in M11, as planned:** state streams (M12), path diagnostics (M13), discovery (M14). In-process tests cannot partition loopback or change its address; those run only in Docker.
+
+### M12 as built: deviations from this plan
+
+Built on branch `m12-state-streams` (2026-12-20).
+
+- **What exists:**
+  - Core: `Output::SendStream`, `Input::StreamFrame`, `TransferId`, `SessionConfig::state_transfer_timeout_ms` (30 s) and `Diagnostic::TransferFailed`, in `core/src/session/transfer.rs`. The wire rules are in `protocol.md` §5.5.
+  - Simulator: state streams as a separate channel with `StreamFaults` (extra delay, bandwidth, lost streams, streams ahead of their BEGIN), and the `Rules::PaddedCounter(bytes)` fixture.
+  - Iroh: each large state goes on its own unidirectional QUIC stream, read with a size cap.
+  - `turnnet-peer --pad BYTES`, and the `big` scenario in `docker/faults.sh`.
+- **Design refined while building (all inside P-4, no further wire change):**
+  - A `BEGIN` that arrives while another transfer is still in progress waits in line with the other held messages. The plan's "one open transfer per link" would have dropped the link when two large commits were in flight at once, and the simulator found exactly that.
+  - Streams can overtake their `BEGIN` (QUIC streams are not ordered with each other), so up to 4 early stream frames per link wait for their `BEGIN`. The plan said one.
+  - A `BEGIN` before the `HELLO` exchange is refused like any other message, so an unauthenticated peer cannot make a link hold messages.
+  - A held heartbeat from the host also cancels a pending suspicion, not only marking it alive.
+  - The simulator's delivery recorder, used by the hidden-state boundary checks, now decodes frames up to the 16 MiB hard cap. Before, it would have silently skipped any state above 1 MiB.
+- **Measured (the question from the plan's §6):** with 1 MiB states and every Docker peer limited to 20 Mbit/s, and with 16 MiB states at 50 Mbit/s with 2 peers, nobody suspected the host and all peers finished on the same head. In the simulator, a state stream delayed 10 s (past the election timeout) caused no suspicion and no new term.
+- **Checks run (2026-12-20):** `cargo fmt --check`, clippy with `-D warnings`, `cargo test --workspace` (300 passed) and with `unredacted-debug` (299), the release soak (6 sweeps, now with 600 state-stream runs), `iroh/offline-test.sh` (57 tests, no network), the in-process stream tests three times in a row, `docker/play.sh` and all six `docker/faults.sh` scenarios at 2, 4 and 8 peers with both negative controls (35 checks). Covered by tests:
+  - Simulator: 9 tests at 2, 4 and 8 players over seeds (large states on streams, small states inline, slow streams, streams ahead of their BEGIN, lost streams timing out and recovering, 16 MiB, broken transfers, transfers that never finish, BEGIN before HELLO), plus a 600-run soak.
+  - In-process over Iroh: 1 MiB states at 2, 4 and 8 players with a late joiner, a 16 MiB state, and an oversized stream closing the link.
+  - Docker: `big` at 2, 4 and 8.
+- **Not done in M12, as planned:** path diagnostics (M13), discovery (M14).
 
