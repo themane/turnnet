@@ -48,7 +48,7 @@ play() { # n "netem args or empty"
   tn_peer_wait 1 20 INVITE || { echo "  FAIL host gave no invite"; tn_peer_log 1; FAILS=$((FAILS + 1)); tn_down; return; }
   inv=$(tn_exec 1 cat /tmp/invite)
   for ((i = 2; i <= n; i++)); do
-    tn_peer_run "$i" join --invite "$inv" --bind 0.0.0.0:7000 --timeout 120
+    tn_peer_run "$i" join --invite "$inv" --moves "$moves" --bind 0.0.0.0:7000 --timeout 120
   done
   check "every peer ends cleanly" all_ended "$n"
   check "all $n peers agree on the final head ($moves moves)" same_done "$n" "$moves"
@@ -63,7 +63,7 @@ control() {
   tn_peer_run 1 host --players 2 --moves 1000 --bind 0.0.0.0:7000 --invite-out /tmp/invite --timeout 15
   tn_peer_wait 1 20 INVITE || return 1
   inv=$(tn_exec 1 cat /tmp/invite)
-  tn_peer_run 2 join --invite "$inv" --bind 0.0.0.0:7000 --timeout 15
+  tn_peer_run 2 join --invite "$inv" --moves 1000 --bind 0.0.0.0:7000 --timeout 15
   tn_peer_wait 2 20 READY || return 1
   tn_kill 2
   tn_peer_wait 1 30 "ENDED\|FAIL" || return 1

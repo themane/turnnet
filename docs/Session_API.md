@@ -78,6 +78,7 @@ pub enum Input {
     ConnectFailed { connect: ConnectId },
     Frame { link, bytes: Bytes },
     Discovery(DiscoveryEvent),      // EndpointFound(route) | EndpointLost(route)
+    LocalRouteChanged(RouteDescriptor),  // M11 (P-3)
     Tick,
     Command(Command),
 }
@@ -90,6 +91,7 @@ pub enum Input {
 | `ConnectFailed` | The dial for `connect` failed. |
 | `Frame` | Bytes read from the link, in **any chunking**. The core reassembles frames. A bad frame closes that link and produces a `Diagnostic`; it never fails the call. |
 | `Discovery` | The platform found or lost an advertising endpoint. |
+| `LocalRouteChanged(route)` *(M11)* | This device's own route changed: same transport identity, new addresses. The core tells the members (protocol.md §3.9) and uses it from now on; it raises `Diagnostic::LocalRouteChanged{route_generation}`. A route equal to the current one is ignored. `turnnet-iroh` sends this itself when the endpoint's addresses change. |
 | `Tick` | Call at or after `next_deadline()`. Extra ticks are harmless. |
 
 `handle` never returns `Result`. Bad input becomes a `Diagnostic`, a closed link, or an event.
@@ -248,6 +250,7 @@ pub fn is_host(&self) -> bool;
 pub fn commit_chain(&self) -> Option<&CommitChain>;
 pub fn roster(&self) -> Option<&Roster>;
 pub fn head_state(&self) -> Option<&StateRepresentation>;
+pub fn known_route(&self, peer: PeerId) -> Option<(&RouteDescriptor, u64)>;  // M11: route + generation; own peer: own route
 pub fn invite_uses(&self, id: InviteId) -> Option<u32>;    // host that issued it
 pub fn next_deadline(&self) -> Option<Millis>;
 pub fn export_recovery_blob(&self) -> Option<Vec<u8>>;     // M7; None without a live session

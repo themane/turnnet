@@ -340,6 +340,11 @@ pub enum Diagnostic {
     ConnectFailed {
         purpose: &'static str,
     },
+    /// This device's route changed (`Input::LocalRouteChanged`); members were
+    /// told with this generation. `0` before this device is a member.
+    LocalRouteChanged {
+        route_generation: u64,
+    },
     ClockWentBackwards,
     /// This device, a returning former host, dropped commits it authored that
     /// no other peer held, and adopted the new host's chain instead (C-13).

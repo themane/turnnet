@@ -127,6 +127,13 @@ pub enum Input {
         bytes: Bytes,
     },
     Discovery(DiscoveryEvent),
+    /// This device's own route changed: same transport identity, new
+    /// addresses (a new Wi-Fi address after a DHCP renewal, say). The core
+    /// raises its own `route_generation`, tells every linked member with
+    /// `PEER_ROUTE_UPDATE`, and uses the new route from now on (Spec §10.2,
+    /// plan P-3). Membership does not change. A route equal to the current
+    /// one is ignored.
+    LocalRouteChanged(RouteDescriptor),
     /// Call at or after `next_deadline()`.
     Tick,
     Command(Command),

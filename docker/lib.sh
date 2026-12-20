@@ -59,13 +59,34 @@ tn_up() {
   done
 }
 
-# Remove every harness container and the network. Safe to call twice.
+# Remove every harness container and network. Safe to call twice.
 tn_down() {
   local ids
   ids=$(docker ps -aq --filter "label=$TN_LABEL")
   [[ -n $ids ]] && docker rm -f $ids >/dev/null
   docker network rm "$TN_NET" >/dev/null 2>&1 || true
+  docker network rm "$TN_NET2" >/dev/null 2>&1 || true
 }
+
+# A second network for address changes. Peer i gets $TN_PREFIX2.(10+i) on it.
+TN_NET2=${TN_NET2:-turnnet-test2}
+TN_PREFIX2=${TN_PREFIX2:-10.232.0}
+tn_ip2() { echo "$TN_PREFIX2.$((10 + $1))"; }
+
+# Connect peers 1..N to the second network too (every peer gains an address).
+tn_net2_join() {
+  local n=$1 i internal=()
+  [[ ${TN_INTERNAL:-0} == 1 ]] && internal=(--internal)
+  docker network create "${internal[@]}" --subnet "$TN_PREFIX2.0/24" --label "$TN_LABEL" "$TN_NET2" >/dev/null
+  for ((i = 1; i <= n; i++)); do
+    docker network connect --ip "$(tn_ip2 "$i")" "$TN_NET2" "$(tn_name "$i")"
+  done
+}
+
+# Peer i leaves the first network: its first address is gone and it keeps
+# only its second-network address, like a phone that moved to another Wi-Fi
+# address. Its process keeps running.
+tn_net1_leave() { docker network disconnect "$TN_NET" "$(tn_name "$1")"; }
 
 # Shape peer i's outgoing traffic, e.g. tn_netem 3 delay 100ms loss 10%.
 tn_netem() { local i=$1; shift; tn_exec "$i" tc qdisc replace dev eth0 root netem "$@"; }
@@ -111,7 +132,7 @@ tn_peer_run() {
   local i=$1; shift
   local args
   printf -v args '%q ' "$@"
-  docker exec -d "$(tn_name "$i")" sh -c "turnnet-peer $args >/tmp/peer.log 2>&1"
+  docker exec -d -e "TN_PEER_DEBUG=${TN_PEER_DEBUG:-0}" "$(tn_name "$i")" sh -c "turnnet-peer $args >/tmp/peer.log 2>&1"
 }
 
 # Peer i's turnnet-peer output so far.

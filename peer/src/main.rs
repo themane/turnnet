@@ -7,80 +7,132 @@
 //! ```text
 //! INVITE <hex>                       host: the invite, also written to --invite-out
 //! JOINED                             a joiner was admitted
+//! RESTORED                           restore: the session is back from the blob
 //! READY players=<n>                  everyone joined and the mesh is complete
 //! MOVE at counter=<v> ...            this device moves (its turn)
+//! HOST_CHANGED term=<t>              a new host took over
+//! REMOVED_PEER                       this device, as host, removed a member that stayed out of touch
+//! RECONNECTED                        this device got back to its host
+//! ROUTE_CHANGED generation=<g>       this device's own address changed
+//! PEER_ROUTE_CHANGED generation=<g>  another member's address changed
 //! DONE counter=<v> commit=<i> state_version=<s> hash=<hex>
 //! ENDED <reason>                     the session ended; the process exits 0
 //! FAIL <why>                         something went wrong; the process exits 1
 //! ```
 //!
+//! Game rules (all app-side, as in a real game): active members move in join
+//! order, one move each. When the counter reaches `--moves`, the current host
+//! waits until every other member is linked and has acknowledged the head,
+//! prints `DONE` and ends the session. The current host removes a member that
+//! was not `Connected` for `--remove-after` seconds. A move the core refused
+//! because the state moved on (`StaleContext`) or the host is changing is
+//! tried again on this device's next turn.
+//!
 //! Usage:
-//!   turnnet-peer host --players N [--moves M] [--invite-out PATH] [--bind ADDR] [--timeout S]
-//!   turnnet-peer join --invite HEX [--bind ADDR] [--timeout S]
+//!   turnnet-peer host    --players N [--moves M] [--invite-out PATH] [common]
+//!   turnnet-peer join    --invite HEX --moves M [common]
+//!   turnnet-peer restore --blob PATH --moves M [common]
+//! common: [--bind ADDR] [--timeout S] [--blob PATH] [--remove-after S] [--move-delay MS]
 
 use std::io::Write;
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use turnnet_core::config::{ClientOptions, CreateSessionOptions};
+use turnnet_core::ids::PeerId;
 use turnnet_core::invite::{InviteOptions, TurnNetInvite};
 use turnnet_core::membership::MemberStatus;
-use turnnet_core::session::{Command, PeerConnectivity, SessionEvent};
+use turnnet_core::session::{
+    ActionRejectReason, Command, Diagnostic, PeerConnectivity, PeerView, SessionEvent,
+};
 use turnnet_core::visibility::TrustedFullReplication;
-use turnnet_iroh::{RuntimeConfig, SessionHandle, Snapshot, TurnNetRuntime};
+use turnnet_iroh::{RuntimeConfig, RuntimeDiagnostic, SessionHandle, Snapshot, TurnNetRuntime};
 use turnnet_sim::{Counter, RecordingGame, Rules};
 
 const APP: &[u8] = b"turnnet.peer.counter";
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Role {
+    Host,
+    Join,
+    Restore,
+}
+
 #[derive(Debug)]
 struct Args {
-    host: bool,
+    role: Role,
     players: u32,
     moves: u64,
     invite: Option<String>,
     invite_out: Option<String>,
+    blob: Option<String>,
     bind: Option<std::net::SocketAddr>,
     timeout: Duration,
+    remove_after: Duration,
+    /// Thinking time before each move, so a game lasts long enough for a
+    /// fault to land in the middle of it.
+    move_delay: Duration,
 }
 
 fn parse() -> Result<Args, String> {
     let mut it = std::env::args().skip(1);
-    let role = it.next().ok_or("missing role: host or join")?;
+    let role = match it.next().as_deref() {
+        Some("host") => Role::Host,
+        Some("join") => Role::Join,
+        Some("restore") => Role::Restore,
+        r => return Err(format!("role must be host, join or restore, got {r:?}")),
+    };
     let mut a = Args {
-        host: match role.as_str() {
-            "host" => true,
-            "join" => false,
-            r => return Err(format!("unknown role {r}")),
-        },
+        role,
         players: 0,
         moves: 0,
         invite: None,
         invite_out: None,
+        blob: None,
         bind: None,
         timeout: Duration::from_secs(120),
+        remove_after: Duration::from_secs(10),
+        move_delay: Duration::ZERO,
     };
     while let Some(flag) = it.next() {
         let v = it.next().ok_or(format!("{flag} needs a value"))?;
+        let secs = |v: &str| {
+            v.parse()
+                .map(Duration::from_secs)
+                .map_err(|_| format!("bad {flag}"))
+        };
         match flag.as_str() {
             "--players" => a.players = v.parse().map_err(|_| "bad --players")?,
             "--moves" => a.moves = v.parse().map_err(|_| "bad --moves")?,
             "--invite" => a.invite = Some(v),
             "--invite-out" => a.invite_out = Some(v),
+            "--blob" => a.blob = Some(v),
             "--bind" => a.bind = Some(v.parse().map_err(|_| "bad --bind")?),
-            "--timeout" => a.timeout = Duration::from_secs(v.parse().map_err(|_| "bad --timeout")?),
+            "--timeout" => a.timeout = secs(&v)?,
+            "--remove-after" => a.remove_after = secs(&v)?,
+            "--move-delay" => {
+                a.move_delay = Duration::from_millis(v.parse().map_err(|_| "bad --move-delay")?)
+            }
             f => return Err(format!("unknown flag {f}")),
         }
     }
-    if a.host && !(2..=8).contains(&a.players) {
-        return Err("--players must be 2..8".into());
+    match a.role {
+        Role::Host if !(2..=8).contains(&a.players) => return Err("--players must be 2..8".into()),
+        Role::Host if a.moves == 0 => a.moves = u64::from(a.players) * 3,
+        Role::Join if a.invite.is_none() => return Err("join needs --invite".into()),
+        Role::Restore if a.blob.is_none() => return Err("restore needs --blob".into()),
+        _ => {}
     }
-    if a.host && a.moves == 0 {
-        a.moves = u64::from(a.players) * 3;
-    }
-    if !a.host && a.invite.is_none() {
-        return Err("join needs --invite".into());
+    if a.moves == 0 {
+        return Err("--moves is required".into());
     }
     Ok(a)
+}
+
+/// `TN_PEER_DEBUG=1` also prints every event (`EV`) and diagnostic (`DIAG`).
+fn debug() -> bool {
+    static D: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *D.get_or_init(|| std::env::var_os("TN_PEER_DEBUG").is_some_and(|v| v == "1"))
 }
 
 fn say(line: &str) {
@@ -103,24 +155,37 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
+/// Writes then renames, so a reader (or a restart) never sees half a file.
+fn write_atomic(path: &str, bytes: &[u8]) -> Result<(), String> {
+    let tmp = format!("{path}.tmp");
+    std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
 fn counter(s: &Snapshot) -> u64 {
     s.head_state
         .as_ref()
         .map_or(0, |r| Counter::decode(&r.public_state).value)
 }
 
-fn active(s: &Snapshot) -> Vec<&turnnet_core::session::PeerView> {
+fn active(s: &Snapshot) -> Vec<&PeerView> {
     s.peers
         .iter()
         .filter(|p| p.status == MemberStatus::Active)
         .collect()
 }
 
+fn others(s: &Snapshot) -> Vec<&PeerView> {
+    active(s)
+        .into_iter()
+        .filter(|p| Some(p.peer_id) != s.my_peer_id)
+        .collect()
+}
+
 fn mesh_ready(s: &Snapshot, n: u32) -> bool {
     s.info.as_ref().is_some_and(|i| i.active_players == n)
-        && active(s)
+        && others(s)
             .iter()
-            .filter(|p| Some(p.peer_id) != s.my_peer_id)
             .all(|p| p.connectivity == Some(PeerConnectivity::Connected))
 }
 
@@ -132,6 +197,10 @@ fn my_turn(s: &Snapshot) -> bool {
     }
     let k = (counter(s) % a.len() as u64) as usize;
     Some(a[k].peer_id) == s.my_peer_id
+}
+
+fn i_am_host(s: &Snapshot) -> bool {
+    s.host.is_some() && s.host == s.my_peer_id
 }
 
 #[tokio::main]
@@ -168,61 +237,65 @@ async fn run(a: &Args) -> Result<String, String> {
     .map_err(|e| e.to_string())?;
     let game = Box::new(RecordingGame::with_rules(Rules::Counter));
     let policy = Box::new(TrustedFullReplication);
-    let mut h = if a.host {
-        let mut h = rt
-            .create_session(
-                CreateSessionOptions {
-                    max_players: a.players,
-                    initial_game_state: b"init".to_vec(),
-                    app_id: APP.to_vec(),
-                    ..Default::default()
-                },
-                game,
-                policy,
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-        h.command(Command::CreateInvite(InviteOptions::default()))
-            .map_err(|e| e.to_string())?;
-        let invite = next(&mut h, |e| match e {
-            SessionEvent::InviteCreated(i) => Some(i.clone()),
-            _ => None,
-        })
-        .await?;
-        let text = hex(&invite.encode());
-        if let Some(path) = &a.invite_out {
-            // Write then rename, so a reader never sees half an invite.
-            let tmp = format!("{path}.tmp");
-            std::fs::write(&tmp, &text).map_err(|e| e.to_string())?;
-            std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
-        }
-        say(&format!("INVITE {text}"));
-        h
-    } else {
-        let bytes = unhex(a.invite.as_deref().unwrap_or_default()).ok_or("invite is not hex")?;
-        let invite = TurnNetInvite::decode(&bytes).map_err(|e| format!("bad invite: {e:?}"))?;
-        let mut h = rt
-            .join_invite(
-                ClientOptions {
-                    app_id: APP.to_vec(),
-                    ..Default::default()
-                },
-                invite,
-                game,
-                policy,
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-        next(&mut h, |e| match e {
-            SessionEvent::SessionJoined { .. } => Some(Ok(())),
-            SessionEvent::JoinRejected { reason } => {
-                Some(Err(format!("join rejected: {reason:?}")))
+    let client = ClientOptions {
+        app_id: APP.to_vec(),
+        ..Default::default()
+    };
+    let mut h = match a.role {
+        Role::Host => {
+            let opts = CreateSessionOptions {
+                max_players: a.players,
+                initial_game_state: b"init".to_vec(),
+                app_id: APP.to_vec(),
+                ..Default::default()
+            };
+            let mut h = rt
+                .create_session(opts, game, policy)
+                .await
+                .map_err(|e| e.to_string())?;
+            h.command(Command::CreateInvite(InviteOptions::default()))
+                .map_err(|e| e.to_string())?;
+            let invite = next(&mut h, |e| match e {
+                SessionEvent::InviteCreated(i) => Some(i.clone()),
+                _ => None,
+            })
+            .await?;
+            let text = hex(&invite.encode());
+            if let Some(path) = &a.invite_out {
+                write_atomic(path, text.as_bytes())?;
             }
-            _ => None,
-        })
-        .await??;
-        say("JOINED");
-        h
+            say(&format!("INVITE {text}"));
+            h
+        }
+        Role::Join => {
+            let bytes =
+                unhex(a.invite.as_deref().unwrap_or_default()).ok_or("invite is not hex")?;
+            let invite = TurnNetInvite::decode(&bytes).map_err(|e| format!("bad invite: {e:?}"))?;
+            let mut h = rt
+                .join_invite(client, invite, game, policy)
+                .await
+                .map_err(|e| e.to_string())?;
+            next(&mut h, |e| match e {
+                SessionEvent::SessionJoined { .. } => Some(Ok(())),
+                SessionEvent::JoinRejected { reason } => {
+                    Some(Err(format!("join rejected: {reason:?}")))
+                }
+                _ => None,
+            })
+            .await??;
+            say("JOINED");
+            h
+        }
+        Role::Restore => {
+            let path = a.blob.as_deref().unwrap_or_default();
+            let blob = std::fs::read(path).map_err(|e| format!("read blob: {e}"))?;
+            let h = rt
+                .restore(&blob, game, policy)
+                .await
+                .map_err(|e| e.to_string())?;
+            say("RESTORED");
+            h
+        }
     };
     let reason = play(&mut h, a).await?;
     h.stopped().await;
@@ -231,28 +304,49 @@ async fn run(a: &Args) -> Result<String, String> {
 }
 
 /// Plays until the session ends; returns the end reason.
-///
-/// Every active member moves in join order. The host stops after `--moves`
-/// moves, waits until every member has acknowledged the head, prints `DONE`
-/// and ends the session for everyone. Joiners print `DONE` when it ends.
 async fn play(h: &mut SessionHandle, a: &Args) -> Result<String, String> {
-    // The host knows the size; a joiner reads it from the session.
-    let players = if a.host {
-        a.players
-    } else {
-        h.info().map_or(0, |i| i.max_players)
+    let players = match a.role {
+        Role::Host => a.players,
+        Role::Join => h.info().map_or(0, |i| i.max_players),
+        Role::Restore => 0, // a restored device is past the start
     };
-    let mut ready = false;
+    let mut ready = a.role == Role::Restore;
     let mut pending = false;
     let mut end_sent = false;
+    let mut unreachable_since: std::collections::BTreeMap<PeerId, Instant> = Default::default();
+    let mut last_blob: Option<Instant> = None;
+    let mut last_head = None;
+    let mut turn_since: Option<(u64, Instant)> = None;
     loop {
         let s = h.snapshot();
         if !ready && mesh_ready(&s, players) {
             ready = true;
             say(&format!("READY players={players}"));
         }
-        let finished = a.host && counter(&s) >= a.moves;
-        if ready && !finished && !pending && my_turn(&s) {
+        // Keep the recovery blob current: on every new commit, and each second.
+        let head = s.info.as_ref().map(|i| (i.commit_index, i.term));
+        let stale = last_blob.is_none_or(|t| t.elapsed() > Duration::from_secs(1));
+        if let Some(path) = &a.blob
+            && (head != last_head || stale)
+            && let Ok(Some(b)) = h.export_recovery_blob().await
+        {
+            write_atomic(path, &b)?;
+            last_blob = Some(Instant::now());
+            last_head = head;
+        }
+        let finished = counter(&s) >= a.moves;
+        // The turn must still be ours after thinking: track when it started.
+        let my_turn_now = ready && !finished && !pending && my_turn(&s);
+        if my_turn_now && turn_since.is_none() {
+            turn_since = Some((counter(&s), Instant::now()));
+        }
+        if !my_turn_now {
+            turn_since = None;
+        }
+        let thought =
+            turn_since.is_some_and(|(c, t)| c == counter(&s) && t.elapsed() >= a.move_delay);
+        if my_turn_now && thought {
+            turn_since = None;
             let i = s.info.as_ref();
             say(&format!(
                 "MOVE at counter={} state_version={} players={}",
@@ -267,16 +361,45 @@ async fn play(h: &mut SessionHandle, a: &Args) -> Result<String, String> {
             .map_err(|e| e.to_string())?;
             pending = true;
         }
-        if finished && !end_sent {
-            let head = s.info.as_ref().map(|i| i.commit_index);
-            let all_acked = active(&s)
-                .iter()
-                .filter(|p| Some(p.peer_id) != s.my_peer_id)
-                .all(|p| p.acked_through.is_some() && p.acked_through == head);
-            if all_acked {
-                report(&s);
-                h.command(Command::End).map_err(|e| e.to_string())?;
-                end_sent = true;
+        if i_am_host(&s) {
+            // App policy: drop members that stay out of touch (unreachable,
+            // or linked but silent: a cut network keeps a QUIC connection
+            // open until its idle timeout, so the member shows `Degraded`).
+            for p in others(&s) {
+                if p.connectivity != Some(PeerConnectivity::Connected) {
+                    let since = *unreachable_since
+                        .entry(p.peer_id)
+                        .or_insert_with(Instant::now);
+                    if since.elapsed() >= a.remove_after {
+                        h.command(Command::RemovePeer(p.peer_id))
+                            .map_err(|e| e.to_string())?;
+                        unreachable_since.remove(&p.peer_id);
+                        say("REMOVED_PEER");
+                    }
+                } else {
+                    unreachable_since.remove(&p.peer_id);
+                }
+            }
+            if finished && !end_sent {
+                let head = s.info.as_ref().map(|i| i.commit_index);
+                let all_acked = others(&s).iter().all(|p| {
+                    p.connectivity == Some(PeerConnectivity::Connected)
+                        && p.acked_through.is_some()
+                        && p.acked_through == head
+                });
+                if all_acked {
+                    report(&s);
+                    h.command(Command::End).map_err(|e| e.to_string())?;
+                    end_sent = true;
+                }
+            }
+        }
+        while let Some(d) = h.try_next_diagnostic() {
+            if debug() {
+                say(&format!("DIAG {d:?}"));
+            }
+            if let RuntimeDiagnostic::Core(Diagnostic::LocalRouteChanged { route_generation }) = d {
+                say(&format!("ROUTE_CHANGED generation={route_generation}"));
             }
         }
         // Events first; otherwise look at the snapshot again shortly.
@@ -284,14 +407,34 @@ async fn play(h: &mut SessionHandle, a: &Args) -> Result<String, String> {
             Err(_) => continue,
             Ok(e) => e,
         };
+        if debug()
+            && let Some(e) = &e
+        {
+            say(&format!("EV {e:?}"));
+        }
         match e {
             None => return Err("session stopped without SessionEnded".into()),
             Some(SessionEvent::ActionCommitted { .. }) => pending = false,
-            Some(SessionEvent::ActionRejected { reason, .. }) => {
-                return Err(format!("move rejected: {reason:?}"));
+            Some(SessionEvent::ActionRejected { reason, .. }) => match reason {
+                // The state moved on, or the host was changing: try again on
+                // this device's next turn.
+                ActionRejectReason::StaleContext
+                | ActionRejectReason::NotAuthority
+                | ActionRejectReason::SessionPaused => pending = false,
+                r => return Err(format!("move rejected: {r:?}")),
+            },
+            Some(SessionEvent::HostChanged { term, .. }) => {
+                say(&format!("HOST_CHANGED term={}", term.get()));
+            }
+            Some(SessionEvent::ConnectionRestored) => say("RECONNECTED"),
+            Some(SessionEvent::PeerRouteChanged {
+                route_generation, ..
+            }) => say(&format!("PEER_ROUTE_CHANGED generation={route_generation}")),
+            Some(SessionEvent::AuthorityConflict(c)) => {
+                return Err(format!("authority conflict: {:?}", c.kind));
             }
             Some(SessionEvent::SessionEnded { reason }) => {
-                if !a.host {
+                if !i_am_host(&h.snapshot()) {
                     report(&h.snapshot());
                 }
                 return Ok(format!("{reason:?}"));

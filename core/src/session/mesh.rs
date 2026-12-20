@@ -57,7 +57,7 @@ impl SessionCore {
         }
         let older = |p: PeerId| s.roster.get(p).map(|m| m.join_order);
         let mine = older(me)?;
-        if !self.dial_all && older(peer)? >= mine {
+        if !self.dial_all && !self.dial_after_move.contains(&peer) && older(peer)? >= mine {
             return None;
         }
         Some(if self.abdicated || (peer == s.host && !self.is_host()) {

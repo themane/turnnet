@@ -202,7 +202,7 @@ Not tested in Phases 2–3: phones, real Wi-Fi routers, multicast-blocking route
 |---|---|---|
 | M9 ✅ | Workspace: `rust-version` 1.91, `iroh` 1.7 pinned, `turnnet-iroh` crate, endpoint with ALPN `turnnet/2` and relay disabled, `IrohAddress` codec (P-2) with golden vectors, `protocol.md` updated | endpoint starts with no Internet; wrong ALPN refused; route codec round-trip and rejects malformed input |
 | M10 ✅ | Connection manager, control stream, driver loop, `SessionHandle` (P-1); `turnnet-peer` and the first Docker scenario (P-6) | in-process create/join-by-invite/actions/leave at every count 2–8; failure paths of §7; Docker join-and-play at 2, 4, 8 |
-| M11 | Full mesh over Iroh, route book, `LocalRouteChanged` (P-3), host death and reconnect over Iroh | sim tests for P-3; in-process and Docker host kill → migration, kill + restart → reconnect, partition + heal, at 2, 4, 8 |
+| M11 ✅ | Full mesh over Iroh, route book, `LocalRouteChanged` (P-3), host death and reconnect over Iroh | sim tests for P-3; in-process and Docker host kill → migration, kill + restart → reconnect, partition + heal, at 2, 4, 8 |
 | M12 | State transfer streams (P-4): core and sim first, then Iroh streams | sim suite of §6 at 2, 4, 8 over seeds; in-process 1 MiB and 16 MiB; Docker large state under a bandwidth limit with no false host suspicion |
 | M13 | Diagnostics and path events (step 22): path type, connection-loss reasons, redaction; Phase 2 docs sync and "as built" | diagnostics tests incl. redaction; full Docker suite; **Phase 2 done** |
 | M14 | mDNS address lookup (P-5), session probe over Iroh, `discover()`/`join_discovered()` | Docker discovery and join at 2, 4, 8; two hosts on one LAN both found; non-TurnNet endpoints ignored; probe timeouts reported as LAN diagnostics (LAN-005) |
@@ -253,4 +253,31 @@ Built on branch `m10-driver` (2026-12-20).
 - **Moved earlier than planned:** the Docker scenario already runs every count with `netem delay 40ms loss 2%` (planned with the fault scenarios of M11), and it runs on a network with no Internet route.
 - **Checks run (2026-12-20):** `cargo fmt --check`, clippy with `-D warnings`, `cargo test --workspace` (268 passed) and with `unredacted-debug` (267), the Phase 1 release soak (4 sweeps), `iroh/offline-test.sh` (all 43 `turnnet-iroh` tests with no network), the crate's tests five times in a row (no flakes), and `docker/play.sh` at 2, 4 and 8 peers, clean and with delay and loss, plus its negative control. `iroh/offline-test.sh` now runs the session tests too, not only the unit tests.
 - **Not done in M10, as planned:** host death and migration over Iroh, restart from the blob, partitions and route changes (M11); state streams (M12); path diagnostics (M13); discovery (M14). `Output::Advertise` and `Output::Discover` are ignored until M14.
+
+### M11 as built: deviations from this plan
+
+Built on branch `m11-mesh-reconnect` (2026-12-20).
+
+- **What exists:**
+  - Core input `Input::LocalRouteChanged` (P-3), with `Diagnostic::LocalRouteChanged` and a `known_route` query.
+  - The driver watches the endpoint's own addresses and sends that input when they change.
+  - The simulator can move a node to a new address (`change_route`); a dial reaches a node only at its current address.
+  - In-process tests of host death, migration and restart from the blob (`iroh/tests/faults.rs`).
+  - `docker/faults.sh` with five fault scenarios and a negative control.
+  - `turnnet-peer` gained `restore`, `--blob`, `--remove-after`, `--move-delay` and `TN_PEER_DEBUG=1`.
+- **Route rules found by the simulator (REC-012, accepted by the owner 2026-12-20).** The plain P-3 design (send `PEER_ROUTE_UPDATE` to linked members) lost the move in three cases, each turned into a test:
+  - The address changed while links were down. The host learned the new route from the reconnect, but only passed routes on when the transport identity changed. Fix: the host rebinds when the address differs too.
+  - The update was lost on a link that broke with the move. A member that is the newer of the pair kept dialing the old address and never got through. Fix: after its own move, a device dials every member it is not linked to, whatever the join order, until a new link to each is up, and resends its update once on that new link.
+  - A device restored from its blob counted its own generation from 0, so others would ignore its next move as older than the host's rebind. Fix: it counts up from the generation its host assigned.
+- **Known limit (outside the transport contract).** If a frame is dropped inside a link that stays up, a member linked to the mover the whole time can keep its old route. It needs none while linked, and QUIC never drops frames inside a live connection. The soak checks that only the safe property holds under such loss: right route or still linked, and never a higher generation than the mover's own.
+- **Behaviour seen in Docker (no change needed, recorded):**
+  - A network cut by blackhole routes leaves the QUIC connection open until its 30 s idle timeout. During a cut, a member shows as `Degraded`, not `Unreachable`, and after the heal the same connection carries on.
+  - A host that was cut off alone kept hosting, as C-7 allows. Its one move that nobody else held was dropped when it returned (HM-012, `OrphanTailDiscarded`).
+  - With an aggressive app removal policy (5 s), each side of a split removes the other and both finish alone, with different heads. TurnNet allows that, since removal is an app decision (REL-005). The negative control shows the agreement check catches it.
+- **Test peer behaviour, app-side and not TurnNet:**
+  - A move refused as `StaleContext`, `NotAuthority` or `SessionPaused` is tried again on the player's next turn.
+  - The current host removes a member that is not `Connected` for `--remove-after` seconds.
+  - A 300 ms thinking time per move makes a game last long enough for a fault to land mid-game. Without it, the game was over before the fault.
+- **Checks run (2026-12-20):** `cargo fmt --check`, clippy with `-D warnings`, `cargo test --workspace` (285 passed) and with `unredacted-debug` (284), the release soak (5 sweeps, now with 600 route-change runs), `iroh/offline-test.sh` (52 tests, no network), the in-process fault tests five times in a row, `docker/faults.sh` (all 5 scenarios at 2, 4 and 8 peers, plus its negative control, twice: before and after the removal-policy change) and `docker/play.sh` at 2, 4 and 8.
+- **Not done in M11, as planned:** state streams (M12), path diagnostics (M13), discovery (M14). In-process tests cannot partition loopback or change its address; those run only in Docker.
 

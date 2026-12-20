@@ -147,6 +147,9 @@ pub struct SimWorld {
     invariants: invariants::Scope,
     /// One-shot drops of a message type on a directed pair.
     drop_once: Vec<(NodeId, NodeId, MessageType)>,
+    /// Each node's current address (`RouteDescriptor::address_data`). A dial
+    /// succeeds only with the current one, as on a real network.
+    addresses: BTreeMap<NodeId, Vec<u8>>,
 }
 
 fn identity(id: NodeId) -> TransportIdentity {
@@ -204,6 +207,7 @@ impl SimWorld {
             raw_closed: BTreeSet::new(),
             invariants: invariants::Scope::default(),
             drop_once: Vec::new(),
+            addresses: BTreeMap::new(),
         }
     }
 
@@ -316,6 +320,11 @@ impl SimWorld {
     /// Issues an app command to a node now.
     pub fn command(&mut self, node: NodeId, command: Command) {
         self.deliver(node, Input::Command(command));
+    }
+
+    /// Hands a node any input now, as its driver would.
+    pub fn input(&mut self, node: NodeId, input: Input) {
+        self.deliver(node, input);
     }
 
     /// The app persists the node's recovery blob now (D15). Returns whether
@@ -539,6 +548,65 @@ impl SimWorld {
                 bytes: Bytes::from(bytes),
             },
         );
+    }
+
+    fn address(&self, node: NodeId) -> &[u8] {
+        self.addresses.get(&node).map_or(&[], Vec::as_slice)
+    }
+
+    /// The route other nodes must dial to reach `node` now.
+    pub fn current_route(&self, node: NodeId) -> RouteDescriptor {
+        RouteDescriptor {
+            address_data: self.address(node).to_vec(),
+            ..route_of(node)
+        }
+    }
+
+    /// `node` gets a new address (same transport identity), like a phone that
+    /// gets a new Wi-Fi address, and is told so with
+    /// `Input::LocalRouteChanged` (plan P-3). Dials to the old address fail
+    /// from now on. With `drop_links` its existing links break too; without,
+    /// they survive, as QUIC connections do when their path migrates.
+    pub fn change_route(&mut self, node: NodeId, drop_links: bool) -> RouteDescriptor {
+        let next = self
+            .address(node)
+            .first()
+            .map_or(1, |b| b.wrapping_add(1).max(1));
+        self.addresses.insert(node, vec![next]);
+        if drop_links {
+            let mine: Vec<(NodeId, LinkId)> = self
+                .ends
+                .keys()
+                .filter(|(n, _)| *n == node)
+                .copied()
+                .collect();
+            for key in mine {
+                if let Some(end) = self.ends.remove(&key) {
+                    self.schedule_on_link(
+                        key.0,
+                        key.1,
+                        Input::LinkDown {
+                            link: key.1,
+                            reason: LinkDownReason::Failed,
+                        },
+                    );
+                    let (rn, rl) = end.remote;
+                    if self.ends.remove(&(rn, rl)).is_some() {
+                        self.schedule_on_link(
+                            rn,
+                            rl,
+                            Input::LinkDown {
+                                link: rl,
+                                reason: LinkDownReason::Failed,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        let route = self.current_route(node);
+        self.schedule_free(node, Input::LocalRouteChanged(route.clone()));
+        route
     }
 
     /// Stops a node. Its links drop and it never runs again.
@@ -924,6 +992,7 @@ impl SimWorld {
             (t.0 as usize) < self.nodes.len()
                 && self.nodes[t.0 as usize].alive
                 && self.reachable(node, *t)
+                && self.address(*t) == req.route.address_data.as_slice()
         });
         let Some(target) = target else {
             return self.schedule_free(node, Input::ConnectFailed { connect: req.id });

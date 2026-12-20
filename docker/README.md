@@ -15,6 +15,9 @@ docker/smoke.sh          # the harness itself: 2, 4 and 8 peers, about one minut
 docker/smoke.sh 3 5 6 7  # any counts from 2 to 8
 docker/play.sh           # TurnNet peers play: 2, 4 and 8 peers, about 40 seconds
 docker/play.sh 3 5       # any counts from 2 to 8
+docker/faults.sh         # M11 fault scenarios at 2, 4 and 8 peers, about 10 minutes
+docker/faults.sh restart cut -- 4   # chosen scenarios and counts
+TN_PEER_DEBUG=1 TN_DUMP_LINES=60 docker/faults.sh isolate -- 2  # print every event of failing peers
 ```
 
 These scripts are not part of `cargo test` and not in CI. They run before a
@@ -37,6 +40,7 @@ joining it, run through `sg docker -c "docker/smoke.sh"`.
 | `tn_cut i j` | Cuts the link between two peers, both directions. |
 | `tn_partition "1 2" "3 4"` | Cuts every pair across the two groups. |
 | `tn_heal N` | Removes every cut and netem rule. |
+| `tn_net2_join N` / `tn_net1_leave i` | Connect peers 1..N to a second network (`10.232.0.0/24`, peer i at `.(10+i)`); then take peer i off the first one, so its address changes while its process runs. |
 | `tn_kill i` / `tn_restart i` | Process death and restart. The address stays the same; faults are cleared, as in a real restart. |
 | `tn_reach i j`, `tn_rtt_ms i j` | Reachability and average round trip. |
 
@@ -65,6 +69,19 @@ on a clean network and with `netem delay 40ms loss 2%` on every peer.
 A negative control runs first: a peer is killed mid-game, so the game cannot
 finish; the host must report `FAIL` and the agreement check must not pass.
 
-Not tested yet: host death and migration, restart from the recovery blob,
-partitions (M11); large states (M12); discovery without an invite (M14).
+## What the fault test proves (M11)
+
+`docker/faults.sh`. Every peer saves its recovery blob to `/tmp/blob` (kept
+across a container restart) and thinks 300 ms before each move
+(`TN_MOVE_DELAY`), so each fault lands mid-game. At each count:
+
+| Scenario | Fault | Must hold |
+|---|---|---|
+| `restart` | a member's container is killed and restarted; it restores from its blob (new Iroh identity) | it reconnects, and all peers finish with the same head |
+| `hostkill` | the host's container is killed for good (2 peers: restarted from its blob instead) | the others elect a new host, remove the dead one after 10 s (app policy) and finish with the same head |
+| `cut` | one member is cut off from everyone for 3 s | it reconnects and all finish with the same head |
+| `isolate` | the host is cut off from everyone for 20 s, past the election timeout | the others elect; after healing the old host follows; all finish with the same head |
+| `move` | a member's address changes mid-game (it leaves the first network) | everyone learns its new address; all finish with the same head |
+
+Not tested yet: large states (M12); discovery without an invite (M14).
 

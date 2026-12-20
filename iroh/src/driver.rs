@@ -18,7 +18,10 @@ use turnnet_core::session::{
 
 use crate::conn::{LinkEvent, LinkWriter, accept_control, open_control, start_link};
 use crate::handle::{Request, RuntimeDiagnostic, SessionHandle, Snapshot};
+use crate::route::IrohRoute;
 use crate::runtime::{Inner, close_code};
+use iroh::Watcher;
+use turnnet_core::routes::RouteDescriptor;
 
 /// How many link events may wait for the driver. Readers block beyond this,
 /// so QUIC flow control slows the sender instead of memory growing.
@@ -83,6 +86,8 @@ impl Driver {
         let (link_tx, link_rx) = mpsc::channel(LINK_EVENT_QUEUE);
         let (snap_tx, snap_rx) = watch::channel(snapshot_of(&core));
         let (stop_tx, stop_rx) = watch::channel(false);
+        let (route_tx, route_rx) = mpsc::channel(4);
+        tokio::spawn(watch_local_route(inner.clone(), route_tx));
         let last_head = core.info().map(|i| i.commit_index.get());
         let driver = Self {
             inner,
@@ -103,7 +108,7 @@ impl Driver {
             out_events: Vec::new(),
             out_diagnostics: Vec::new(),
         };
-        tokio::spawn(driver.run(initial, req_rx));
+        tokio::spawn(driver.run(initial, req_rx, route_rx));
         SessionHandle {
             requests: req_tx,
             events: ev_rx,
@@ -113,7 +118,12 @@ impl Driver {
         }
     }
 
-    async fn run(mut self, initial: Vec<Output>, mut requests: mpsc::UnboundedReceiver<Request>) {
+    async fn run(
+        mut self,
+        initial: Vec<Output>,
+        mut requests: mpsc::UnboundedReceiver<Request>,
+        mut routes: mpsc::Receiver<RouteDescriptor>,
+    ) {
         self.execute(initial);
         self.drain();
         let graceful = loop {
@@ -131,6 +141,8 @@ impl Driver {
                     }
                 },
                 Some(ev) = self.link_rx.recv() => self.on_link_event(ev),
+                // The core ignores a route equal to its current one.
+                Some(route) = routes.recv() => self.input(Input::LocalRouteChanged(route)),
                 conn = async { inner.incoming.lock().await.recv().await } => match conn {
                     Some(c) => self.on_incoming(c),
                     // The runtime shut down.
@@ -326,6 +338,30 @@ fn snapshot_of(core: &SessionCore) -> Snapshot {
         host: core.current_host(),
         my_peer_id: core.my_peer_id(),
         head_state: core.head_state().cloned(),
+    }
+}
+
+/// Watches the endpoint's own addresses and sends the canonical route each
+/// time it changes (plan P-3). A route with no dialable address (all
+/// interfaces down) is not sent: the next real address is. Ends when the
+/// driver stops or the endpoint closes.
+async fn watch_local_route(inner: Arc<Inner>, tx: mpsc::Sender<RouteDescriptor>) {
+    let mut w = inner.endpoint.watch_addr();
+    let mut last: Option<RouteDescriptor> = None;
+    loop {
+        let Ok(addr) = w.updated().await else { return };
+        let r = IrohRoute::from_endpoint_addr(&addr);
+        if r.direct_addrs.is_empty() {
+            continue;
+        }
+        let route = r.to_descriptor();
+        if last.as_ref() == Some(&route) {
+            continue;
+        }
+        last = Some(route.clone());
+        if tx.send(route).await.is_err() {
+            return;
+        }
     }
 }
 

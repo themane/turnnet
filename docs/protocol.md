@@ -190,6 +190,16 @@ A dialer that gets `NOT_A_MEMBER` from its own host ends with `SessionEnded{Remo
 
 **`PEER_ROUTE_UPDATE{peer_id, route_generation, route}`** is accepted from the current host or from the peer itself, over an authenticated link. A route with a generation replaces the stored one only if the generation is higher (or none was stored). A route proven by an authenticated link from that peer replaces it too. Route updates never change membership and carry no secrets (Spec §37). A member that learns a new route for an unlinked peer redials it if it is the newer of the two.
 
+**Own route changes *(M11, P-3)*.** When a device's own route changes (same transport identity, new addresses; `Input::LocalRouteChanged`), it raises its own `route_generation` and sends `PEER_ROUTE_UPDATE` with its own `peer_id` to every linked member. Its generation counts up from the highest it knows for itself, including the `assigned_route_generation` of its host's last `RECONNECT_ACCEPT`. Then:
+
+- The host passes a member's own update on to every other linked member, so members not linked to the mover learn it too.
+- Until a new link to a member is authenticated, the mover dials that member itself whenever it has no link to it, whatever the join order, and sends its `PEER_ROUTE_UPDATE` once on that first new link (REC-012). Simultaneous dials are settled as above.
+- A host that accepts a `RECONNECT_HELLO` whose route differs from the one it stored rebinds it (`route_generation` + 1, `PEER_ROUTE_UPDATE` to everyone) even when the transport identity is the same: a device that moved while it had no links could not announce the move itself.
+- A host whose own route changes also re-advertises (`Output::Advertise`).
+- A device that is not a member yet only remembers the new route; its join request carries it.
+
+No wire change: these use the M7 messages.
+
 **Recovery blob.** `RecoveryBlobV1` is a protobuf message in `turnnet.proto`, stored by the app and never sent on the wire:
 
 | Field | Content |
