@@ -18,6 +18,9 @@ docker/play.sh 3 5       # any counts from 2 to 8
 docker/faults.sh         # M11 fault scenarios at 2, 4 and 8 peers, about 10 minutes
 docker/faults.sh restart cut -- 4   # chosen scenarios and counts
 docker/discover.sh       # M14 discovery by mDNS, no invites, about 6 minutes
+docker/offline.sh        # M15 offline LAN acceptance (2-8 peers) and fault soak
+docker/offline.sh accept -- 4 8                  # chosen scenarios and counts
+TN_SOAK_SEED=1734700000 TN_SOAK_ROUNDS=1 docker/offline.sh soak  # rerun one soak round
 TN_PEER_DEBUG=1 TN_DUMP_LINES=60 docker/faults.sh isolate -- 2  # print every event of failing peers
 ```
 
@@ -45,6 +48,9 @@ joining it, run through `sg docker -c "docker/smoke.sh"`.
 | `tn_kill i` / `tn_restart i` | Process death and restart. The address stays the same; faults are cleared, as in a real restart. |
 | `tn_drop_udp_port i PORT` | *(M14)* Drops peer i's outgoing UDP to `PORT` only (a `tc` filter): 7000 cuts TurnNet's QUIC in the scenarios, 5353 cuts mDNS. |
 | `tn_reach i j`, `tn_rtt_ms i j` | Reachability and average round trip. |
+| `tn_gateway_up N` / `tn_gw_route i` | *(M15)* A gateway container `tn-gw` at `.254` with no uplink (a Wi-Fi router with its Internet unplugged), made peer i's default route. It forwards nothing and counts, per sender, every IPv4 packet addressed off the LAN (not the subnet, not multicast), with `tc` ingress filters. |
+| `tn_offlan i` | *(M15)* Packets peer i sent off the LAN so far (`tn_offlan 0`: from any other source). A route lookup alone, a UDP `connect()` that sends nothing, is not counted. |
+| `tn_no_dns i` | *(M15)* Points peer i's DNS at `192.0.2.1` (off the LAN), so any name lookup reaches the gateway and is counted, instead of Docker's resolver answering it. |
 
 Settings: `TN_IMAGE`, `TN_NET`, `TN_PREFIX` (change it if `10.231.0.0/24` is used on your network), `TN_INTERNAL=1` (the network gets no route to the Internet, like a Wi-Fi router with its uplink unplugged; `play.sh` always sets it).
 
@@ -114,4 +120,27 @@ docker/discover.sh join -- 3 5           # chosen scenarios and counts
 
 Not tested here: real Wi-Fi routers, client isolation done by a real access
 point (it is imitated by dropping one UDP port), and phones.
+
+## What the offline acceptance test proves (M15)
+
+`docker/offline.sh`. The LAN has a gateway with no uplink (`tn_gateway_up`),
+relays are disabled (as in every Local LAN runtime) and DNS points off the
+LAN. The gateway counts every packet a peer sends off the LAN; it must stay 0
+in every scenario. Each peer also reports the path kinds it saw (`PATHS`);
+none may be relayed.
+
+| Scenario | Setup | Must hold |
+|---|---|---|
+| `control` | negative control: a name lookup from one peer, one UDP packet off the LAN from another, a ping inside the LAN | the lookup and the packet are counted for the right sender, the LAN ping is not, and the off-LAN check fails |
+| `accept` (2–8) | one session, no invites: joiners find the host by mDNS; a member is killed and restored from its blob; the host is killed for good, a survivor takes over and removes it, and a fresh device in the dead host's container finds the new host by mDNS and joins. At 2 players the host is restored from its blob instead (one survivor cannot elect) | the gateway has no Internet route; every step happens; all peers end cleanly with the same head; every path was direct; nothing was sent off the LAN |
+| `soak` | `TN_SOAK_ROUNDS` rounds (default 12) from `TN_SOAK_SEED` (default: the time, printed). Each round picks 2–8 players, joining by mDNS or by invite, and three faults: delay and loss on a peer, a member cut off for 2–10 s, the host cut off for 3–12 s (below and past the 8 s election timeout), a member killed and restored from its blob, a member's address change (then no more faults), or, as the last fault with 3 or more players, the host killed for good | every survivor ends cleanly with the same head; every path was direct; nothing was sent off the LAN |
+
+Each soak round prints its seed and faults; rerun one with
+`TN_SOAK_SEED=<seed> TN_SOAK_ROUNDS=1 docker/offline.sh soak`. Cuts stay
+below the 20 s removal delay: a longer cut is a real split, which the
+`faults.sh` control shows the agreement check catches.
+
+Not tested here: real Wi-Fi routers and phones; IPv6 (the containers have
+none); off-LAN traffic from a peer that moved to the second network (that
+network has no gateway, so such packets fail to send and are not counted).
 

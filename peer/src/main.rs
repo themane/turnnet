@@ -21,6 +21,9 @@
 //! ROUTE_CHANGED generation=<g>       this device's own address changed
 //! PEER_ROUTE_CHANGED generation=<g>  another member's address changed
 //! DONE counter=<v> commit=<i> state_version=<s> hash=<hex>
+//! PATHS direct_max=<n> relayed=<k>   at the end: the most members seen on a
+//!                                    direct LAN path at once, and how many
+//!                                    snapshots showed a relayed path (M15)
 //! ENDED <reason>                     the session ended; the process exits 0
 //! FAIL <why>                         something went wrong; the process exits 1
 //! ```
@@ -61,7 +64,9 @@ use turnnet_core::session::{
     SessionEvent,
 };
 use turnnet_core::visibility::TrustedFullReplication;
-use turnnet_iroh::{RuntimeConfig, RuntimeDiagnostic, SessionHandle, Snapshot, TurnNetRuntime};
+use turnnet_iroh::{
+    PathKind, RuntimeConfig, RuntimeDiagnostic, SessionHandle, Snapshot, TurnNetRuntime,
+};
 use turnnet_sim::{Counter, RecordingGame, Rules};
 
 const APP: &[u8] = b"turnnet.peer.counter";
@@ -457,8 +462,20 @@ async fn play(h: &mut SessionHandle, a: &Args) -> Result<String, String> {
     let mut last_blob: Option<Instant> = None;
     let mut last_head = None;
     let mut turn_since: Option<(u64, Instant)> = None;
+    // Path kinds seen over the game (M15: Local LAN never relays).
+    let mut direct_max = 0usize;
+    let mut relayed = 0u64;
     loop {
         let s = h.snapshot();
+        let direct = s
+            .paths
+            .iter()
+            .filter(|p| p.path == PathKind::LocalDirect)
+            .count();
+        direct_max = direct_max.max(direct);
+        if s.paths.iter().any(|p| p.path == PathKind::Relayed) {
+            relayed += 1;
+        }
         if !ready && mesh_ready(&s, players) {
             ready = true;
             say(&format!("READY players={players}"));
@@ -578,6 +595,7 @@ async fn play(h: &mut SessionHandle, a: &Args) -> Result<String, String> {
                 if !i_am_host(&h.snapshot()) {
                     report(&h.snapshot());
                 }
+                say(&format!("PATHS direct_max={direct_max} relayed={relayed}"));
                 return Ok(format!("{reason:?}"));
             }
             Some(_) => {}

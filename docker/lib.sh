@@ -167,3 +167,35 @@ tn_peer_wait() {
   return 1
 }
 
+
+# (M15) Point peer i's DNS at an address off the LAN (TEST-NET-1), so a name
+# lookup, e.g. for a relay or a pkarr server, goes to the gateway and is
+# counted, instead of being answered by Docker's resolver.
+tn_no_dns() { tn_exec "$1" sh -c 'echo "nameserver 192.0.2.1" > /etc/resolv.conf'; }
+
+# (M15) A gateway with no uplink, like a Wi-Fi router with its Internet
+# unplugged: container tn-gw at $TN_PREFIX.254, the default route of every
+# peer that calls tn_gw_route. It forwards nothing. It counts, per sender,
+# every IPv4 packet it receives that is addressed off the LAN (not to the
+# subnet, not multicast): relays, DNS, STUN, the Internet. Peer i's count is
+# tn_offlan i; packets from any other source are tn_offlan 0. A route lookup
+# alone (a UDP connect() that sends nothing) is not counted.
+TN_GW_IP=$TN_PREFIX.254
+tn_gateway_up() { # n
+  local n=$1 i gw=tn-gw
+  docker run -d --name "$gw" --hostname "$gw" --network "$TN_NET" --ip "$TN_GW_IP" \
+    --cap-add NET_ADMIN --label "$TN_LABEL" "$TN_IMAGE" >/dev/null
+  docker exec "$gw" tc qdisc add dev eth0 ingress
+  docker exec "$gw" tc filter add dev eth0 parent ffff: prio 1 protocol ip u32 match ip dst "$TN_PREFIX.0/24" action pass
+  docker exec "$gw" tc filter add dev eth0 parent ffff: prio 2 protocol ip u32 match ip dst 224.0.0.0/4 action pass
+  for ((i = 1; i <= n; i++)); do
+    docker exec "$gw" tc filter add dev eth0 parent ffff: prio $((10 + i)) protocol ip u32 match ip src "$(tn_ip "$i")/32" action pass
+  done
+  docker exec "$gw" tc filter add dev eth0 parent ffff: prio 99 protocol ip u32 match u32 0 0 action pass
+}
+tn_gw_route() { tn_exec "$1" ip route replace default via "$TN_GW_IP"; }
+tn_offlan() { # i (0: any other source)
+  local pref=$((10 + $1))
+  (( $1 == 0 )) && pref=99
+  docker exec tn-gw tc -s filter show dev eth0 ingress pref "$pref" | awk '/Sent/ { print $4; exit }'
+}
