@@ -254,14 +254,34 @@ tn_router() { echo "tn-nat-$1"; }
 TN_RELAY_CERT_HOST=${TN_RELAY_CERT_HOST:-$(mktemp -u /tmp/tn-relay-cert.XXXXXX)}
 tn_inet_up() {
   docker network create --internal --subnet "$TN_INET_PREFIX.0/24" --label "$TN_LABEL" "$TN_INET" >/dev/null
-  docker run -d --name tn-relay --hostname tn-relay --network "$TN_INET" --ip "$TN_RELAY_IP" \
-    --label "$TN_LABEL" "$TN_IMAGE" >/dev/null
-  docker exec tn-relay sh -c "mkdir -p /relay && cd /relay &&
+  tn_relay_up tn-relay "$TN_RELAY_IP" "$TN_RELAY_CERT_HOST"
+}
+
+# (M18) A second relay of the game, with its own test CA (peers trust both):
+# tn-relay2 at $TN_RELAY2_IP, CA at $TN_RELAY2_CERT in every peer.
+TN_RELAY2_IP=$TN_INET_PREFIX.3
+TN_RELAY2_URL=https://$TN_RELAY2_IP/
+TN_RELAY2_CERT=/tmp/relay2-cert.der
+TN_RELAY2_CERT_HOST=${TN_RELAY2_CERT_HOST:-$(mktemp -u /tmp/tn-relay2-cert.XXXXXX)}
+tn_relay2_up() { # n: peers 1..n get its CA
+  local i
+  tn_relay_up tn-relay2 "$TN_RELAY2_IP" "$TN_RELAY2_CERT_HOST" || return 1
+  for ((i = 1; i <= $1; i++)); do
+    docker cp "$TN_RELAY2_CERT_HOST" "$(tn_name "$i"):$TN_RELAY2_CERT" >/dev/null
+  done
+}
+
+# A relay container: name, IP on the Internet network, where to put its CA.
+tn_relay_up() { # name ip ca_host_path
+  local name=$1 ip=$2 ca=$3
+  docker run -d --name "$name" --hostname "$name" --network "$TN_INET" --ip "$ip" \
+    --cap-add NET_ADMIN --label "$TN_LABEL" "$TN_IMAGE" >/dev/null
+  docker exec "$name" sh -c "mkdir -p /relay && cd /relay &&
     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 7 \
       -subj /CN=tn-test-ca -keyout ca.key -out ca.pem 2>/dev/null &&
     openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
-      -subj /CN=tn-relay -keyout key.pem -out relay.csr 2>/dev/null &&
-    printf 'basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:$TN_RELAY_IP\n' > ext.cnf &&
+      -subj /CN=$name -keyout key.pem -out relay.csr 2>/dev/null &&
+    printf 'basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:$ip\n' > ext.cnf &&
     openssl x509 -req -in relay.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 7 \
       -extfile ext.cnf -out cert.pem 2>/dev/null &&
     openssl x509 -in ca.pem -outform DER -out cert.der &&
@@ -270,7 +290,7 @@ enable_relay = true
 http_bind_addr = \"0.0.0.0:80\"
 enable_quic_addr_discovery = true
 enable_metrics = false
-relay_urls = [\"$TN_RELAY_URL\"]
+relay_urls = [\"https://$ip/\"]
 [tls]
 https_bind_addr = \"0.0.0.0:443\"
 quic_bind_addr = \"0.0.0.0:7842\"
@@ -278,37 +298,64 @@ cert_mode = \"Manual\"
 manual_cert_path = \"/relay/cert.pem\"
 manual_key_path = \"/relay/key.pem\"
 EOF" || return 1
-  docker exec -d tn-relay sh -c "iroh-relay --config-path /relay/relay.toml >/relay/log 2>&1"
-  docker cp tn-relay:/relay/cert.der "$TN_RELAY_CERT_HOST" >/dev/null
-  local t
-  for ((t = 0; t < 50; t++)); do
-    docker exec tn-relay bash -c "exec 3<>/dev/tcp/127.0.0.1/443" 2>/dev/null && return 0
-    sleep 0.2
-  done
-  echo "tn_inet_up: the relay did not start" >&2
-  docker exec tn-relay cat /relay/log >&2
-  return 1
+  docker cp "$name:/relay/cert.der" "$ca" >/dev/null
+  tn_relay_start "$name"
 }
 
-# Home i with its router (kind easy or strict) and peer i in it.
-tn_home_up() { # i kind
-  local i=$1 kind=${2:-easy} net router wan
+# (M18) Stop and start the relay process of a relay container (tn-relay or
+# tn-relay2); the container and its address stay. Start waits until it serves.
+tn_relay_start() { # name
+  local name=${1:-tn-relay} t
+  docker exec -d "$name" sh -c 'echo $$ > /relay/pid; exec iroh-relay --config-path /relay/relay.toml >>/relay/log 2>&1'
+  for ((t = 0; t < 50; t++)); do
+    docker exec "$name" bash -c "exec 3<>/dev/tcp/127.0.0.1/443" 2>/dev/null && return 0
+    sleep 0.2
+  done
+  echo "tn_relay_start: $name did not start" >&2
+  docker exec "$name" cat /relay/log >&2
+  return 1
+}
+tn_relay_stop() { # name
+  docker exec "${1:-tn-relay}" sh -c 'kill $(cat /relay/pid) 2>/dev/null; while kill -0 $(cat /relay/pid) 2>/dev/null; do sleep 0.1; done'
+}
+
+# Home i's network and router (kind easy or strict), no peer yet.
+tn_router_up() { # i kind
+  local i=$1 kind=${2:-easy} net router
   net=$(tn_home_net "$i"); router=$(tn_router "$i")
   docker network create --internal --subnet "10.241.$i.0/24" --label "$TN_LABEL" "$net" >/dev/null
   docker run -d --name "$router" --hostname "$router" --network "$net" --ip "10.241.$i.254" \
     --cap-add NET_ADMIN --sysctl net.ipv4.ip_forward=1 --label "$TN_LABEL" "$TN_IMAGE" >/dev/null
+  docker exec "$router" sh -c "echo $kind > /tmp/kind"
   docker network connect --ip "$(tn_wan_ip "$i")" "$TN_INET" "$router"
-  wan=$(docker exec "$router" sh -c "ip -o -4 addr show | awk '/ $TN_INET_PREFIX\./ { print \$2 }'")
+  tn_router_rules "$i"
+}
+
+# The router's public interface (the one on the Internet network).
+tn_wan_if() { # i
+  docker exec "$(tn_router "$1")" sh -c "ip -o -4 addr show | awk '/ $TN_INET_PREFIX\./ { print \$2 }'"
+}
+
+# NAT and firewall of router i, for its current public interface.
+tn_router_rules() { # i
+  local router wan
+  router=$(tn_router "$1"); wan=$(tn_wan_if "$1")
   docker exec "$router" iptables -t nat -A POSTROUTING -o "$wan" -j MASQUERADE
   # A home router's firewall: drop what arrives from the Internet unasked.
   # Without it the router would answer such a packet itself and keep a
   # connection entry for it, and then give the device's own packets to that
   # sender another port, which defeats hole punching (found in M17).
   docker exec "$router" iptables -A INPUT -i "$wan" -m conntrack --ctstate NEW -j DROP
-  if [[ $kind == strict ]]; then
+  if [[ $(docker exec "$router" cat /tmp/kind) == strict ]]; then
     docker exec "$router" iptables -A FORWARD -o "$wan" -p udp -j DROP
   fi
-  docker run -d --name "$(tn_name "$i")" --hostname "$(tn_name "$i")" --network "$net" \
+}
+
+# Home i with its router (kind easy or strict) and peer i in it.
+tn_home_up() { # i kind
+  local i=$1
+  tn_router_up "$i" "${2:-easy}"
+  docker run -d --name "$(tn_name "$i")" --hostname "$(tn_name "$i")" --network "$(tn_home_net "$i")" \
     --ip "$(tn_home_ip "$i")" --cap-add NET_ADMIN --label "$TN_LABEL" "$TN_IMAGE" >/dev/null
   tn_exec "$i" ip route replace default via "10.241.$i.254"
   docker cp "$TN_RELAY_CERT_HOST" "$(tn_name "$i"):$TN_RELAY_CERT" >/dev/null
@@ -338,3 +385,54 @@ tn_nat_packets() {
   docker exec "$(tn_router "$1")" iptables -t nat -L POSTROUTING -v -n -x | awk '/MASQUERADE/ { print $1; exit }'
 }
 
+
+# ---------------------------------------------------------------------------
+# (M18) Faults on the Internet topology. Each acts at a router or a relay,
+# where a real network would fail, never inside TurnNet's process.
+
+# Drop (or let through again) every UDP packet leaving home i: like a
+# network that starts blocking UDP. Direct paths die; the relay (TCP) stays.
+tn_udp_block() { docker exec "$(tn_router "$1")" iptables -I FORWARD 1 -o "$(tn_wan_if "$1")" -p udp -m comment --comment tn-udp -j DROP; }
+tn_udp_unblock() { docker exec "$(tn_router "$1")" iptables -D FORWARD -o "$(tn_wan_if "$1")" -p udp -m comment --comment tn-udp -j DROP; }
+
+# Cut home i off from everything, relays included (its uplink is down), and
+# back. The peer's process and its private address stay.
+tn_home_cut() { docker exec "$(tn_router "$1")" iptables -I FORWARD 1 -m comment --comment tn-cut -j DROP; }
+tn_home_heal() { docker exec "$(tn_router "$1")" iptables -D FORWARD -m comment --comment tn-cut -j DROP; }
+
+# Home i can no longer reach the relay at $2 (other traffic passes).
+tn_relay_block() { docker exec "$(tn_router "$1")" iptables -I FORWARD 1 -d "$2" -m comment --comment tn-norelay -j DROP; }
+
+# Router i gets a new public address, as when a provider hands out a new IP
+# on reconnect. The device behind it sees no change of its own address;
+# its NAT mappings are gone. Public addresses: $(tn_wan_ip i), then
+# $TN_INET_PREFIX.(100+i), alternating.
+tn_router_new_ip() { # i
+  local i=$1 router old new
+  router=$(tn_router "$i")
+  old=$(docker exec "$router" sh -c "ip -o -4 addr show | awk '/ $TN_INET_PREFIX\./ { split(\$4, a, \"/\"); print a[1] }'")
+  new=$(tn_wan_ip "$i"); [[ $old == "$new" ]] && new=$TN_INET_PREFIX.$((100 + i))
+  docker exec "$router" sh -c 'iptables -t nat -F POSTROUTING; iptables -F INPUT; iptables -F FORWARD'
+  docker network disconnect "$TN_INET" "$router"
+  docker network connect --ip "$new" "$TN_INET" "$router"
+  tn_router_rules "$i"
+}
+
+# Peer i moves from home $2 to home $3 (made here, kind $4): a new private
+# address and a new public one, like a phone going from Wi-Fi to mobile
+# data. It is on both for a moment, as a phone is, then leaves the old one.
+# Its process keeps running.
+tn_move_home() { # i from to kind
+  local i=$1 from=$2 to=$3
+  docker network inspect "$(tn_home_net "$to")" >/dev/null 2>&1 || tn_router_up "$to" "${4:-easy}"
+  docker network connect --ip "10.241.$to.10" "$(tn_home_net "$to")" "$(tn_name "$i")"
+  tn_exec "$i" ip route replace default via "10.241.$to.254"
+  docker network disconnect "$(tn_home_net "$from")" "$(tn_name "$i")"
+}
+
+# Process death and restart of peer i, behind its router (home i). The
+# container keeps its files (the blob, the relay CAs).
+tn_inet_restart() { # i
+  docker start "$(tn_name "$1")" >/dev/null
+  tn_exec "$1" ip route replace default via "10.241.$1.254"
+}

@@ -21,7 +21,13 @@
 //! RECONNECTED                        this device got back to its host
 //! ROUTE_CHANGED generation=<g>       this device's own address changed
 //! PEER_ROUTE_CHANGED generation=<g>  another member's address changed
+//! PATH_CHANGED from=<kind> to=<kind> the path to a member changed (M18)
+//! LINKS direct=<d> relayed=<r>       members on a direct and on a relayed
+//!                                    path now, printed on each change (M18)
 //! DONE counter=<v> commit=<i> state_version=<s> hash=<hex>
+//! GAP max_ms=<n>                     at the end: the longest time the counter
+//!                                    stood still during play, think time
+//!                                    included (M18)
 //! PATHS direct_max=<n> relayed=<k> relayed_max=<r> direct_last=<d> relayed_last=<l>
 //!                                    at the end: the most members seen on a
 //!                                    direct path at once, how many snapshots
@@ -516,8 +522,18 @@ async fn play(h: &mut SessionHandle, a: &Args) -> Result<String, String> {
     // snapshot in which every other member was linked.
     let mut relayed_max = 0usize;
     let (mut direct_last, mut relayed_last) = (0usize, 0usize);
+    // M18: the longest time the counter stood still while the game ran.
+    let mut last_move: Option<(u64, Instant)> = None;
+    let mut gap_max = Duration::ZERO;
+    let mut links_said = None;
     loop {
         let s = h.snapshot();
+        if ready && counter(&s) < a.moves {
+            match last_move {
+                Some((c, t)) if c == counter(&s) => gap_max = gap_max.max(t.elapsed()),
+                _ => last_move = Some((counter(&s), Instant::now())),
+            }
+        }
         let direct = s
             .paths
             .iter()
@@ -533,6 +549,10 @@ async fn play(h: &mut SessionHandle, a: &Args) -> Result<String, String> {
             relayed += 1;
         }
         relayed_max = relayed_max.max(relayed_now);
+        if links_said != Some((direct, relayed_now)) {
+            links_said = Some((direct, relayed_now));
+            say(&format!("LINKS direct={direct} relayed={relayed_now}"));
+        }
         // Only while every other member is linked: links close one by one
         // when the session ends.
         if !s.paths.is_empty() && s.paths.len() >= others(&s).len() {
@@ -618,8 +638,14 @@ async fn play(h: &mut SessionHandle, a: &Args) -> Result<String, String> {
                 say(&format!("DIAG {d:?}"));
             }
             lan_diag(&d);
-            if let RuntimeDiagnostic::Core(Diagnostic::LocalRouteChanged { route_generation }) = d {
-                say(&format!("ROUTE_CHANGED generation={route_generation}"));
+            match d {
+                RuntimeDiagnostic::Core(Diagnostic::LocalRouteChanged { route_generation }) => {
+                    say(&format!("ROUTE_CHANGED generation={route_generation}"));
+                }
+                RuntimeDiagnostic::PathChanged { from, to, .. } => {
+                    say(&format!("PATH_CHANGED from={from:?} to={to:?}"));
+                }
+                _ => {}
             }
         }
         // Events first; otherwise look at the snapshot again shortly.
@@ -657,6 +683,7 @@ async fn play(h: &mut SessionHandle, a: &Args) -> Result<String, String> {
                 if !i_am_host(&h.snapshot()) {
                     report(&h.snapshot());
                 }
+                say(&format!("GAP max_ms={}", gap_max.as_millis()));
                 say(&format!(
                     "PATHS direct_max={direct_max} relayed={relayed} relayed_max={relayed_max} \
                      direct_last={direct_last} relayed_last={relayed_last}"
