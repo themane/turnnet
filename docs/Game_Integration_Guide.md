@@ -11,7 +11,7 @@ audience:
 
 How to build a 2–8 player turn-based multiplayer game on TurnNet.
 
-> **Status: preview.** Phase 1 of TurnNet (M1 to M8) is complete: identities, protocol, commit chain, the session core with create, discover, join, member mesh, heartbeats, actions and commits, catch-up sync, leave/remove and invites, hidden-information replication policies, host migration, graceful host transfer, split-brain fencing, reconnect and redial, route rebinding, the recovery blob and lifecycle reports, all tested in the deterministic simulator (including a 1 000-seed randomized fault soak). **Phase 2 (M9 to M13) is complete:** `turnnet-iroh` runs sessions over Iroh QUIC on a local network with no Internet and no relay, and drives the core for you (§5.7). **Phase 3 (M14 to M15) is complete:** players on the same Wi-Fi find a game without an invite, and the whole Local LAN profile is tested with no Internet. The mobile SDKs (§6), Internet play and same-room transports come later. The session API in this guide follows [Session_API.md](Session_API.md). Names and signatures may change before release. Code marked *planned* will not compile yet.
+> **Status: preview.** Phase 1 of TurnNet (M1 to M8) is complete: identities, protocol, commit chain, the session core with create, discover, join, member mesh, heartbeats, actions and commits, catch-up sync, leave/remove and invites, hidden-information replication policies, host migration, graceful host transfer, split-brain fencing, reconnect and redial, route rebinding, the recovery blob and lifecycle reports, all tested in the deterministic simulator (including a 1 000-seed randomized fault soak). **Phase 2 (M9 to M13) is complete:** `turnnet-iroh` runs sessions over Iroh QUIC on a local network with no Internet and no relay, and drives the core for you (§5.7). **Phase 3 (M14 to M15) is complete:** players on the same Wi-Fi find a game without an invite, and the whole Local LAN profile is tested with no Internet. **Phase 4 (M16 to M19) is built and tested:** Internet play with your game's relays, through NAT routers, relays and IPv6, with path changes, host death and restarts, in Docker and once through n0's public relays (§5.7, "Playing over the Internet"). The mobile SDKs (§6) and same-room transports come later. The session API in this guide follows [Session_API.md](Session_API.md). Names and signatures may change before release. Code marked *planned* will not compile yet.
 >
 > Sections 1–4 and the checklist (§16) describe how the library works and how to design your game. They don't depend on API details and are safe to follow now.
 
@@ -405,7 +405,7 @@ while let Some(event) = me.next_event().await {
 - Some Wi-Fi networks block traffic between devices. Then `next_diagnostic()` gives `LanIsolationSuspected` (sessions are seen but cannot be reached) or `MdnsUnavailable`; offer join by invite or QR code instead. Neither is a session error.
 - A session with `JoinPolicy::RequireCapability` is listed with `requires_capability = true` and still needs its invite.
 
-**Playing over the Internet** *(Phase 4, M16; in-process tests only so far)*. Start the runtime with the `Internet` profile and **your game's relay list**: there is no default (Decisions NET-009). Every player of your game must use the same list.
+**Playing over the Internet** *(Phase 4, M16–M19: tested in one process, in Docker with NAT routers, relays and IPv6 homes, and once through n0's public relays; not yet on real home routers or phones)*. Start the runtime with the `Internet` profile and **your game's relay list**: there is no default (Decisions NET-009). Every player of your game must use the same list.
 
 ```rust
 use turnnet_iroh::{InternetConfig, Profile, RelayConfig, RuntimeConfig, TurnNetRuntime};
@@ -413,10 +413,10 @@ use turnnet_iroh::{InternetConfig, Profile, RelayConfig, RuntimeConfig, TurnNetR
 let relays = RelayConfig::Custom(vec!["https://relay-eu.mygame.example/".into(),
                                       "https://relay-in.mygame.example/".into()]);
 // For development only: RelayConfig::IrohPublic (n0's free public relays, no guarantee).
-let rt = TurnNetRuntime::start(RuntimeConfig {
-    profile: Profile::Internet(InternetConfig::new(relays)),
-    ..Default::default()
-}).await?;
+// for_profile: the Internet session timers (18 s / 20 s, Decisions NET-013).
+let rt = TurnNetRuntime::start(RuntimeConfig::for_profile(
+    Profile::Internet(InternetConfig::new(relays)),
+)).await?;
 let opts = CreateSessionOptions { play_profile: PlayProfile::Internet, ..create_opts };
 let mut host = rt.create_session(opts, game, policy).await?;
 host.command(Command::CreateInvite(InviteOptions { ttl_ms: Some(15 * 60_000), max_uses: None }))?;
@@ -430,6 +430,11 @@ host.command(Command::CreateInvite(InviteOptions { ttl_ms: Some(15 * 60_000), ma
 - **Relay URLs** are `https://`. `http://` is accepted for a local test relay only.
 - **Run your relays with QUIC address discovery on** (`enable_quic_addr_discovery`, UDP port 7842 open). That is how a device behind NAT learns its public address, and without it no direct path is ever punched: every player stays relayed (found in M17).
 - **A relay with a private CA certificate:** pass the CA in `InternetConfig::relay_root_certs` (DER). Relays with a public certificate need nothing (Decisions NET-012).
+- **Use the Internet timers** (`RuntimeConfig::for_profile` or `SessionConfig::for_profile`). When a player's network goes silent without the phone noticing (UDP blocked, a router that got a new public IP, a NAT that forgot its mapping), Iroh keeps trying the dead direct path for up to 15 s before it moves to the relay, and play pauses for up to about 16 s. The Internet timers wait that out, so such a pause does not change the host; with the LAN's 6 s / 8 s it would. A real host death therefore takes about 20 s to hand over (22 s measured at 8 players). Show a "waiting for <player>…" hint during pauses (Decisions NET-013).
+- **A phone that really changes network** (Wi-Fi to mobile data) recovers in under a second: the device sees its own change. Every player moving at once also recovers, through the relays.
+- **IPv6** (common on Jio): players with IPv6 get direct paths over it even when their IPv4 is behind a strict NAT. No setting needed.
+- **Data use while idle** (measured at 8 players, the worst case of the full mesh): about 160 KB per player per minute with direct links, about 250 KB when every link is relayed, roughly 10–15 MB per player per hour; less with fewer players. CPU and memory are small (about 0.2 % of a desktop core and 20 MiB per process).
+- **Relay capacity:** a relayed 8-player game streams each state to 7 players through your relay. 1 MiB states at 8 players and 16 MiB at 2 worked through one test relay.
 
 `turnnet-peer` (crate `peer/`) is a complete small example: a turn-based counter game with invite, discovery, restore, removal of players who stay out of touch, and machine-readable output.
 

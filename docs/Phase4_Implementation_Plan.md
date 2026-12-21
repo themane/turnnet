@@ -168,7 +168,7 @@ Not testable here: real home routers and carrier-grade NAT, mobile networks, pho
 | M16 ✅ | `Profile::Internet`, `RelayConfig`, relay-enabled endpoint (P-1); invite readiness (P-2); routes with relay URLs; relay-list fallback, first proved possible in Iroh (NET-010); `PathKind::Direct` (P-4); profile mismatch (P-6); in-process tests with Iroh's test relay | in-process join and play at every count 2–8 through a relay, direct and relay-only; readiness and refusal paths; LAN suites unchanged |
 | M17 ✅ | Docker Internet harness: relay image, NAT routers, homes (P-5); direct-through-NAT and relay-only play | smoke test of the harness itself; join and play at 2, 4, 8 with every path `Direct`, then every path `Relayed` |
 | M18 ✅ | Path changes, remote migration and recovery (steps 30–32): direct ↔ relay, moving homes, every address at once, host death, splits and fencing, restart from blob; Internet fault soak | the scenarios of §4 at 2, 4, 8; soak over many seeds with no unexplained failure |
-| M19 | Internet acceptance: Spec §65 "Internet" checklist, 8-player mesh measurements (§61), IPv6 homes (TEST-013), opt-in public-relay smoke run once (TEST-014), docs sync and "Phase 4 summary" (work list below) | every §65 Internet item that needs no phone ✅ or explained; **Phase 4 done**; then write the Android plan (ROAD-004) |
+| M19 ✅ | Internet acceptance: Spec §65 "Internet" checklist, 8-player mesh measurements (§61), IPv6 homes (TEST-013), opt-in public-relay smoke run once (TEST-014), docs sync and "Phase 4 summary" (work list below) | every §65 Internet item that needs no phone ✅ or explained; **Phase 4 done**; then write the Android plan (ROAD-004) |
 
 Each milestone ends with an "as built: deviations" section here.
 
@@ -387,4 +387,84 @@ Built on branch `m18-internet-recovery`. No wire change. Two behaviour changes, 
   - Docker LAN suites, rerun because REC-013 is in the core: `play.sh` 16, `faults.sh` 19, `offline.sh control accept` 61, `discover.sh` 54 checks, all passed.
 
 **Not tested in M18:** real home routers and carrier-grade NAT (only Linux MASQUERADE), mobile networks, phones, a home relay that changes because another relay became faster (only relays that became unreachable).
+
+---
+
+## M19 as built (2026-12-21)
+
+Built on branch `m19-internet-acceptance` (its first tests merged with M18 in #12). Tests and harness only: no TurnNet code, wire or API change.
+
+**What exists**
+
+- `iroh/tests/dependencies.rs`: fails if `Cargo.lock` holds any WebRTC, ICE, STUN or TURN crate. A second test checks the match catches those families without catching `turnnet-*` or `icu_*`.
+- `iroh/tests/public_relay.rs`: the opt-in smoke test through n0's public relays (TEST-012, TEST-014). It runs only with `TN_PUBLIC_RELAY=1` and `--ignored`, and never in CI.
+- **IPv6 homes in the Docker harness (TEST-013):** `TN_INET6=1` and the home kinds `easy6`/`strict6` in `lib.sh`, with the scenarios in `docker/ipv6.sh`.
+- **`docker/measure.sh`:** the Spec §61 numbers at 8 players, all read from outside the process: router counters, `/proc`, logs.
+
+**Findings**
+
+- **Iroh ignores unique local IPv6 addresses** (`fc00::/7`) when a device has any other address (`netwatch` 0.20). The first IPv6 homes used `fd00::` and never went direct. Real ISP IPv6 is global unicast, so the harness now uses the documentation range `2001:db8::/32`. This is about the test network, not TurnNet. A real LAN that has only ULA IPv6 still works over IPv4.
+- **Idle data use of the full mesh at 8 players** (below) is about 10–15 MB per player per hour. About a quarter of it is Iroh's own upkeep with the relay (relay keep-alive and QUIC address discovery) even when every link is direct. It is reported here, not judged: whether it is too costly is the owner's call (Spec §61).
+- **Two harness bugs** were found on the first runs and fixed: a `/proc` scan that ended `measure.sh` under `pipefail`, and a check that expected `iptables` to print `udp` where this one prints `17`.
+
+**Tested**
+
+- **Public relays, run once (TEST-014):**
+  - the invite was ready 3.0 s after start, through `aps1-1.relay.n0.iroh.link` (n0's Mumbai relay);
+  - the member joined after 3.5 s;
+  - six moves were played over the relay, with a round trip of 82 ms and the same head on both.
+- **Dependencies:** 456 crates in the lock, none of the WebRTC family.
+- **`docker/ipv6.sh`, 13 checks, all passed:**
+  - control: IPv6 is routed between homes; an unasked ping does not get into a home and its router drops it; an IPv4-only home has no IPv6; IPv4 UDP stays blocked in `strict6` homes;
+  - every home `strict6` at 2, 4 and 8: the game ends with one head, and every link ends direct, which can only be over IPv6;
+  - homes 1–2 `strict6` and the rest IPv4-only `strict`, at 4 and 8: the IPv6 pair is direct, and every link to an IPv4-only home is relayed.
+- **`docker/measure.sh`, all checks passed.** At 8 players every peer holds 7 links (28 connections). Idle for 60 s, per peer:
+
+  | Homes | Relay TCP | Direct UDP | Relay UDP (address discovery) | Total per peer | All 8 peers |
+  |---|---|---|---|---|---|
+  | all `easy` (every link direct) | 29–36 KB/min | 111–115 KB/min | 13–19 KB/min | 157–166 KB/min | 1.30 MB/min |
+  | all `strict` (every link relayed) | 225–235 KB/min | 0 | 19–21 KB/min | 245–254 KB/min | 2.01 MB/min |
+
+  - **Each peer process:** 0.18–0.25 % CPU (of one core), 19–20 MiB resident, 17 threads, 4 sockets.
+  - **Migration convergence:** host killed at 8 players (alternating homes), every survivor followed the new host after 22.4 s. That is the Internet election timeout (20 s, NET-013) plus the election.
+  - **Reconnect:** a member restored from its blob was `RECONNECTED` 85 ms after its process started.
+  - **Large states, relay only:** 1 MiB states at 8 players, 16 moves in 10 s; 16 MiB states at 2, 4 moves in 7 s. One head each, no host change.
+- **Checks:** as M18 (fmt, clippy, 381 tests, 378 with `unredacted-debug`, 112 offline). This milestone adds two test files and harness scripts only.
+
+**Not measured here:** battery (needs phones), mobile networks and real routers, more than one relay region.
+
+---
+
+## Phase 4 summary (2026-12-21)
+
+Spec §65 "Internet", item by item:
+
+| §65 Internet item | Status | Evidence |
+|---|---|---|
+| host shares one TurnNet invite | ✅ | M16 in-process at 2–8; M17 Docker at 2, 4, 8 |
+| client joins without answer QR/manual signaling | ✅ | the same: the invite is one-way (INV-002) |
+| direct path works where available | ✅ | M17 `direct` through NAT at 2, 4, 8; M19 IPv6 at 2, 4, 8; M18 back to direct after UDP returns |
+| relay fallback works when direct path cannot | ✅ | M17 `relayed` at 2, 4, 8; M18 `pathswitch`, `hostudp`, `newip`; M19 n0 public relays |
+| relay configuration is injectable | ✅ | M16 `RelayConfig` (no default, NET-009); M17 `relay_root_certs` (NET-012) |
+| no WebRTC/ICE/STUN/TURN in TurnNet | ✅ | M19 `dependencies.rs` |
+| 8-player peer mesh validated | ✅ in Docker; phones not yet | every Docker suite at 8; M19 measurements (28 connections, traffic, CPU, memory). On devices: Android plan |
+| host migration requires no invite rescan | ✅ | M18 `hostkill`, `isolate`, soak; in-process host death over relays |
+| Iroh path changes do not alter game authority | ✅ | M18 `pathswitch`, `hostudp`, `newip`, `move`, `moveall`: no host change, after NET-013 |
+
+Spec §69 items Phase 4 covers: "Internet invite is one-way and has TurnNet admission capability" ✅ (M16, INV-001 to INV-005); "No WebRTC/ICE/STUN/TURN dependency remains" ✅ (M19); "Internet direct + relay paths are tested" ✅ (M17–M19); "Iroh route changes do not mutate membership/authority" ✅ (M18). "8-peer Iroh full mesh is device-tested" stays open for phones.
+
+**Owner decisions in Phase 4:** ROAD-004, NET-009 to NET-013, TEST-012 to TEST-014, PLAN-P4-001 and REC-013 (amends REC-009).
+
+**Not tested in Phase 4, and why:**
+- real home routers, carrier-grade NAT and mobile networks: Docker has only Linux NAT; phones come in the Android plan;
+- battery: needs phones;
+- iOS: no Mac;
+- a home relay that changes because another relay became faster: only relays that became unreachable were tested.
+
+**Still open:**
+- Q-5, the wire and hash freeze, before the first release to other people;
+- the M15 seed-1006 stall: seen once, not seen in any later soak;
+- whether the mesh's idle data use (above) is acceptable.
+
+**Closing Phase 4 is the owner's call.** The plan's next step after it is the Android plan (ROAD-004).
 
