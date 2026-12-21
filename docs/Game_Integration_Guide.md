@@ -27,9 +27,9 @@ How to build a 2–8 player turn-based multiplayer game on TurnNet.
 | In-process simulator for testing games (`turnnet-sim`) | ✅ M4 (frame loss and duplication), M6 (silent split), M7 (restart from blob) |
 | Iroh transport and runtime, `LOCAL_LAN`, join by invite (`turnnet-iroh`) | ✅ Phase 2 (M9–M13) |
 | `LOCAL_LAN` discovery (mDNS + session probe), offline LAN acceptance | ✅ Phase 3 (M14–M15) |
-| `INTERNET` profile: relay list, invites that wait for the relay, direct and relayed paths (`turnnet-iroh`) | ✅ M16 (in-process); NATs and real networks in M17–M19 |
+| `INTERNET` profile: relay list, invites that wait for the relay, direct and relayed paths (`turnnet-iroh`) | ✅ M16 |
 | Resume a dropped game in a new session (`export_resume_blob`, §9.4) | ✅ M15 (RES-001) |
-| Iroh `INTERNET` over NATs, path changes, host migration, acceptance | Phase 4 (M17–M19) |
+| Iroh `INTERNET` over NATs and IPv6, path changes, host migration, acceptance | ✅ M17–M19, in Docker; not yet on real routers, mobile networks or phones |
 | Android (Kotlin) / iOS (Swift) SDKs | Phase 5 |
 | Same-room (Google Nearby, Wi-Fi Aware) | Phase 6 |
 

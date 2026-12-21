@@ -39,8 +39,10 @@ design your game state and rules, the session lifecycle, events, hidden
 information, recovery, invites, configuration, testing, and a checklist.
 
 > Phases 1 to 3 (M1 to M15) are complete: the session core, the simulator, and the Iroh
-> runtime for the same Wi-Fi/LAN with no Internet, joining by discovery or invite. Not yet:
-> Internet play (next), phones (the Android SDK after it), same room.
+> runtime for the same Wi-Fi/LAN with no Internet, joining by discovery or invite. Internet
+> play (Phase 4, M16 to M19) is built and tested in one process and in Docker; closing the
+> phase is the owner's call. Today a game can use TurnNet from Rust on a desktop. Not yet:
+> phones (the Android SDK is next), iOS, same room (Nearby, Wi-Fi Aware).
 
 ## Building
 
