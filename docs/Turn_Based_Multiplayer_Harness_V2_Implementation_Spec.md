@@ -1637,6 +1637,15 @@ max_join_retries:         3
 
 All timers are configurable.
 
+Internet profile defaults (Decisions NET-013): the same, except
+
+```text
+peer_suspect_after:       18s
+host_election_after:      20s without host liveness
+```
+
+Iroh can keep a silent direct path for up to 15 s before moving to the relay; shorter timers would change the host over a path problem.
+
 These values apply to active foreground sessions and are not protocol constants.
 
 # 48. Mobile lifecycle

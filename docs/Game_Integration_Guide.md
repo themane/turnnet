@@ -624,8 +624,8 @@ Invites matter in sessions created with `JoinPolicy::RequireCapability`; an `Ope
 | Setting | Default | Notes |
 |---|---|---|
 | `heartbeat_interval` | 2 s | |
-| `peer_suspect_after` | 6 s | Player marked degraded/unreachable |
-| `host_election_after` | 8 s | Without host liveness, migration starts |
+| `peer_suspect_after` | 6 s (Internet: 18 s) | Player marked degraded/unreachable |
+| `host_election_after` | 8 s (Internet: 20 s) | Without host liveness, migration starts |
 | `reconnect_grace_period` | 60 s | Then `PeerReconnectGraceExpired` |
 | `action_response_timeout` | 10 s | Automatic retry with the same `action_id` |
 | `join_timeout` / `max_join_retries` | 20 s / 3 | |
@@ -635,7 +635,7 @@ Invites matter in sessions created with `JoinPolicy::RequireCapability`; an `Ope
 | Max control message | 64 KiB | Library-owned; cannot be raised |
 | `state_transfer_timeout` | 30 s | *(M12)* A state larger than 64 KiB travels on its own stream; if it has not arrived this long after it was announced, the link is dropped and reconnect/sync recover |
 
-All timers are policy values and are not part of the wire protocol. Tune them for your game's pace.
+All timers are policy values and are not part of the wire protocol. Tune them for your game's pace. Start from `RuntimeConfig::for_profile(profile)` (or `SessionConfig::for_profile`): on the Internet a player's network can go silent for up to 15 s before Iroh moves the connection to the relay, so the Internet defaults wait longer before suspecting the host (Decisions NET-013). Shorter Internet timers make such a pause change the host.
 
 ---
 

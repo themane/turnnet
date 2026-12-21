@@ -253,7 +253,9 @@ tn_router() { echo "tn-nat-$1"; }
 # trust it through InternetConfig::relay_root_certs.
 TN_RELAY_CERT_HOST=${TN_RELAY_CERT_HOST:-$(mktemp -u /tmp/tn-relay-cert.XXXXXX)}
 tn_inet_up() {
-  docker network create --internal --subnet "$TN_INET_PREFIX.0/24" --label "$TN_LABEL" "$TN_INET" >/dev/null
+  local v6=()
+  [[ ${TN_INET6:-0} == 1 ]] && v6=(--ipv6 --subnet "$TN_INET6_PREFIX::/64")
+  docker network create --internal --subnet "$TN_INET_PREFIX.0/24" "${v6[@]}" --label "$TN_LABEL" "$TN_INET" >/dev/null
   tn_relay_up tn-relay "$TN_RELAY_IP" "$TN_RELAY_CERT_HOST"
 }
 
@@ -319,15 +321,34 @@ tn_relay_stop() { # name
   docker exec "${1:-tn-relay}" sh -c 'kill $(cat /relay/pid) 2>/dev/null; while kill -0 $(cat /relay/pid) 2>/dev/null; do sleep 0.1; done'
 }
 
-# Home i's network and router (kind easy or strict), no peer yet.
+# (M19, TEST-013) IPv6. With TN_INET6=1 the Internet network also has
+# $TN_INET6_PREFIX::/64, router i's public side at $TN_INET6_PREFIX::(10+i).
+# A home kind ending in 6 (easy6, strict6) adds IPv6 to that home: prefix
+# fd00:241:i::/64, the router at ::254 and the peer at ::10, routed with no
+# NAT, and the router drops unasked inbound IPv6, as home and mobile IPv6
+# do. The IPv4 side is as for the kind without the 6, so strict6 blocks UDP
+# on IPv4 only: a direct path there can only be an IPv6 one.
+TN_INET6_PREFIX=${TN_INET6_PREFIX:-fd00:240}
+tn_wan6_ip() { echo "$TN_INET6_PREFIX::$((10 + $1))"; }
+tn_home6_prefix() { echo "fd00:241:$1:"; }
+tn_home6_ip() { echo "fd00:241:$1::10"; }
+
+# Home i's network and router (kind easy, strict, easy6, strict6), no peer yet.
 tn_router_up() { # i kind
-  local i=$1 kind=${2:-easy} net router
+  local i=$1 kind=${2:-easy} net router v6=() wan6=()
   net=$(tn_home_net "$i"); router=$(tn_router "$i")
-  docker network create --internal --subnet "10.241.$i.0/24" --label "$TN_LABEL" "$net" >/dev/null
-  docker run -d --name "$router" --hostname "$router" --network "$net" --ip "10.241.$i.254" \
-    --cap-add NET_ADMIN --sysctl net.ipv4.ip_forward=1 --label "$TN_LABEL" "$TN_IMAGE" >/dev/null
+  if [[ $kind == *6 ]]; then
+    v6=(--ipv6 --subnet "$(tn_home6_prefix "$i"):/64")
+    wan6=(--ip6 "$(tn_wan6_ip "$i")")
+  fi
+  docker network create --internal --subnet "10.241.$i.0/24" "${v6[@]}" --label "$TN_LABEL" "$net" >/dev/null
+  local ip6=()
+  [[ $kind == *6 ]] && ip6=(--ip6 "$(tn_home6_prefix "$i"):254")
+  docker run -d --name "$router" --hostname "$router" --network "$net" --ip "10.241.$i.254" "${ip6[@]}" \
+    --cap-add NET_ADMIN --sysctl net.ipv4.ip_forward=1 --sysctl net.ipv6.conf.all.forwarding=1 \
+    --label "$TN_LABEL" "$TN_IMAGE" >/dev/null
   docker exec "$router" sh -c "echo $kind > /tmp/kind"
-  docker network connect --ip "$(tn_wan_ip "$i")" "$TN_INET" "$router"
+  docker network connect --ip "$(tn_wan_ip "$i")" "${wan6[@]}" "$TN_INET" "$router"
   tn_router_rules "$i"
 }
 
@@ -346,8 +367,13 @@ tn_router_rules() { # i
   # connection entry for it, and then give the device's own packets to that
   # sender another port, which defeats hole punching (found in M17).
   docker exec "$router" iptables -A INPUT -i "$wan" -m conntrack --ctstate NEW -j DROP
-  if [[ $(docker exec "$router" cat /tmp/kind) == strict ]]; then
+  local kind
+  kind=$(docker exec "$router" cat /tmp/kind)
+  if [[ ${kind%6} == strict ]]; then
     docker exec "$router" iptables -A FORWARD -o "$wan" -p udp -j DROP
+  fi
+  if [[ $kind == *6 ]]; then
+    docker exec "$router" ip6tables -A FORWARD -i "$wan" -m conntrack --ctstate NEW -j DROP
   fi
 }
 
@@ -359,6 +385,27 @@ tn_home_up() { # i kind
     --ip "$(tn_home_ip "$i")" --cap-add NET_ADMIN --label "$TN_LABEL" "$TN_IMAGE" >/dev/null
   tn_exec "$i" ip route replace default via "10.241.$i.254"
   docker cp "$TN_RELAY_CERT_HOST" "$(tn_name "$i"):$TN_RELAY_CERT" >/dev/null
+  if [[ ${2:-easy} == *6 ]]; then
+    # Docker picks the peer's IPv6 address itself; give it a fixed one too.
+    tn_exec "$i" ip -6 addr add "$(tn_home6_ip "$i")/64" dev eth0 2>/dev/null || true
+    tn_exec "$i" ip -6 route replace default via "$(tn_home6_prefix "$i"):254"
+  fi
+}
+
+# (M19) Every IPv6 router learns the other IPv6 homes' prefixes: the
+# Internet's routing, done by hand.
+tn_inet6_routes() { # n
+  local i j ki kj
+  for ((i = 1; i <= $1; i++)); do
+    ki=$(docker exec "$(tn_router "$i")" cat /tmp/kind)
+    [[ $ki == *6 ]] || continue
+    for ((j = 1; j <= $1; j++)); do
+      (( i == j )) && continue
+      kj=$(docker exec "$(tn_router "$j")" cat /tmp/kind)
+      [[ $kj == *6 ]] || continue
+      docker exec "$(tn_router "$i")" ip -6 route replace "$(tn_home6_prefix "$j"):/64" via "$(tn_wan6_ip "$j")"
+    done
+  done
 }
 
 # The whole topology: the Internet with the relay, and homes 1..n. Kinds
@@ -372,6 +419,8 @@ tn_inet_topology() { # n [kind...]
   for ((i = 1; i <= n; i++)); do
     tn_home_up "$i" "${kinds[i - 1]:-easy}"
   done
+  [[ ${TN_INET6:-0} == 1 ]] && tn_inet6_routes "$n"
+  return 0
 }
 
 # Peer i reaches the relay's HTTPS port (through its router).

@@ -82,6 +82,10 @@ Milestones continue the numbering: **M16–M19**.
 | Q-4 | **Refuse** (option a): wait up to 10 s for the relay, then `InviteNotReady` and no invite. Approved as part of P-2. | PLAN-P4-001 |
 | Timeout | After M16: **the default invite wait is 30 s**, not 10 s, since Iroh needs about 28 s to reach a relay that was down at start. | NET-011 |
 | Plan | **Approved as written:** proposals P-1 to P-7 and milestones M16 to M19. Q-5 (wire and hash freeze) stays open until before the first release to other people. | PLAN-P4-001 |
+| IPv6 | While preparing M19: **add a Docker IPv6 scenario to M19.** Dual-stack homes behind a stateful IPv6 firewall with no IPv6 NAT; IPv6 pairs must go direct and play. | TEST-013 |
+| n0 smoke | While preparing M19: **build the public-relay smoke test and run it once here** in M19; record the result. | TEST-014 |
+| Path stall | Found in M18: a silent direct path stalls play up to 15 s, and at the host it changed the host. **Slower host suspicion on the Internet:** 18 s / 20 s; Iroh's own timeout unchanged. | NET-013 |
+| Redial gap | Found in M18: a member that can reach none of the others' relays was never redialed. **The older member of a pair redials too, after five heartbeat intervals.** | REC-013 (amends REC-009) |
 
 ### Dynamic IPs and routes (background for Q-3)
 
@@ -164,9 +168,33 @@ Not testable here: real home routers and carrier-grade NAT, mobile networks, pho
 | M16 ✅ | `Profile::Internet`, `RelayConfig`, relay-enabled endpoint (P-1); invite readiness (P-2); routes with relay URLs; relay-list fallback, first proved possible in Iroh (NET-010); `PathKind::Direct` (P-4); profile mismatch (P-6); in-process tests with Iroh's test relay | in-process join and play at every count 2–8 through a relay, direct and relay-only; readiness and refusal paths; LAN suites unchanged |
 | M17 ✅ | Docker Internet harness: relay image, NAT routers, homes (P-5); direct-through-NAT and relay-only play | smoke test of the harness itself; join and play at 2, 4, 8 with every path `Direct`, then every path `Relayed` |
 | M18 | Path changes, remote migration and recovery (steps 30–32): direct ↔ relay, moving homes, every address at once, host death, splits and fencing, restart from blob; Internet fault soak | the scenarios of §4 at 2, 4, 8; soak over many seeds with no unexplained failure |
-| M19 | Internet acceptance: Spec §65 "Internet" checklist, 8-player mesh measurements (§61), opt-in public-relay smoke, docs sync and "Phase 4 summary" | every §65 Internet item that needs no phone ✅ or explained; **Phase 4 done**; then write the Android plan (ROAD-004) |
+| M19 | Internet acceptance: Spec §65 "Internet" checklist, 8-player mesh measurements (§61), IPv6 homes (TEST-013), opt-in public-relay smoke run once (TEST-014), docs sync and "Phase 4 summary" (work list below) | every §65 Internet item that needs no phone ✅ or explained; **Phase 4 done**; then write the Android plan (ROAD-004) |
 
 Each milestone ends with an "as built: deviations" section here.
+
+### M19 work list (prepared 2026-12-21)
+
+Spec §65 "Internet", item by item, and where its evidence comes from:
+
+| §65 Internet item | Evidence | M19 work |
+|---|---|---|
+| host shares one TurnNet invite | M16 in-process, M17 Docker | none |
+| client joins without answer QR/manual signaling | the same: one-way invite (INV-002) | none |
+| direct path works where available | M17 `direct` through NAT | IPv6 pairs direct (TEST-013) |
+| relay fallback works when direct path cannot | M17 `relayed`, M18 `pathswitch` | the public-relay smoke (TEST-014) |
+| relay configuration is injectable | M16 `RelayConfig`, M17 `relay_root_certs` | none |
+| no WebRTC/ICE/STUN/TURN in TurnNet | nothing checks it yet | a test that reads `Cargo.lock` and fails on any WebRTC, ICE, STUN or TURN crate |
+| 8-player peer mesh validated | M17 and M18 play at 8 | the §61 measurements below |
+| host migration requires no invite rescan | M18 `hostkill`, `isolate`, in-process host death over relays | none |
+| Iroh path changes do not alter game authority | M18 `pathswitch`, `newip`, `move` (no host change) | depends on the M18 path-stall finding |
+
+**§61 measurements at 8 players**, all from the harness, with no TurnNet change: every peer holds 7 links, 28 connections in all, read from its snapshot; idle bytes per minute per peer, with nobody moving for a minute; relay bytes and direct bytes per peer, from counters on each home router (relay traffic is TCP to the relay, direct traffic is UDP to other homes); CPU, memory and open sockets per peer process; migration convergence time (host killed until every member has the new host) and reconnect time (restart until `RECONNECTED`); 1 MiB states at 8 and 16 MiB at 2 over relay-only links. Battery needs phones: not measured here. If full mesh looks too costly, that is an architecture decision for the owner (Spec §61).
+
+**IPv6 (TEST-013):** homes with both IPv4 (NAT, as now) and IPv6 (a router that forwards IPv6 and drops unasked inbound packets, no NAT). Scenarios: every pair on IPv6 goes direct and plays; IPv6 at only some homes, where the IPv4-only homes use NAT or the relay.
+
+**Public-relay smoke (TEST-014):** `TN_PUBLIC_RELAY=1`, an ignored test in `iroh/tests/`: two runtimes with `RelayConfig::IrohPublic`, one on IPv4 loopback and one on IPv6 loopback, so the only path is a relay. They join by invite and play. Run once and recorded; never in CI.
+
+**Docs:** Spec §65 Internet items marked with their evidence, §69 release checklist items that Phase 4 covers, AI Context, README, Integration Guide (Internet section: relays, QUIC address discovery, what a stalled path looks like), and a "Phase 4 summary" with what was not tested here (real routers, carrier NAT, mobile networks, phones, battery).
 
 ---
 

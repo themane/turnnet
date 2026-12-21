@@ -346,6 +346,21 @@ fn the_default_invite_wait_is_30_s() {
     assert_eq!(DEFAULT_INVITE_READY_TIMEOUT_MS, 30_000);
 }
 
+/// NET-013: a configuration made for a profile carries that profile's
+/// session timers; Local LAN keeps the defaults.
+#[test]
+fn a_config_for_a_profile_has_its_timers() {
+    let lan = RuntimeConfig::for_profile(Profile::LocalLan);
+    assert_eq!(lan.session, SessionConfig::default());
+    assert_eq!(lan.bind, None);
+    let inet = RuntimeConfig::for_profile(Profile::Internet(InternetConfig::new(
+        RelayConfig::IrohPublic,
+    )));
+    assert_eq!(inet.session.peer_suspect_after_ms, 18_000);
+    assert_eq!(inet.session.host_election_after_ms, 20_000);
+    assert!(matches!(inet.profile, Profile::Internet(_)));
+}
+
 /// NET-012: extra relay root certificates. Bytes that are not a certificate
 /// are refused at start instead of failing every relay connection later.
 #[tokio::test(flavor = "multi_thread")]

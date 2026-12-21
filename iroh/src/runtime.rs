@@ -170,6 +170,19 @@ pub struct RuntimeConfig {
 }
 
 impl RuntimeConfig {
+    /// A configuration for `profile` with that profile's default session
+    /// timers ([`SessionConfig::for_profile`]): on the Internet a member
+    /// suspects a silent host only after 18 s and elects after 20 s
+    /// (Decisions NET-013). `bind` is `None`.
+    pub fn for_profile(profile: Profile) -> Self {
+        let session = SessionConfig::for_profile(profile.play_profile());
+        Self {
+            profile,
+            bind: None,
+            session,
+        }
+    }
+
     /// Frames a link may have queued but not yet written: at least 4 MiB and
     /// at least two of the largest frames.
     pub fn max_pending_outbound_bytes(&self) -> usize {

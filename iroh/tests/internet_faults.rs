@@ -320,7 +320,8 @@ async fn member_restore_over_the_relay_8() {
 }
 
 /// The relay goes away for `outage` while some links depend on it, then
-/// comes back on the same address. Default timers, as in a real game. The
+/// comes back on the same address. The Internet profile's default timers
+/// (NET-013), as in a real game. The
 /// host moves while the relay is down; the move must reach every member
 /// once it is back, with no host change and nobody fenced. Returns how long
 /// after the relay came back the last member saw that move.
@@ -328,7 +329,10 @@ async fn relay_outage(n: u32, outage: Duration) -> Duration {
     let relay = relay_server(0).await;
     let url = url_of(&relay);
     let port = relay.http_addr().unwrap().port();
-    let mut peers = mixed_session(&url, n, |u, b| inet_cfg(u, b, SessionConfig::default())).await;
+    let mut peers = mixed_session(&url, n, |u, b| {
+        inet_cfg(u, b, SessionConfig::for_profile(PlayProfile::Internet))
+    })
+    .await;
     relayed_between(&peers, 0, 1).await;
     take_turns_from(&mut peers, 0, u64::from(n)).await;
     let host = host_of(&peers[0].h).unwrap();

@@ -341,7 +341,8 @@ async fn run(a: &Args) -> Result<String, String> {
     if a.role == Role::Decoy {
         return decoy(a).await;
     }
-    let mut session = turnnet_core::config::SessionConfig::default();
+    // Internet: slower host suspicion and election (NET-013).
+    let mut session = turnnet_core::config::SessionConfig::for_profile(a.play_profile());
     if a.pad as usize > session.max_state_payload {
         session.max_state_payload = 16 * 1024 * 1024;
         session.max_frame_bytes = 16 * 1024 * 1024 + 64 * 1024;

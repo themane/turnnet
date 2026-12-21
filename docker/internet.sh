@@ -28,10 +28,13 @@
 #   hostkill    the host dies for good (2 peers: it restarts from its blob)
 #   restart     the last member dies and restarts from its blob
 #   cut         the last member's home is cut off for 3 s
-#   hostblip    the host's home is cut off for 4 s, below the time after
-#               which members suspect a host (6 s)
-#   isolate     the host's home is cut off for 20 s, past the election
-#               timeout: the others elect, the old host follows
+#   hostudp     the host's home starts blocking UDP: no host change (NET-013)
+#   relaygone   the last member is cut off and relay 1 goes away for
+#               everyone meanwhile: all re-home on relay 2 (NET-010)
+#   hostblip    the host's home is cut off for 4 s, well below the time after
+#               which members suspect a host (18 s on the Internet, NET-013)
+#   isolate     the host's home is cut off for 35 s, past the election
+#               timeout (20 s): the others elect, the old host follows
 #   soak        seeded random rounds of the faults above (TN_SOAK_ROUNDS,
 #               TN_SOAK_SEED, TN_LOG_DIR), as M15's LAN soak
 # The kill, restart and cut scenarios use alternating homes (odd easy, even
@@ -221,6 +224,8 @@ all_kinds() { # n kind
 dump() {
   local i
   for i in "$@"; do
+    # TN_LOG_DIR=dir also keeps every listed peer's full log there.
+    if [[ -n ${TN_LOG_DIR:-} ]]; then mkdir -p "$TN_LOG_DIR"; tn_peer_log "$i" >"$TN_LOG_DIR/peer$i.log"; fi
     echo "    -- peer $i"
     tn_peer_log "$i" | grep -v '^INVITE \|^MOVE\|^LINKS\|^PATH_CHANGED' | tail -n "${TN_DUMP_LINES:-8}" | sed 's/^/       /'
   done
@@ -335,7 +340,9 @@ sc_newip() { # n
   wait_links "$n" $((n - 1)) 0 60 || return 1
   wait_moves "$n" 1 || return 1
   tn_router_new_ip "$n"
-  sleep 1
+  # The device sees no change of its own; its direct paths die silently.
+  wait_links "$n" 0 $((n - 1)) 60 || return 1
+  echo "    new public address: every link of peer $n relayed after ${WAITED} s"
   wait_links "$n" $((n - 1)) 0 90 || return 1
   echo "    new public address: every link of peer $n direct again after ${WAITED} s"
   all_agree "$LONG" $all || return 1
@@ -390,15 +397,57 @@ sc_rehome() { # n
   docker exec tn-relay2 tc qdisc replace dev eth0 root netem delay 40ms
   fgame "$n" "$LONG" 60 || return 1
   wait_moves "$n" 1 || return 1
+  local t before
+  before=$(tn_peer_log "$n" | grep -c '^ROUTE_CHANGED' || true)
   tn_relay_block "$n" "$TN_RELAY_IP"
-  local t
-  for ((t = 0; t < 300; t++)); do log_has "$n" ROUTE_CHANGED && break; sleep 0.2; done
-  log_has "$n" ROUTE_CHANGED || { echo "    peer $n never re-homed"; dump "$n"; RELAYS=1; return 1; }
+  for ((t = 0; t < 300; t++)); do
+    (( $(tn_peer_log "$n" | grep -c '^ROUTE_CHANGED' || true) > before )) && break
+    sleep 0.2
+  done
+  (( t < 300 )) || { echo "    peer $n never re-homed"; dump "$n"; RELAYS=1; return 1; }
   echo "    peer $n re-homed on relay 2 after $((t / 5)) s"
   all_agree "$LONG" $all || { RELAYS=1; return 1; }
   RELAYS=1
   gaps $all
   host_changes $all
+}
+
+# The plan's NET-010 case: the last member is cut off, and while it is, relay
+# 1 goes away for everyone, so every device re-homes on relay 2. When the
+# member comes back its links can only form through relay 2.
+sc_relaygone() { # n
+  local n=$1 all t
+  all=$(seq_list 1 "$n")
+  RELAYS=2
+  tn_inet_topology "$n" $(all_kinds "$n" strict) || return 1
+  tn_relay2_up "$n" || return 1
+  docker exec tn-relay2 tc qdisc replace dev eth0 root netem delay 40ms
+  fgame "$n" "$LONG" 60 || { RELAYS=1; return 1; }
+  wait_moves "$n" 1 || { RELAYS=1; return 1; }
+  tn_home_cut "$n"
+  docker stop tn-relay >/dev/null
+  sleep 15
+  tn_home_heal "$n"
+  all_agree "$LONG" $all || { RELAYS=1; return 1; }
+  RELAYS=1
+  gaps $all
+  host_changes $all
+}
+
+# The host's home starts blocking UDP: every link of the host goes relayed.
+sc_hostudp() { # n
+  local n=$1 all
+  all=$(seq_list 1 "$n")
+  tn_inet_topology "$n" || return 1
+  fgame "$n" "$LONG" 60 || return 1
+  wait_links 1 $((n - 1)) 0 60 || return 1
+  tn_udp_block 1
+  wait_links 1 0 $((n - 1)) 60 || return 1
+  echo "    UDP blocked at the host: every link of the host relayed after ${WAITED} s"
+  all_agree "$LONG" $all || return 1
+  gaps $all
+  # NET-013: the Internet timers outlast Iroh's 15 s silent-path timeout.
+  no_host_change $all
 }
 
 sc_relaydown() { # n
@@ -466,7 +515,8 @@ sc_isolate() { # n
   tn_inet_topology "$n" $(alt_kinds "$n") || return 1
   fgame "$n" "$moves" 60 || return 1
   wait_moves 1 1 || return 1
-  tn_home_cut 1; sleep 20; tn_home_heal 1
+  # Past the Internet election timeout (20 s, NET-013).
+  tn_home_cut 1; sleep 35; tn_home_heal 1
   if (( n == 2 )); then
     all_agree "$moves" 1 2
   else
@@ -551,7 +601,7 @@ soak() {
   done
 }
 
-FAULTS=(pathswitch newip move moveall rehome relaydown hostkill restart cut hostblip isolate)
+FAULTS=(pathswitch hostudp newip move moveall rehome relaygone relaydown hostkill restart cut hostblip isolate)
 
 scenarios=()
 counts=()
@@ -569,7 +619,7 @@ for s in "${scenarios[@]}"; do
   case $s in
     control | smoke | mixed | soak) "$s" ;;
     direct | relayed) for n in "${counts[@]}"; do "$s" "$n"; done ;;
-    pathswitch | newip | move | moveall | rehome | relaydown | hostkill | restart | cut | hostblip | isolate)
+    pathswitch | hostudp | newip | move | moveall | rehome | relaygone | relaydown | hostkill | restart | cut | hostblip | isolate)
       for n in "${counts[@]}"; do
         echo "== $s, $n peers"
         check "$s at $n peers" "sc_$s" "$n"

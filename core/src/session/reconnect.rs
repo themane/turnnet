@@ -598,6 +598,10 @@ impl SessionCore {
             self.lost_since.get_or_insert(self.now);
         }
         self.schedule_dial(peer, self.now);
+        // The older member of the pair: dial too if it stays lost (REC-009).
+        if self.dial_purpose(peer).is_none() {
+            self.schedule_late_redial(peer);
+        }
         self.maybe_interrupted(cx);
     }
 
