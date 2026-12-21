@@ -4,16 +4,20 @@
 //! In `LOCAL_LAN` the endpoint has relays disabled and no address lookup, so it
 //! never needs or contacts the Internet (LAN-002). mDNS discovery runs beside
 //! the endpoint, not as its address lookup (LAN-008, `discovery.rs`).
+//!
+//! In `INTERNET` the endpoint uses the relays the app configured (NET-009)
+//! and still no address lookup service: dials use routes, plus every relay in
+//! the app's list (NET-010). No mDNS.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use iroh::endpoint::{Connection, VarInt, presets};
-use iroh::{Endpoint, EndpointId, RelayMode};
+use iroh::{Endpoint, EndpointId, RelayMap, RelayMode, RelayUrl};
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
-use turnnet_core::config::{ClientOptions, CreateSessionOptions, SessionConfig};
+use turnnet_core::config::{ClientOptions, CreateSessionOptions, PlayProfile, SessionConfig};
 use turnnet_core::game::GameAdapter;
 use turnnet_core::invite::TurnNetInvite;
 use turnnet_core::routes::RouteDescriptor;
@@ -56,12 +60,98 @@ pub const DIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// Smallest per-link outbound limit (plan §4.6 `max_pending_outbound_bytes`).
 pub const MIN_PENDING_OUTBOUND_BYTES: usize = 4 * 1024 * 1024;
 
-/// Which play profile the runtime serves. Phases 2-3 have Local LAN only.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+/// Which play profile the runtime serves.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub enum Profile {
     /// Same Wi-Fi/LAN, no relay, no Internet (Decisions MODE-002).
     #[default]
     LocalLan,
+    /// Across the Internet: direct paths where possible, relays otherwise
+    /// (MODE-003). There is no default relay list (NET-009).
+    Internet(InternetConfig),
+}
+
+impl Profile {
+    /// The session play profile this runtime runs.
+    pub fn play_profile(&self) -> PlayProfile {
+        match self {
+            Self::LocalLan => PlayProfile::LocalLan,
+            Self::Internet(_) => PlayProfile::Internet,
+        }
+    }
+}
+
+/// How long an Internet invite waits for this device's home relay (P-2,
+/// Decisions NET-011). Iroh retries an unreachable relay with a backoff that
+/// grows to 16-32 s between tries; in tests it reached a relay that came back
+/// after a short outage 28 s later. 30 s covers most such cases, not all.
+pub const DEFAULT_INVITE_READY_TIMEOUT_MS: u64 = 30_000;
+/// Most relays one runtime may be given.
+pub const MAX_RELAYS: usize = 8;
+
+/// Settings of the `INTERNET` profile.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct InternetConfig {
+    pub relays: RelayConfig,
+    /// How long `CreateInvite` waits for this device to reach its home relay
+    /// before it gives up with `RuntimeDiagnostic::InviteNotReady` (IROH-011, P-2).
+    pub invite_ready_timeout_ms: u64,
+}
+
+impl InternetConfig {
+    pub fn new(relays: RelayConfig) -> Self {
+        Self {
+            relays,
+            invite_ready_timeout_ms: DEFAULT_INVITE_READY_TIMEOUT_MS,
+        }
+    }
+}
+
+/// Which relays an `INTERNET` runtime uses (NET-003, NET-005, NET-009). Every
+/// player of a game must use the same list: a device that cannot reach a
+/// player at the relay it knows tries the others (NET-010).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum RelayConfig {
+    /// n0's public relays. **For development only:** a free service with no
+    /// guarantee. Ship a game with its own relays.
+    IrohPublic,
+    /// The game's own relays, by URL: `https://...`, or `http://...` for a
+    /// local test relay. 1 to [`MAX_RELAYS`] of them.
+    Custom(Vec<String>),
+}
+
+impl RelayConfig {
+    /// The relay map and its URLs, or why the list is unusable.
+    fn resolve(&self) -> Result<(RelayMap, Vec<RelayUrl>), StartError> {
+        let urls: Vec<RelayUrl> = match self {
+            Self::IrohPublic => RelayMode::Default.relay_map().urls::<Vec<RelayUrl>>(),
+            Self::Custom(list) => {
+                if list.is_empty() || list.len() > MAX_RELAYS {
+                    return Err(StartError::BadRelayConfig("1 to 8 relays are needed"));
+                }
+                let mut urls = Vec::with_capacity(list.len());
+                for u in list {
+                    if u.len() > crate::route::MAX_RELAY_URL_BYTES {
+                        return Err(StartError::BadRelayConfig("relay URL too long"));
+                    }
+                    let url: RelayUrl = u
+                        .parse()
+                        .map_err(|_| StartError::BadRelayConfig("relay URL does not parse"))?;
+                    if !matches!(url.scheme(), "https" | "http") {
+                        return Err(StartError::BadRelayConfig("relay URL is not http(s)"));
+                    }
+                    if !urls.contains(&url) {
+                        urls.push(url);
+                    }
+                }
+                urls
+            }
+        };
+        if urls.is_empty() {
+            return Err(StartError::BadRelayConfig("no relays"));
+        }
+        Ok((RelayMap::from_iter(urls.iter().cloned()), urls))
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
@@ -92,6 +182,8 @@ pub enum StartError {
     BadBindAddress,
     #[error("could not bind the Iroh endpoint: {0}")]
     Bind(String),
+    #[error("unusable relay configuration: {0}")]
+    BadRelayConfig(&'static str),
 }
 
 /// Why a dial failed, by layer (Spec §53.1). Carries no addresses, ids or
@@ -175,6 +267,10 @@ pub enum SessionError {
     Options(#[from] turnnet_core::config::OptionsError),
     #[error("could not restore the session: {0:?}")]
     Restore(turnnet_core::session::RestoreError),
+    /// The session, invite or recovery blob is for the other play profile
+    /// than this runtime serves (plan P-6). Nothing was dialed.
+    #[error("the session is for another play profile than this runtime")]
+    ProfileMismatch,
 }
 
 /// What the driver of a session shares with the runtime.
@@ -185,6 +281,9 @@ pub(crate) struct Inner {
     pub(crate) incoming: Mutex<mpsc::Receiver<Connection>>,
     /// Where Local LAN discovery comes from (mDNS; an in-memory LAN in tests).
     pub(crate) lan: Lan,
+    /// The app's relays, in its order; every dial may use them (NET-010).
+    /// Empty in Local LAN.
+    pub(crate) relays: Vec<RelayUrl>,
     /// Whether a session holds this runtime (one at a time).
     active: AtomicBool,
 }
@@ -199,7 +298,8 @@ impl Inner {
         }
         let conn = tokio::time::timeout(
             DIAL_TIMEOUT,
-            self.endpoint.connect(r.to_endpoint_addr(), ALPN),
+            self.endpoint
+                .connect(r.to_endpoint_addr_with(&self.relays), ALPN),
         )
         .await
         .map_err(|_| DialError::TimedOut)?
@@ -213,6 +313,17 @@ impl Inner {
 
     pub(crate) fn local_route(&self) -> RouteDescriptor {
         IrohRoute::from_endpoint_addr(&self.endpoint.addr()).to_descriptor()
+    }
+
+    pub(crate) fn is_internet(&self) -> bool {
+        matches!(self.config.profile, Profile::Internet(_))
+    }
+
+    pub(crate) fn invite_ready_timeout(&self) -> std::time::Duration {
+        match &self.config.profile {
+            Profile::Internet(i) => std::time::Duration::from_millis(i.invite_ready_timeout_ms),
+            Profile::LocalLan => std::time::Duration::ZERO,
+        }
     }
 
     /// Frees the session slot; called by the driver when it stops.
@@ -239,10 +350,17 @@ impl TurnNetRuntime {
         config: RuntimeConfig,
         lan: Lan,
     ) -> Result<Self, StartError> {
-        let Profile::LocalLan = config.profile;
-        // `Minimal`: only the crypto provider; no relays, no address lookup.
+        // `Minimal`: only the crypto provider; no address lookup in either
+        // profile (LAN-008, NET-010).
+        let (relay_mode, relays) = match &config.profile {
+            Profile::LocalLan => (RelayMode::Disabled, Vec::new()),
+            Profile::Internet(i) => {
+                let (map, urls) = i.relays.resolve()?;
+                (RelayMode::Custom(map), urls)
+            }
+        };
         let mut builder = Endpoint::builder(presets::Minimal)
-            .relay_mode(RelayMode::Disabled)
+            .relay_mode(relay_mode)
             .clear_address_lookup()
             .alpns(vec![ALPN.to_vec()]);
         if let Some(addr) = config.bind {
@@ -261,14 +379,20 @@ impl TurnNetRuntime {
             config,
             incoming: Mutex::new(rx),
             lan,
+            relays,
             active: AtomicBool::new(false),
         });
         let accept_task = tokio::spawn(accept_loop(inner.clone(), tx));
         Ok(Self { inner, accept_task })
     }
 
-    pub fn profile(&self) -> Profile {
-        self.inner.config.profile
+    pub fn profile(&self) -> &Profile {
+        &self.inner.config.profile
+    }
+
+    /// The relays this runtime uses, in the app's order (empty in Local LAN).
+    pub fn relays(&self) -> &[RelayUrl] {
+        &self.inner.relays
     }
 
     /// This runtime's transport identity. Not a TurnNet `peer_id` (IROH-004).
@@ -300,6 +424,7 @@ impl TurnNetRuntime {
         mut game: Box<dyn GameAdapter + Send>,
         policy: Box<dyn StateReplicationPolicy + Send>,
     ) -> Result<SessionHandle, SessionError> {
+        self.check_profile(opts.play_profile)?;
         let slot = self.acquire().await?;
         let clock = Clock::start();
         let (core, outputs) = SessionCore::create(opts, self.env(policy), clock.now(), &mut *game)?;
@@ -315,6 +440,7 @@ impl TurnNetRuntime {
         game: Box<dyn GameAdapter + Send>,
         policy: Box<dyn StateReplicationPolicy + Send>,
     ) -> Result<SessionHandle, SessionError> {
+        self.check_profile(invite.play_profile)?;
         self.start_idle(opts, game, policy, Some(Command::JoinInvite(invite)))
             .await
     }
@@ -340,6 +466,9 @@ impl TurnNetRuntime {
         let clock = Clock::start();
         let (core, outputs) = SessionCore::restore(blob, self.env(policy), clock.now(), &mut *game)
             .map_err(SessionError::Restore)?;
+        // Checked after decoding (the profile is inside the blob); the slot
+        // is released on return and the core never ran, so nothing was dialed.
+        self.check_profile(core.play_profile())?;
         Ok(spawn(slot, core, outputs, game, clock))
     }
 
@@ -356,6 +485,7 @@ impl TurnNetRuntime {
         policy: Box<dyn StateReplicationPolicy + Send>,
         first: Option<Command>,
     ) -> Result<SessionHandle, SessionError> {
+        self.check_profile(opts.play_profile)?;
         let slot = self.acquire().await?;
         let clock = Clock::start();
         let mut core = SessionCore::new_idle(opts, self.env(policy), clock.now())?;
@@ -364,6 +494,14 @@ impl TurnNetRuntime {
             None => Vec::new(),
         };
         Ok(spawn(slot, core, outputs, game, clock))
+    }
+
+    fn check_profile(&self, p: PlayProfile) -> Result<(), SessionError> {
+        if p == self.inner.config.profile.play_profile() {
+            Ok(())
+        } else {
+            Err(SessionError::ProfileMismatch)
+        }
     }
 
     fn env(&self, policy: Box<dyn StateReplicationPolicy + Send>) -> Env {

@@ -27,8 +27,9 @@ How to build a 2–8 player turn-based multiplayer game on TurnNet.
 | In-process simulator for testing games (`turnnet-sim`) | ✅ M4 (frame loss and duplication), M6 (silent split), M7 (restart from blob) |
 | Iroh transport and runtime, `LOCAL_LAN`, join by invite (`turnnet-iroh`) | ✅ Phase 2 (M9–M13) |
 | `LOCAL_LAN` discovery (mDNS + session probe), offline LAN acceptance | ✅ Phase 3 (M14–M15) |
+| `INTERNET` profile: relay list, invites that wait for the relay, direct and relayed paths (`turnnet-iroh`) | ✅ M16 (in-process); NATs and real networks in M17–M19 |
 | Resume a dropped game in a new session (`export_resume_blob`, §9.4) | ✅ M15 (RES-001) |
-| Iroh `INTERNET` (relay fallback) | Phase 4 |
+| Iroh `INTERNET` over NATs, path changes, host migration, acceptance | Phase 4 (M17–M19) |
 | Android (Kotlin) / iOS (Swift) SDKs | Phase 5 |
 | Same-room (Google Nearby, Wi-Fi Aware) | Phase 6 |
 
@@ -403,6 +404,30 @@ while let Some(event) = me.next_event().await {
 - After a host migration the new host advertises the same session, so a late joiner finds it again.
 - Some Wi-Fi networks block traffic between devices. Then `next_diagnostic()` gives `LanIsolationSuspected` (sessions are seen but cannot be reached) or `MdnsUnavailable`; offer join by invite or QR code instead. Neither is a session error.
 - A session with `JoinPolicy::RequireCapability` is listed with `requires_capability = true` and still needs its invite.
+
+**Playing over the Internet** *(Phase 4, M16; in-process tests only so far)*. Start the runtime with the `Internet` profile and **your game's relay list**: there is no default (Decisions NET-009). Every player of your game must use the same list.
+
+```rust
+use turnnet_iroh::{InternetConfig, Profile, RelayConfig, RuntimeConfig, TurnNetRuntime};
+
+let relays = RelayConfig::Custom(vec!["https://relay-eu.mygame.example/".into(),
+                                      "https://relay-in.mygame.example/".into()]);
+// For development only: RelayConfig::IrohPublic (n0's free public relays, no guarantee).
+let rt = TurnNetRuntime::start(RuntimeConfig {
+    profile: Profile::Internet(InternetConfig::new(relays)),
+    ..Default::default()
+}).await?;
+let opts = CreateSessionOptions { play_profile: PlayProfile::Internet, ..create_opts };
+let mut host = rt.create_session(opts, game, policy).await?;
+host.command(Command::CreateInvite(InviteOptions { ttl_ms: Some(15 * 60_000), max_uses: None }))?;
+// SessionEvent::InviteCreated(invite) arrives once this device has reached its relay.
+```
+
+- **Invites wait for the relay.** An Internet invite is made only once the device has reached one of your relays, so the invite can be dialed from behind any NAT. If that takes longer than `invite_ready_timeout_ms` (30 s by default), there is no invite, and `next_diagnostic()` gives `InviteNotReady { has_direct_addrs }`. `true` means the device is online but your relays are unreachable (often a firewall), `false` means no network. Show "couldn't create invite, try again". A relay that was down when the app started can take Iroh up to about 30 s to reach after it comes back (its retries are 16–32 s apart after a long outage); the 30 s default covers most such cases. Show a "creating invite…" spinner meanwhile.
+- **Paths.** Each player pair uses a direct path when Iroh can punch one (`PathKind::Direct`) and your relay otherwise (`Relayed`). Players on mobile data are often relayed. That is fine for turn-based games. Game traffic through a relay is end-to-end encrypted; the relay never sees moves or state.
+- **Changing IPs** (mobile data, home routers): players stay reachable through their relay, and TurnNet also tries your other relays if one moved (NET-010). See the Phase 4 plan, "Dynamic IPs and routes".
+- **One profile per session.** An Internet runtime refuses a Local LAN invite, options or recovery blob, and the reverse (`SessionError::ProfileMismatch`), before dialing anything. There is no Wi-Fi discovery in the Internet profile: share invites.
+- **Relay URLs** are `https://`. `http://` is accepted for a local test relay only.
 
 `turnnet-peer` (crate `peer/`) is a complete small example: a turn-based counter game with invite, discovery, restore, removal of players who stay out of touch, and machine-readable output.
 

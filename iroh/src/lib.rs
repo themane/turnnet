@@ -1,9 +1,10 @@
 //! TurnNet V2 runtime over Iroh QUIC (Phase 2-3 plan, Decisions API-001).
 //!
-//! Owns one Iroh endpoint per runtime with ALPN `turnnet/2` and, in Local LAN,
-//! relays disabled, and runs the driver loop of one session at a time.
-//! `turnnet-core` stays sans-IO; this crate is where the async code lives
-//! (Decisions ARCH-010). See `docs/Phase2_3_Implementation_Plan.md`.
+//! Owns one Iroh endpoint per runtime with ALPN `turnnet/2` (relays disabled
+//! in Local LAN, the app's relays on the Internet) and runs the driver loop of
+//! one session at a time. `turnnet-core` stays sans-IO; this crate is where
+//! the async code lives (Decisions ARCH-010). See
+//! `docs/Phase2_3_Implementation_Plan.md` and `docs/Phase4_Implementation_Plan.md`.
 
 mod conn;
 pub mod discovery;
@@ -17,5 +18,6 @@ pub use handle::{
 };
 pub use route::{IrohRoute, RouteError};
 pub use runtime::{
-    ALPN, DialError, Profile, RuntimeConfig, SessionError, StartError, TurnNetRuntime,
+    ALPN, DialError, InternetConfig, Profile, RelayConfig, RuntimeConfig, SessionError, StartError,
+    TurnNetRuntime,
 };

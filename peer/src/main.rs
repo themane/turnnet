@@ -470,7 +470,7 @@ async fn play(h: &mut SessionHandle, a: &Args) -> Result<String, String> {
         let direct = s
             .paths
             .iter()
-            .filter(|p| p.path == PathKind::LocalDirect)
+            .filter(|p| p.path == PathKind::Direct)
             .count();
         direct_max = direct_max.max(direct);
         if s.paths.iter().any(|p| p.path == PathKind::Relayed) {

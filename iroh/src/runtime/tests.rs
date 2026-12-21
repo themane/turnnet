@@ -51,7 +51,7 @@ async fn starts_fast_with_no_relay_and_a_dialable_route() {
     let rt = start().await;
     // No Internet readiness wait in Local LAN (IROH-011).
     assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
-    assert_eq!(rt.profile(), Profile::LocalLan);
+    assert_eq!(rt.profile(), &Profile::LocalLan);
 
     let route = rt.local_route();
     assert_eq!(route.transport_kind, TransportKind::Iroh);
@@ -246,4 +246,102 @@ async fn without_a_session_connections_are_refused() {
     }
     foreign.close().await;
     b.shutdown().await;
+}
+
+// ---- Internet profile (M16) ----
+
+/// An in-process relay over plain HTTP; stops when dropped.
+async fn http_relay() -> (iroh_relay::server::Server, String) {
+    let mut config = iroh_relay::server::ServerConfig::default();
+    config.relay = Some(iroh_relay::server::RelayConfig::new((
+        std::net::Ipv4Addr::LOCALHOST,
+        0,
+    )));
+    let s = iroh_relay::server::Server::spawn(config).await.unwrap();
+    let url = format!("http://{}/", s.http_addr().unwrap());
+    (s, url)
+}
+
+async fn start_internet(relays: &[&str], bind: &str) -> TurnNetRuntime {
+    let rt = TurnNetRuntime::start(RuntimeConfig {
+        profile: Profile::Internet(InternetConfig::new(RelayConfig::Custom(
+            relays.iter().map(|s| s.to_string()).collect(),
+        ))),
+        bind: Some(bind.parse().unwrap()),
+        ..Default::default()
+    })
+    .await
+    .expect("runtime starts");
+    rt.hold_slot_for_test();
+    rt
+}
+
+/// Waits until the runtime's own route names a relay.
+async fn homed(rt: &TurnNetRuntime) -> IrohRoute {
+    within(30, async {
+        loop {
+            let r = IrohRoute::from_descriptor(&rt.local_route()).unwrap();
+            if r.relay_url.is_some() {
+                return r;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+}
+
+/// NET-010: `b` is homed on relay 2, but the route `a` holds names relay 1
+/// (as after `b` re-homed while cut off). With both relays in its list, `a`
+/// still reaches `b`; with only relay 1 it cannot. IPv4 against IPv6
+/// loopback leaves no direct path, so only a relay can carry the dial.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dial_finds_a_device_at_another_relay_of_the_game() {
+    let (_g1, r1) = http_relay().await;
+    let (_g2, r2) = http_relay().await;
+    let b = start_internet(&[&r2], "[::1]:0").await;
+    let mut stale = homed(&b).await;
+    assert_eq!(stale.relay_url.as_deref(), Some(r2.as_str()));
+    stale.relay_url = Some(r1.clone());
+    let stale = stale.to_descriptor();
+
+    let a = start_internet(&[&r1, &r2], "127.0.0.1:0").await;
+    homed(&a).await;
+    let conn = within(20, a.dial(&stale))
+        .await
+        .expect("found through relay 2");
+    assert!(within(5, b.next_incoming()).await.is_some());
+    conn.close(VarInt::from_u32(close_code::NORMAL), b"done");
+
+    let only1 = start_internet(&[&r1], "127.0.0.1:0").await;
+    homed(&only1).await;
+    assert_eq!(
+        within(20, only1.dial(&stale)).await.err(),
+        Some(DialError::TimedOut),
+        "relay 1 alone cannot reach it"
+    );
+    for rt in [a, b, only1] {
+        rt.shutdown().await;
+    }
+}
+
+/// An Internet runtime starts with no relay connection yet and does not wait
+/// for one (only invites wait, P-2); its relays are the app's list.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_internet_runtime_starts_without_waiting() {
+    let t0 = Instant::now();
+    let rt = start_internet(&["http://127.0.0.1:9/"], LOOPBACK).await;
+    assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
+    assert!(matches!(rt.profile(), Profile::Internet(_)));
+    assert_eq!(rt.relays().len(), 1);
+    assert_eq!(rt.profile().play_profile(), PlayProfile::Internet);
+    rt.shutdown().await;
+}
+
+/// NET-011: an Internet invite waits 30 s for the relay unless the app says
+/// otherwise.
+#[test]
+fn the_default_invite_wait_is_30_s() {
+    let c = InternetConfig::new(RelayConfig::IrohPublic);
+    assert_eq!(c.invite_ready_timeout_ms, 30_000);
+    assert_eq!(DEFAULT_INVITE_READY_TIMEOUT_MS, 30_000);
 }

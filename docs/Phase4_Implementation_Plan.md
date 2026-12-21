@@ -80,6 +80,7 @@ Milestones continue the numbering: **M16–M19**.
 | Q-2 | **All four approved:** Iroh's `test-utils` dev feature (in-process relay), a relay Docker image from `iroh-relay` 1.7, NAT router containers, and an opt-in smoke test through n0's public relays (`TN_PUBLIC_RELAY=1`, never in CI). | TEST-012 |
 | Q-3 | **Routes plus the game's other relays** (option a+ of "Dynamic IPs and routes" below). No address lookup service and nothing published outside. A device that cannot reach a player at the relay URL it holds tries that player's `EndpointId` at each other relay in the game's list. Verified against Iroh in M16; if Iroh cannot do it, the owner is told and it falls back to routes only. | NET-010 |
 | Q-4 | **Refuse** (option a): wait up to 10 s for the relay, then `InviteNotReady` and no invite. Approved as part of P-2. | PLAN-P4-001 |
+| Timeout | After M16: **the default invite wait is 30 s**, not 10 s, since Iroh needs about 28 s to reach a relay that was down at start. | NET-011 |
 | Plan | **Approved as written:** proposals P-1 to P-7 and milestones M16 to M19. Q-5 (wire and hash freeze) stays open until before the first release to other people. | PLAN-P4-001 |
 
 ### Dynamic IPs and routes (background for Q-3)
@@ -160,7 +161,7 @@ Not testable here: real home routers and carrier-grade NAT, mobile networks, pho
 
 | M | Content | Exit check |
 |---|---|---|
-| M16 | `Profile::Internet`, `RelayConfig`, relay-enabled endpoint (P-1); invite readiness (P-2); routes with relay URLs; relay-list fallback, first proved possible in Iroh (NET-010); `PathKind::Direct` (P-4); profile mismatch (P-6); in-process tests with Iroh's test relay | in-process join and play at every count 2–8 through a relay, direct and relay-only; readiness and refusal paths; LAN suites unchanged |
+| M16 ✅ | `Profile::Internet`, `RelayConfig`, relay-enabled endpoint (P-1); invite readiness (P-2); routes with relay URLs; relay-list fallback, first proved possible in Iroh (NET-010); `PathKind::Direct` (P-4); profile mismatch (P-6); in-process tests with Iroh's test relay | in-process join and play at every count 2–8 through a relay, direct and relay-only; readiness and refusal paths; LAN suites unchanged |
 | M17 | Docker Internet harness: relay image, NAT routers, homes (P-5); direct-through-NAT and relay-only play | smoke test of the harness itself; join and play at 2, 4, 8 with every path `Direct`, then every path `Relayed` |
 | M18 | Path changes, remote migration and recovery (steps 30–32): direct ↔ relay, moving homes, every address at once, host death, splits and fencing, restart from blob; Internet fault soak | the scenarios of §4 at 2, 4, 8; soak over many seeds with no unexplained failure |
 | M19 | Internet acceptance: Spec §65 "Internet" checklist, 8-player mesh measurements (§61), opt-in public-relay smoke, docs sync and "Phase 4 summary" | every §65 Internet item that needs no phone ✅ or explained; **Phase 4 done**; then write the Android plan (ROAD-004) |
@@ -176,3 +177,53 @@ Each milestone ends with an "as built: deviations" section here.
 - **n0's public relays** have no service guarantee and may rate-limit; they are for development only (Q-1).
 - **Relay version coupling.** The relay image must match the Iroh version (1.7); upgrading Iroh upgrades both.
 - **Mesh cost at 8 over relays.** 28 relayed connections share each peer's relay link; M19 measures it. If it is too costly, changing the topology is an architecture decision for the owner (Spec §61).
+
+---
+
+## M16 as built (2026-12-21)
+
+Built on branch `m16-internet-profile`. No wire change, no core behaviour change.
+
+**What exists**
+
+- `Profile::Internet(InternetConfig)` with `RelayConfig::{IrohPublic, Custom(urls)}` and `invite_ready_timeout_ms` (default 30 000 since NET-011; first built as 10 000) (P-1, NET-009). There is no default relay list. `Custom` takes 1 to 8 `https://` or `http://` URLs; duplicates are kept once. Anything else is refused at start (`StartError::BadRelayConfig`). `TurnNetRuntime::relays()` lists them.
+- The endpoint uses the app's relay map and still has no address lookup service (NET-010). Every dial gives Iroh the route's direct addresses, the route's relay, then every other relay in the app's list, so a device that moved to another relay of the game is still found (NET-010). Local LAN dials are unchanged: direct addresses only.
+- **Invite readiness (P-2):** in `INTERNET`, `CreateInvite` waits until this device's route names its home relay, then the core makes the invite with that route. After `invite_ready_timeout_ms`, each waiting invite ends with `RuntimeDiagnostic::InviteNotReady { has_direct_addrs }` and no invite. Local LAN never waits.
+- Routes with only a relay URL (no direct address) are now passed to the core as route changes. Before, a route with no direct address was skipped.
+- `PathKind::LocalDirect` is now `PathKind::Direct` (P-4).
+- **Profile mismatch (P-6):** `create_session`, `join_invite`, `idle_session` and `restore` refuse options, an invite or a recovery blob of the other profile with `SessionError::ProfileMismatch`. Nothing is dialed and the runtime stays free.
+- No mDNS in `INTERNET`: the driver ignores the core's advertisement, and a discovery request gets `RuntimeDiagnostic::MdnsUnavailable { advertising: false }`.
+
+**Deviations and findings**
+
+- **Test relays are `iroh-relay` 1.7 (`server` feature) as a dev-dependency, over plain HTTP,** not Iroh's `test-utils` feature named in TEST-012. It is the same crate the Docker relay image will use. Plain HTTP needs no certificate handling in TurnNet (Iroh's insecure TLS option exists only with `test-utils`). Game traffic over a relay is end-to-end encrypted either way.
+- **`InviteNotReady` is a runtime diagnostic,** in the same channel as rejected commands (`Diagnostic::CommandRejected`), not a new event type.
+- **Small API additions:** `SessionCore::play_profile()` (to refuse a blob of the other profile), `Profile::play_profile()`, `TurnNetRuntime::relays()`. `Profile` is no longer `Copy`, and `TurnNetRuntime::profile()` returns `&Profile`.
+- **Finding: Iroh reaches a relay that was down at start about 28 s after it comes up** (its reconnect backoff). `Endpoint::network_change()` does not shorten it. With a 10 s timeout, invites made in that window ended with `InviteNotReady`. **The owner raised the default to 30 s (NET-011, 2026-12-21).** Iroh's relay retry gap doubles from 10 ms up to 16 s, plus random jitter of up to the same again (Iroh 1.7 relay actor, `backon`), so after a long outage the tries are 16–32 s apart. 30 s covers the measured case and most others, not every one. The rest still end with `InviteNotReady`, and the app retries.
+- **NET-010 is possible in Iroh 1.7.** It was checked before any code. Iroh sends to every relay and address it is given until one answers. A dial naming only a stale relay timed out (8 s); the same dial with the game's other relay added connected in 61 ms.
+- Relay-only links in one process: a device bound to IPv4 loopback and one bound to IPv6 loopback have no direct path between them, only the relay. That needs no test switch in the runtime.
+
+**Tested**
+
+- `iroh/tests/internet.rs` (15 tests):
+  - join by invite and play at every count 2–8 through a relay; every invite names the relay, and every link ends `Direct` on loopback;
+  - the host on IPv4 and the members on IPv6, at 2, 4, 8: every host–member link is `Relayed` and every member–member link `Direct`, and play works over both;
+  - an invite made while the relay is down is made once the relay is up, naming it, and the next invite comes at once;
+  - with no relay, two waiting invites each end with `InviteNotReady { has_direct_addrs: true }` after the timeout, no invite is made, and the session goes on;
+  - the other profile's options, invites and blobs are refused in both directions, and the runtime stays usable;
+  - bad relay lists are refused (empty, not a URL, `ftp://`, nine relays, too long);
+  - no LAN discovery in the Internet profile.
+- `iroh/src/runtime/tests.rs`:
+  - NET-010: a device homed on relay 2 is reached through a route naming relay 1 when relay 2 is in the dialer's list, and not when only relay 1 is;
+  - an Internet runtime starts without waiting;
+  - the default invite wait is 30 s (NET-011).
+- `iroh/src/route/tests.rs`: the dial address keeps the direct addresses first, then the route's relay, then the game's relays once each; Local LAN dials no relay; a relay URL that does not parse is skipped.
+- Checks:
+  - `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings`: pass;
+  - `cargo test --workspace`: 362 passed;
+  - with `unredacted-debug`: 359 passed;
+  - `iroh/offline-test.sh` (only loopback, no network): 99 passed, the Internet tests included, since the relays are in-process;
+  - Docker LAN suites, unchanged behaviour: `play.sh`, `faults.sh`, `discover.sh` (54 checks) and `offline.sh control accept` at 2–8 (61 checks, nothing sent off the LAN, every path direct) all passed.
+
+**Not tested in M16:** NATs and hole punching across them, real networks, the public relays (n0), relay URLs given as host names (DNS), a home relay changing in a running session, host death and restarts over relays. Those are M17–M19.
+

@@ -1213,3 +1213,5 @@ References:
 - https://docs.rs/iroh-mdns-address-lookup/0.4.0/iroh_mdns_address_lookup/
 - https://docs.iroh.computer/iroh-services/relays/managed
 
+**M16 is done (2026-12-21): the `INTERNET` profile in `turnnet-iroh`.** `Profile::Internet(InternetConfig { relays: RelayConfig, invite_ready_timeout_ms })`; no default relays (NET-009); dials add every relay of the game's list (NET-010); Internet invites wait for the home relay, else `RuntimeDiagnostic::InviteNotReady` (P-2); `PathKind::Direct` replaces `LocalDirect`; the other profile's invites, options and blobs are refused with `SessionError::ProfileMismatch`; no mDNS in the Internet profile. Tested in one process with `iroh-relay` HTTP relays (IPv4 against IPv6 loopback forces relayed links). Next: M17, the Docker Internet harness with NAT routers and a relay container (Phase 4 plan).
+

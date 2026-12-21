@@ -79,6 +79,11 @@ pub(crate) struct Driver {
     lan: LanDiscovery,
     /// Probe dials still in progress, to tell discovery how they ended.
     probe_connects: std::collections::BTreeSet<ConnectId>,
+    /// Internet profile: the route last given to the core has a relay URL.
+    relay_ready: bool,
+    /// Internet invites waiting for the home relay (P-2), and until when.
+    held_invites: Vec<turnnet_core::invite::InviteOptions>,
+    invite_deadline: Option<Instant>,
 }
 
 impl Driver {
@@ -99,6 +104,15 @@ impl Driver {
         tokio::spawn(watch_local_route(inner.clone(), route_tx));
         let last_head = core.info().map(|i| i.commit_index.get());
         let lan = LanDiscovery::new(inner.lan.clone(), inner.endpoint.id());
+        // The core got its route when the session was set up; give it the
+        // current one (it ignores an equal route), so an invite made now
+        // carries the relay if the endpoint has one already.
+        let current = IrohRoute::from_endpoint_addr(&inner.endpoint.addr());
+        let relay_ready = current.relay_url.is_some();
+        let mut queued = VecDeque::new();
+        if inner.is_internet() && (relay_ready || !current.direct_addrs.is_empty()) {
+            queued.push_back(Input::LocalRouteChanged(current.to_descriptor()));
+        }
         let driver = Self {
             inner,
             core,
@@ -112,7 +126,7 @@ impl Driver {
             diagnostics: diag_tx,
             snapshot: snap_tx,
             stopped: stop_tx,
-            queued: VecDeque::new(),
+            queued,
             last_head,
             closing: Vec::new(),
             out_events: Vec::new(),
@@ -120,6 +134,9 @@ impl Driver {
             last_paths: BTreeMap::new(),
             lan,
             probe_connects: Default::default(),
+            relay_ready,
+            held_invites: Vec::new(),
+            invite_deadline: None,
         };
         tokio::spawn(driver.run(initial, req_rx, route_rx));
         SessionHandle {
@@ -145,11 +162,12 @@ impl Driver {
             }
             let deadline = self.core.next_deadline().map(|m| self.clock.instant_at(m));
             let refresh = self.lan.next_refresh();
+            let invite_deadline = self.invite_deadline;
             let inner = self.inner.clone();
             tokio::select! {
                 req = requests.recv() => match req {
                     None | Some(Request::Abort) => break false,
-                    Some(Request::Command(c)) => self.input(Input::Command(c)),
+                    Some(Request::Command(c)) => self.command(c),
                     Some(Request::ExportBlob(tx)) => {
                         let _ = tx.send(self.core.export_recovery_blob());
                     }
@@ -159,9 +177,9 @@ impl Driver {
                 },
                 Some(ev) = self.link_rx.recv() => self.on_link_event(ev),
                 // The core ignores a route equal to its current one.
-                Some(route) = routes.recv() => {
-                    self.lan.local_route_changed(&route, &mut self.out_diagnostics);
-                    self.input(Input::LocalRouteChanged(route));
+                Some(route) = routes.recv() => self.local_route_changed(route),
+                () = sleep_until(invite_deadline), if invite_deadline.is_some() => {
+                    self.invites_not_ready();
                 }
                 ev = self.lan.next_event() => self.on_lan_event(ev),
                 () = sleep_until(refresh), if refresh.is_some() => {
@@ -197,6 +215,54 @@ impl Driver {
         }
         self.inner.release();
         let _ = self.stopped.send(true);
+    }
+
+    /// A command from the app. In the Internet profile an invite waits until
+    /// this device has reached its home relay, so the invite carries the
+    /// relay (IROH-011, P-2); Local LAN never waits.
+    fn command(&mut self, c: turnnet_core::session::Command) {
+        use turnnet_core::session::Command;
+        match c {
+            Command::CreateInvite(opts) if self.inner.is_internet() && !self.relay_ready => {
+                self.held_invites.push(opts);
+                if self.invite_deadline.is_none() {
+                    let wait = self.inner.invite_ready_timeout();
+                    self.invite_deadline = Some(Instant::now() + wait);
+                }
+            }
+            c => self.input(Input::Command(c)),
+        }
+    }
+
+    fn local_route_changed(&mut self, route: RouteDescriptor) {
+        if !self.inner.is_internet() {
+            self.lan
+                .local_route_changed(&route, &mut self.out_diagnostics);
+        }
+        self.relay_ready = IrohRoute::from_descriptor(&route).is_ok_and(|r| r.relay_url.is_some());
+        self.queued.push_back(Input::LocalRouteChanged(route));
+        if self.relay_ready {
+            self.invite_deadline = None;
+            for opts in std::mem::take(&mut self.held_invites) {
+                self.queued.push_back(Input::Command(
+                    turnnet_core::session::Command::CreateInvite(opts),
+                ));
+            }
+        }
+        self.drain();
+    }
+
+    /// The home relay did not come in time: no invite, and the app is told why.
+    fn invites_not_ready(&mut self) {
+        self.invite_deadline = None;
+        let has_direct_addrs = !IrohRoute::from_endpoint_addr(&self.inner.endpoint.addr())
+            .direct_addrs
+            .is_empty();
+        for _ in std::mem::take(&mut self.held_invites) {
+            self.out_diagnostics
+                .push(RuntimeDiagnostic::InviteNotReady { has_direct_addrs });
+        }
+        self.drain();
     }
 
     /// One core step, then everything it caused.
@@ -269,6 +335,15 @@ impl Driver {
                     {
                         self.closing.retain(|t| !t.is_finished());
                         self.closing.push(t);
+                    }
+                }
+                // No mDNS in the Internet profile: sessions are joined by
+                // invite. A discovery request is answered with a diagnostic.
+                Output::Advertise(_) if self.inner.is_internet() => {}
+                Output::Discover(f) if self.inner.is_internet() => {
+                    if f.is_some() {
+                        self.out_diagnostics
+                            .push(RuntimeDiagnostic::MdnsUnavailable { advertising: false });
                     }
                 }
                 Output::Advertise(ad) => self.lan.advertise(ad.as_ref(), &mut self.out_diagnostics),
@@ -511,7 +586,8 @@ async fn watch_local_route(inner: Arc<Inner>, tx: mpsc::Sender<RouteDescriptor>)
     loop {
         let Ok(addr) = w.updated().await else { return };
         let r = IrohRoute::from_endpoint_addr(&addr);
-        if r.direct_addrs.is_empty() {
+        // Nothing to dial at all (every interface down, no relay yet).
+        if r.direct_addrs.is_empty() && r.relay_url.is_none() {
             continue;
         }
         let route = r.to_descriptor();

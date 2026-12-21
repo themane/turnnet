@@ -2071,6 +2071,8 @@ Implement in this order.
 > **Order amended (2026-12-20, Decisions ROAD-001, ROAD-002, TEST-010):** after Phase 1 the work runs Phase 2 → Phase 3 → Phase 5 for Android and Local LAN only → Phase 4 → the rest of Phase 5 (iOS, Internet matrix) → Phase 6 → Phase 7. A Docker multi-process harness is built before Phase 2 code. The phase contents below are unchanged.
 >
 > **Order amended again (2026-12-21, Decisions ROAD-004):** after Phase 3 the work runs Phase 4 (Internet) → Phase 5 for Android (`LOCAL_LAN` and `INTERNET`) → the rest of Phase 5 (iOS) → Phase 6 → Phase 7. Plan: `Phase4_Implementation_Plan.md`.
+>
+> **Phase 4 step 27 and part of step 29 built in M16 (2026-12-21):** the `INTERNET` runtime profile with an injected relay list (NET-009), invites that wait for the home relay (IROH-011), dials that try every relay of the game (NET-010), tested in one process with HTTP test relays. As built: Phase 4 Plan, "M16 as built".
 
 ## Phase 2 - Iroh core transport
 
