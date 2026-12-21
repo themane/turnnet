@@ -6,7 +6,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-use iroh::{EndpointAddr, EndpointId, TransportAddr};
+use iroh::{EndpointAddr, EndpointId, RelayUrl, TransportAddr};
 use prost::Message;
 use turnnet_core::protocol::pb;
 use turnnet_core::routes::{RouteDescriptor, TransportIdentity, TransportKind};
@@ -73,12 +73,34 @@ impl IrohRoute {
         }
     }
 
-    /// The Iroh address to dial. Only direct addresses: relays are disabled in
-    /// Phases 2-3 (Decisions LAN-002).
+    /// The Iroh address to dial with no relay: the direct addresses only
+    /// (Local LAN, Decisions LAN-002).
     pub fn to_endpoint_addr(&self) -> EndpointAddr {
+        self.to_endpoint_addr_with(&[])
+    }
+
+    /// The Iroh address to dial: the direct addresses, then the route's relay,
+    /// then every other relay in `relays` (NET-010). Iroh tries all of them, so
+    /// a device whose home relay changed is still found at its new one when
+    /// that is in the list. With `relays` empty (Local LAN) the route's relay
+    /// is ignored too: the endpoint has relays disabled.
+    pub fn to_endpoint_addr_with(&self, relays: &[RelayUrl]) -> EndpointAddr {
+        let direct = self.direct_addrs.iter().copied().map(TransportAddr::Ip);
+        let mut via: Vec<RelayUrl> = Vec::new();
+        if !relays.is_empty() {
+            let own = self
+                .relay_url
+                .as_deref()
+                .and_then(|u| u.parse::<RelayUrl>().ok());
+            for u in own.into_iter().chain(relays.iter().cloned()) {
+                if !via.contains(&u) {
+                    via.push(u);
+                }
+            }
+        }
         EndpointAddr::from_parts(
             self.endpoint_id,
-            self.direct_addrs.iter().copied().map(TransportAddr::Ip),
+            direct.chain(via.into_iter().map(TransportAddr::Relay)),
         )
     }
 

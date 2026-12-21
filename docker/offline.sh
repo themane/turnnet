@@ -71,7 +71,7 @@ direct_only() { # peers...
   local i line
   for i in "$@"; do
     line=$(tn_peer_log "$i" | grep '^PATHS' || true)
-    [[ $line =~ ^PATHS\ direct_max=([0-9]+)\ relayed=0$ ]] && (( BASH_REMATCH[1] >= 1 )) ||
+    [[ $line =~ ^PATHS\ direct_max=([0-9]+)\ relayed=0( |$) ]] && (( BASH_REMATCH[1] >= 1 )) ||
       { echo "    peer $i: '${line:-no PATHS line}'"; return 1; }
   done
 }

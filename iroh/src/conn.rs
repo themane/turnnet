@@ -159,7 +159,7 @@ impl LinkWriter {
         let kind = if p.is_relay() {
             PathKind::Relayed
         } else {
-            PathKind::LocalDirect
+            PathKind::Direct
         };
         (kind, u32::try_from(p.rtt().as_millis()).ok())
     }

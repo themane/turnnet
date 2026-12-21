@@ -292,3 +292,35 @@ fn ignores_unknown_fields() {
     let r = IrohRoute::from_descriptor(&d).unwrap();
     assert_eq!(r.direct_addrs, vec![sa("10.0.0.1:7")]);
 }
+
+/// NET-010: an Internet dial tries the route's relay first, then every other
+/// relay of the game, each once; direct addresses stay first. Local LAN
+/// (no relays) dials direct addresses only, even if the route names a relay.
+#[test]
+fn dial_address_adds_the_game_relays() {
+    let r1: RelayUrl = "https://r1.example/".parse().unwrap();
+    let r2: RelayUrl = "https://r2.example/".parse().unwrap();
+    let r3: RelayUrl = "http://127.0.0.1:3340/".parse().unwrap();
+    let route = IrohRoute {
+        endpoint_id: id(9),
+        direct_addrs: vec![sa("10.0.0.1:7")],
+        relay_url: Some(r2.to_string()),
+    };
+    let a = route.to_endpoint_addr_with(&[r1.clone(), r2.clone(), r3.clone()]);
+    assert_eq!(a.id, id(9));
+    assert_eq!(a.ip_addrs().count(), 1);
+    let relays: Vec<RelayUrl> = a.relay_urls().cloned().collect();
+    assert_eq!(relays.len(), 3, "{relays:?}");
+    assert!(relays.contains(&r1) && relays.contains(&r2) && relays.contains(&r3));
+    // Local LAN.
+    assert_eq!(route.to_endpoint_addr_with(&[]).relay_urls().count(), 0);
+    assert_eq!(route.to_endpoint_addr().ip_addrs().count(), 1);
+    // A relay-only route, and a relay URL that does not parse (skipped).
+    let only = IrohRoute {
+        endpoint_id: id(9),
+        direct_addrs: vec![],
+        relay_url: Some("not a url".into()),
+    };
+    let a = only.to_endpoint_addr_with(std::slice::from_ref(&r1));
+    assert_eq!(a.relay_urls().cloned().collect::<Vec<_>>(), vec![r1]);
+}

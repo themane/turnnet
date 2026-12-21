@@ -22,6 +22,8 @@ docker/offline.sh        # M15 offline LAN acceptance (2-8 peers) and fault soak
 docker/offline.sh accept -- 4 8                  # chosen scenarios and counts
 TN_SOAK_SEED=1734700000 TN_SOAK_ROUNDS=1 docker/offline.sh soak  # rerun one soak round
 TN_PEER_DEBUG=1 TN_DUMP_LINES=60 docker/faults.sh isolate -- 2  # print every event of failing peers
+docker/internet.sh       # M17 Internet: NAT routers and a relay, 2, 4 and 8 peers, about 8 minutes
+docker/internet.sh direct relayed -- 4           # chosen scenarios and counts
 ```
 
 These scripts are not part of `cargo test` and not in CI. They run before a
@@ -143,4 +145,41 @@ below the 20 s removal delay: a longer cut is a real split, which the
 Not tested here: real Wi-Fi routers and phones; IPv6 (the containers have
 none); off-LAN traffic from a peer that moved to the second network (that
 network has no gateway, so such packets fail to send and are not counted).
+
+## What the Internet test proves (M17)
+
+`internet.sh` builds a small Internet out of Docker networks (Phase 4 plan
+P-5). Every peer sits in its own home network behind its own NAT router; the
+routers' public sides and a relay share an "Internet" network. Every network
+is `--internal`, so nothing reaches the real Internet.
+
+| Container | Network and address | Role |
+|---|---|---|
+| `tn-relay` | Internet, `10.240.0.2` | the official `iroh-relay` 1.7 (built from the local crate cache), HTTPS on 443 and QUIC address discovery on 7842, on a certificate for its IP signed by a throwaway test CA |
+| `tn-nat-i` | home `10.241.i.254`, Internet `10.240.0.(10+i)` | NAT router of home i: Linux MASQUERADE and a home router's firewall (unasked inbound packets dropped) |
+| `tn-peer-i` | home `10.241.i.10` | `turnnet-peer` with `--relay https://10.240.0.2/ --relay-cert <test CA>`; default route through its router |
+
+Router kinds: `easy` (the above: Iroh can punch through it) and `strict`
+(the same, plus every UDP packet leaving the home dropped: only the relay
+works, like a firewall that blocks UDP).
+
+| Scenario | Setup | Must hold |
+|---|---|---|
+| `control` | the relay stopped; then a 2-player game whose member is killed and never removed | the host prints `INVITE_NOT_READY direct=true` and makes no invite; the unfinished game is reported as `FAIL` |
+| `smoke` | 4 homes, two of each kind | every peer reaches the relay through its router; no peer reaches another home's private address; every router masqueraded traffic; nothing reaches the real Internet |
+| `direct` (2, 4, 8) | every home `easy` | the game ends cleanly with the same head everywhere; every link ends on a direct path |
+| `relayed` (2, 4, 8) | every home `strict` | the same game; every link stays on the relay and none is ever direct |
+| `mixed` | 4 homes: 1–2 `easy`, 3–4 `strict` | the link between the easy homes goes direct; every link to a strict home is relayed |
+
+Each peer reports its paths at the end (`PATHS ... direct_last=<d>
+relayed_last=<r>`: the last moment every other member was linked).
+
+Found while building it: a NAT router that answers unasked packets itself
+keeps a connection entry for each, and then gives the device's own packets
+to that sender another port, which defeats hole punching. Real home routers
+drop such packets, and so do these. Hole punching also needs the relay's
+QUIC address discovery: through an HTTP-only relay every link stayed relayed.
+
+Not tested here: real home routers, carrier-grade NAT, mobile networks,
+IPv6, the public relays.
 

@@ -1,11 +1,12 @@
 //! `turnnet-peer`: one TurnNet device for the Docker harness (plan P-6).
 //!
 //! Plays the counter fixture game in strict turn order over `turnnet-iroh`
-//! (Local LAN, relays off) and prints one line per milestone on stdout, which
-//! the `docker/` scenario scripts read:
+//! (Local LAN, relays off; or Internet with `--relay`, M17) and prints one
+//! line per milestone on stdout, which the `docker/` scenario scripts read:
 //!
 //! ```text
 //! INVITE <hex>                       host: the invite, also written to --invite-out
+//! INVITE_NOT_READY direct=<b>        host, Internet: no relay in time; exits 1
 //! DISCOVERED name=<n> players=<p>/<m>  discover: the session about to be joined
 //! FOUND name=<n> app=<a> players=<p>/<m> joinable=<b>  scan: a session seen
 //! LAN_ISOLATION seen=<n> timed_out=<m>  endpoints seen on mDNS, no probe answered
@@ -21,9 +22,13 @@
 //! ROUTE_CHANGED generation=<g>       this device's own address changed
 //! PEER_ROUTE_CHANGED generation=<g>  another member's address changed
 //! DONE counter=<v> commit=<i> state_version=<s> hash=<hex>
-//! PATHS direct_max=<n> relayed=<k>   at the end: the most members seen on a
-//!                                    direct LAN path at once, and how many
-//!                                    snapshots showed a relayed path (M15)
+//! PATHS direct_max=<n> relayed=<k> relayed_max=<r> direct_last=<d> relayed_last=<l>
+//!                                    at the end: the most members seen on a
+//!                                    direct path at once, how many snapshots
+//!                                    showed a relayed path (M15), the most
+//!                                    members relayed at once, and the paths
+//!                                    of the last snapshot in which every
+//!                                    other member was linked (M17)
 //! ENDED <reason>                     the session ended; the process exits 0
 //! FAIL <why>                         something went wrong; the process exits 1
 //! ```
@@ -46,6 +51,8 @@
 //!                        a plain Iroh endpoint (not a TurnNet host) on mDNS
 //! common: [--bind ADDR] [--timeout S] [--blob PATH] [--remove-after S] [--move-delay MS]
 //!         [--pad BYTES] [--app NAME] [--name NAME]
+//!         [--relay URL]...  Internet profile with these relays (repeatable, M17)
+//!         [--invite-wait MS] Internet: how long an invite waits for the relay
 //!
 //! `--app` sets the app id (default the counter app); `--name` the host's
 //! display metadata, shown to discovering clients. `discover` joins the
@@ -55,7 +62,7 @@ use std::io::Write;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use turnnet_core::config::{ClientOptions, CreateSessionOptions};
+use turnnet_core::config::{ClientOptions, CreateSessionOptions, PlayProfile};
 use turnnet_core::ids::PeerId;
 use turnnet_core::invite::{InviteOptions, TurnNetInvite};
 use turnnet_core::membership::MemberStatus;
@@ -65,7 +72,8 @@ use turnnet_core::session::{
 };
 use turnnet_core::visibility::TrustedFullReplication;
 use turnnet_iroh::{
-    PathKind, RuntimeConfig, RuntimeDiagnostic, SessionHandle, Snapshot, TurnNetRuntime,
+    InternetConfig, PathKind, Profile, RelayConfig, RuntimeConfig, RuntimeDiagnostic,
+    SessionHandle, Snapshot, TurnNetRuntime,
 };
 use turnnet_sim::{Counter, RecordingGame, Rules};
 
@@ -105,6 +113,37 @@ struct Args {
     any_app: bool,
     service: String,
     alpn: Vec<u8>,
+    /// Internet profile with these relays (empty: Local LAN).
+    relays: Vec<String>,
+    invite_wait_ms: Option<u64>,
+    /// Extra relay root certificates (DER files).
+    relay_certs: Vec<String>,
+}
+
+impl Args {
+    fn play_profile(&self) -> PlayProfile {
+        if self.relays.is_empty() {
+            PlayProfile::LocalLan
+        } else {
+            PlayProfile::Internet
+        }
+    }
+
+    fn profile(&self) -> Profile {
+        if self.relays.is_empty() {
+            return Profile::LocalLan;
+        }
+        let mut c = InternetConfig::new(RelayConfig::Custom(self.relays.clone()));
+        if let Some(ms) = self.invite_wait_ms {
+            c.invite_ready_timeout_ms = ms;
+        }
+        c.relay_root_certs = self
+            .relay_certs
+            .iter()
+            .filter_map(|p| std::fs::read(p).ok())
+            .collect();
+        Profile::Internet(c)
+    }
 }
 
 fn parse() -> Result<Args, String> {
@@ -140,6 +179,9 @@ fn parse() -> Result<Args, String> {
         any_app: false,
         service: String::new(),
         alpn: Vec::new(),
+        relays: Vec::new(),
+        invite_wait_ms: None,
+        relay_certs: Vec::new(),
     };
     while let Some(flag) = it.next() {
         let v = it.next().ok_or(format!("{flag} needs a value"))?;
@@ -164,6 +206,9 @@ fn parse() -> Result<Args, String> {
             "--pick" => a.pick = Some(v.into_bytes()),
             "--service" => a.service = v,
             "--alpn" => a.alpn = v.into_bytes(),
+            "--relay" => a.relays.push(v),
+            "--relay-cert" => a.relay_certs.push(v),
+            "--invite-wait" => a.invite_wait_ms = Some(v.parse().map_err(|_| "bad --invite-wait")?),
             "--move-delay" => {
                 a.move_delay = Duration::from_millis(v.parse().map_err(|_| "bad --move-delay")?)
             }
@@ -296,9 +341,9 @@ async fn run(a: &Args) -> Result<String, String> {
         session.max_frame_bytes = 16 * 1024 * 1024 + 64 * 1024;
     }
     let rt = TurnNetRuntime::start(RuntimeConfig {
+        profile: a.profile(),
         bind: a.bind,
         session,
-        ..Default::default()
     })
     .await
     .map_err(|e| e.to_string())?;
@@ -311,6 +356,7 @@ async fn run(a: &Args) -> Result<String, String> {
     let policy = Box::new(TrustedFullReplication);
     let client = ClientOptions {
         app_id: a.app.clone(),
+        play_profile: a.play_profile(),
         ..Default::default()
     };
     let mut h = match a.role {
@@ -320,6 +366,7 @@ async fn run(a: &Args) -> Result<String, String> {
                 initial_game_state: b"init".to_vec(),
                 app_id: a.app.clone(),
                 display_metadata: a.name.clone(),
+                play_profile: a.play_profile(),
                 ..Default::default()
             };
             let mut h = rt
@@ -328,16 +375,16 @@ async fn run(a: &Args) -> Result<String, String> {
                 .map_err(|e| e.to_string())?;
             h.command(Command::CreateInvite(InviteOptions::default()))
                 .map_err(|e| e.to_string())?;
-            let invite = next(&mut h, |e| match e {
-                SessionEvent::InviteCreated(i) => Some(i.clone()),
-                _ => None,
-            })
-            .await?;
+            let invite = invite_or_not_ready(&mut h).await?;
             let text = hex(&invite.encode());
             if let Some(path) = &a.invite_out {
                 write_atomic(path, text.as_bytes())?;
             }
             say(&format!("INVITE {text}"));
+            if debug() {
+                let r = turnnet_iroh::IrohRoute::from_descriptor(&invite.host_route);
+                say(&format!("DEBUG invite route {r:?}"));
+            }
             h
         }
         Role::Join => {
@@ -465,16 +512,31 @@ async fn play(h: &mut SessionHandle, a: &Args) -> Result<String, String> {
     // Path kinds seen over the game (M15: Local LAN never relays).
     let mut direct_max = 0usize;
     let mut relayed = 0u64;
+    // M17: the most members relayed at once, and the paths of the last
+    // snapshot in which every other member was linked.
+    let mut relayed_max = 0usize;
+    let (mut direct_last, mut relayed_last) = (0usize, 0usize);
     loop {
         let s = h.snapshot();
         let direct = s
             .paths
             .iter()
-            .filter(|p| p.path == PathKind::LocalDirect)
+            .filter(|p| p.path == PathKind::Direct)
             .count();
         direct_max = direct_max.max(direct);
-        if s.paths.iter().any(|p| p.path == PathKind::Relayed) {
+        let relayed_now = s
+            .paths
+            .iter()
+            .filter(|p| p.path == PathKind::Relayed)
+            .count();
+        if relayed_now > 0 {
             relayed += 1;
+        }
+        relayed_max = relayed_max.max(relayed_now);
+        // Only while every other member is linked: links close one by one
+        // when the session ends.
+        if !s.paths.is_empty() && s.paths.len() >= others(&s).len() {
+            (direct_last, relayed_last) = (direct, relayed_now);
         }
         if !ready && mesh_ready(&s, players) {
             ready = true;
@@ -595,7 +657,10 @@ async fn play(h: &mut SessionHandle, a: &Args) -> Result<String, String> {
                 if !i_am_host(&h.snapshot()) {
                     report(&h.snapshot());
                 }
-                say(&format!("PATHS direct_max={direct_max} relayed={relayed}"));
+                say(&format!(
+                    "PATHS direct_max={direct_max} relayed={relayed} relayed_max={relayed_max} \
+                     direct_last={direct_last} relayed_last={relayed_last}"
+                ));
                 return Ok(format!("{reason:?}"));
             }
             Some(_) => {}
@@ -700,6 +765,27 @@ fn report(s: &Snapshot) {
         i.state_version.get(),
         hex(i.commit_hash.as_bytes())
     ));
+}
+
+/// The host's invite; in the Internet profile it may instead end with
+/// `InviteNotReady` (no relay in time).
+async fn invite_or_not_ready(h: &mut SessionHandle) -> Result<TurnNetInvite, String> {
+    loop {
+        while let Some(d) = h.try_next_diagnostic() {
+            if debug() {
+                say(&format!("DIAG {d:?}"));
+            }
+            if let RuntimeDiagnostic::InviteNotReady { has_direct_addrs } = d {
+                say(&format!("INVITE_NOT_READY direct={has_direct_addrs}"));
+                return Err("invite not ready".into());
+            }
+        }
+        match tokio::time::timeout(Duration::from_millis(100), h.next_event()).await {
+            Ok(Some(SessionEvent::InviteCreated(i))) => return Ok(i),
+            Ok(Some(_)) | Err(_) => {}
+            Ok(None) => return Err("session stopped".into()),
+        }
+    }
 }
 
 async fn next<T>(

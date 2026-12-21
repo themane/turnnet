@@ -520,6 +520,12 @@ impl SessionCore {
         self.state
     }
 
+    /// The play profile this device runs the session under (from its
+    /// create, client or restore options).
+    pub fn play_profile(&self) -> crate::config::PlayProfile {
+        self.client.play_profile
+    }
+
     /// Whether this device is the host and may commit now: not fenced, not
     /// handing over.
     pub(super) fn may_commit(&self) -> bool {

@@ -465,4 +465,4 @@ Phase 3 (Spec §64 steps 23–26) is complete: M14 discovery, M15 offline LAN ac
 
 **Not tested in Phase 3:** phones, real Wi-Fi routers and client-isolating access points, IPv6-only networks, Android/iOS lifecycle, resource use at 8 peers on devices. **Open:** the one unreproduced stall above.
 
-**Next:** write the Android plan (Phase 5 for Android and `LOCAL_LAN`, ROAD-001/ROAD-002). Before its first device release, ask about the wire and hash freeze (§2, "Still open").
+**Next (amended 2026-12-21, ROAD-004):** Phase 4, Internet, before Android; see `Phase4_Implementation_Plan.md`. Before the first release that mixes builds, ask about the wire and hash freeze (§2, "Still open").

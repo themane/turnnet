@@ -44,11 +44,21 @@ pub enum RuntimeDiagnostic {
         to: PathKind,
     },
     /// mDNS could not start on this device (no multicast-capable interface,
-    /// or the system refused the socket). `advertising`: it was for
+    /// or the system refused the socket), or the runtime serves the Internet
+    /// profile, which has no LAN discovery. `advertising`: it was for
     /// publishing a hosted session, else for discovering. The session goes
     /// on; joining by invite still works (LAN-005, LAN-006).
     MdnsUnavailable {
         advertising: bool,
+    },
+    /// Internet profile: `CreateInvite` waited
+    /// `InternetConfig::invite_ready_timeout_ms` and this device still had no
+    /// home relay, so no invite was made (IROH-011, plan P-2). An invite
+    /// without a relay would usually fail across NATs. `has_direct_addrs`:
+    /// the device does have network addresses (the relays are unreachable,
+    /// often a firewall), else it has no network at all. Try again later.
+    InviteNotReady {
+        has_direct_addrs: bool,
     },
     /// TurnNet endpoints were seen on mDNS, but for
     /// [`crate::discovery::ISOLATION_WINDOW`] every probe to them got no
@@ -85,9 +95,10 @@ pub enum LinkLoss {
 /// from session state.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PathKind {
-    /// A direct IP path on the local network.
-    LocalDirect,
-    /// Through a relay (Internet profile, Phase 4; never in Local LAN).
+    /// A direct IP path: on the local network, or across the Internet after
+    /// hole punching.
+    Direct,
+    /// Through a relay (Internet profile only; never in Local LAN).
     Relayed,
     /// The connection has no usable path right now (it may come back).
     NoPath,

@@ -23,6 +23,8 @@ rand_core = { workspace = true, features = ["os_rng"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread"] }
+# In-process relay servers (plain HTTP) for the Internet tests (Decisions TEST-012).
+iroh-relay = { version = "1.7", default-features = false, features = ["server"] }
 turnnet-sim = { path = "../sim" }
 
 [lints]

@@ -29,7 +29,7 @@ async fn paths_are_local_direct_with_rtt() {
                 s.paths.len() == n as usize - 1
                     && s.paths
                         .iter()
-                        .all(|x| x.path == PathKind::LocalDirect && x.rtt_ms.is_some())
+                        .all(|x| x.path == PathKind::Direct && x.rtt_ms.is_some())
             })
             .await;
             let s = p.h.snapshot();
