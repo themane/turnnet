@@ -404,7 +404,7 @@ Built on branch `m19-internet-acceptance` (its first tests merged with M18 in #1
 **Findings**
 
 - **Iroh ignores unique local IPv6 addresses** (`fc00::/7`) when a device has any other address (`netwatch` 0.20). The first IPv6 homes used `fd00::` and never went direct. Real ISP IPv6 is global unicast, so the harness now uses the documentation range `2001:db8::/32`. This is about the test network, not TurnNet. A real LAN that has only ULA IPv6 still works over IPv4.
-- **Idle data use of the full mesh at 8 players** (below) is about 10–15 MB per player per hour. About a quarter of it is Iroh's own upkeep with the relay (relay keep-alive and QUIC address discovery) even when every link is direct. It is reported here, not judged: whether it is too costly is the owner's call (Spec §61).
+- **Idle data use of the full mesh at 8 players** (below) is about 10–15 MB per player per hour. About a quarter of it is Iroh's own upkeep with the relay (relay keep-alive and QUIC address discovery) even when every link is direct. It is reported here, not judged: whether it is too costly is the owner's call (Spec §61). NET-014 later cut it to about 6–7 MB (below).
 - **Two harness bugs** were found on the first runs and fixed: a `/proc` scan that ended `measure.sh` under `pipefail`, and a check that expected `iptables` to print `udp` where this one prints `17`.
 
 **Tested**
@@ -426,12 +426,71 @@ Built on branch `m19-internet-acceptance` (its first tests merged with M18 in #1
   | all `strict` (every link relayed) | 225–235 KB/min | 0 | 19–21 KB/min | 245–254 KB/min | 2.01 MB/min |
 
   - **Each peer process:** 0.18–0.25 % CPU (of one core), 19–20 MiB resident, 17 threads, 4 sockets.
-  - **Migration convergence:** host killed at 8 players (alternating homes), every survivor followed the new host after 22.4 s. That is the Internet election timeout (20 s, NET-013) plus the election.
+  - **Migration convergence:** host killed at 8 players (alternating homes), every survivor followed the new host after 22.4 s. That is the Internet election timeout (20 s, NET-013) plus the election. With NET-014's 23 s it is 28.5 s.
   - **Reconnect:** a member restored from its blob was `RECONNECTED` 85 ms after its process started.
   - **Large states, relay only:** 1 MiB states at 8 players, 16 moves in 10 s; 16 MiB states at 2, 4 moves in 7 s. One head each, no host change.
 - **Checks:** as M18 (fmt, clippy, 381 tests, 378 with `unredacted-debug`, 112 offline). This milestone adds two test files and harness scripts only.
 
 **Not measured here:** battery (needs phones), mobile networks and real routers, more than one relay region.
+
+---
+
+## NET-014 as built (2026-12-21)
+
+Built on branch `net-014-internet-heartbeat`, after M19, to cut the idle data use M19 measured. No wire change. One small public API addition: `SessionConfig::redial_interval_ms`. Owner decisions: the 5 s Internet heartbeat, then, after the first Docker run, the raised timers and the separate redial interval (NET-014).
+
+**What changed**
+
+- **Internet heartbeat 5 s** (`INTERNET_HEARTBEAT_INTERVAL_MS`; LAN stays 2 s). Iroh 1.7 already sends a QUIC ping on any path idle for 5 s, so slower TurnNet heartbeats would save nothing more.
+- **Internet timers 21 s to suspect a peer and 23 s to elect** (were 18 s / 20 s under NET-013). They cover Iroh's 15 s on a silent direct path, plus up to one 5 s heartbeat since the last message, plus a 3 s margin.
+- **`SessionConfig::redial_interval_ms`**, default 2 s on both profiles. Lost-link redials (one to four intervals, REC-009) and the older member's late redial (after five intervals, 10 s, REC-013) use it instead of the heartbeat interval. The election's view-collection window, join retries and re-announces still follow the heartbeat interval.
+
+**Deviation from the first plan, and why.** The plan was the 5 s heartbeat alone. Its first Docker run passed every check, but it found two thin margins, which went to the owner:
+- a silent path at the host (`hostudp`) paused play for up to 19.7 s, against the 20 s election timer (was 15.1–16.7 s), and `pathswitch` for up to 19.3 s;
+- `rehome` took 54–60 s (60.27 s at 4 players) against the harness's 60 s remove-after (was 39.6–41.1 s), because redials were spaced in 5 s heartbeat steps; `relaygone` took 47–53 s (was 30–43 s).
+
+The owner chose to raise the timers and give redials their own interval (NET-014), over raising the timers only, a 4 s heartbeat, or going back to 2 s.
+
+**Tested**
+
+- **Simulator, `sim/tests/internet_timers.rs`** (each test over 4 seeds):
+  - idle Internet peers send each other 11–13 heartbeats a minute, at every count 2–8; LAN peers still 29–31;
+  - 5 s heartbeats survive 5 % loss, 2 % duplicates, 5 % reordering and 0–80 ms latency, with 10 moves, at 2, 4 and 8: no member is suspected, no host change, no conflict;
+  - a silently dead host is replaced between 18 s and 38 s after it died, at every count 3–8;
+  - a 15.5 s silent split that starts just before a heartbeat is due suspects nobody and changes no host, at 2, 4 and 8. This test fails with the old 18 s / 20 s.
+  - the late redial still comes after about 10 s (five 2 s redial intervals) at 2, 4 and 8. This test fails if redials follow the 5 s heartbeat.
+- **In process, `iroh/tests/internet_faults.rs`:** host death over relayed links on the real Internet timers at 3, 4 and 8. Every survivor follows one new host 18–40 s after the death (about 24 s measured).
+- **Unit tests:** the Internet timers outlast Iroh's 15 s plus one heartbeat with a 3 s margin; the heartbeat is not slower than Iroh's own 5 s ping; every other field equals the defaults; `RuntimeConfig::for_profile` carries the values.
+- **Docker, rerun with the final values (all passed):** `internet.sh` 23 checks, `faults` 39, soak 24 rounds from seed 4000, `ipv6.sh` 15, `measure.sh` 8. Longest pause in each fault scenario, at any player count:
+
+  | Scenario | Longest pause | Host change |
+  |---|---|---|
+  | `pathswitch` | 13.5–19.2 s | none |
+  | `hostudp` | 15.0–19.7 s | none |
+  | `newip` | 13.5–15.4 s | none |
+  | `move` | under 0.8 s | none |
+  | `moveall` | under 1 s at 2 and 4; 15.4 s at 8 | none |
+  | `rehome` | 39.0–41.7 s | none |
+  | `relaygone` | 33–55 s | at 4 and 8, as expected |
+  | `relaydown` (5 s) | 6.7–9.4 s | none |
+  | `cut` (3 s) | under 4.1 s | — |
+  | `hostblip` (4 s) | 6.7 s | none |
+  | `hostkill`, `restart`, `isolate` (35 s) | — | as designed |
+
+  The worst pause, 19.7 s, now leaves 3.3 s before the 23 s election. Soak: the same 24 rounds and faults as M18; the only host change was the round with the host kill.
+- **Idle data at 8 players, 60 s, per peer (`measure.sh`):**
+
+  | Homes | Relay TCP | Direct UDP | Relay UDP (address discovery) | Total per peer | All 8 peers | Before (M19) |
+  |---|---|---|---|---|---|---|
+  | all `easy` (every link direct) | 31–34 KB/min | 50 KB/min | 11–19 KB/min | 92–101 KB/min | 768 KB/min | 157–166 KB/min per peer |
+  | all `strict` (every link relayed) | 95–98 KB/min | 0 | 19 KB/min | 114–117 KB/min | 921 KB/min | 245–254 KB/min per peer |
+
+  That is about 6–7 MB per player per hour, down from 10–15 MB. CPU 0.15–0.18 %, 19–20 MiB, 17 threads, 4 sockets, as before.
+  - **Migration convergence:** host killed at 8 players, every survivor followed the new host after 28.5 s (was 22.4 s). This is the cost of the slower timers.
+  - **Reconnect:** 90 ms. **Large states, relay only:** 1 MiB at 8 players, 16 moves in 10 s; 16 MiB at 2, 4 moves in 6 s.
+- **Checks:** `cargo fmt --all --check` and clippy pass; `cargo test --workspace` 392 passed; with `unredacted-debug` 389 passed; `iroh/offline-test.sh` 117 passed.
+
+**Not tested for NET-014:** the Docker LAN suites (the LAN profile's values did not change: its redial interval is 2 s, the same as its heartbeat); phones, battery, mobile networks and real routers.
 
 ---
 
@@ -453,7 +512,7 @@ Spec §65 "Internet", item by item:
 
 Spec §69 items Phase 4 covers: "Internet invite is one-way and has TurnNet admission capability" ✅ (M16, INV-001 to INV-005); "No WebRTC/ICE/STUN/TURN dependency remains" ✅ (M19); "Internet direct + relay paths are tested" ✅ (M17–M19); "Iroh route changes do not mutate membership/authority" ✅ (M18). "8-peer Iroh full mesh is device-tested" stays open for phones.
 
-**Owner decisions in Phase 4:** ROAD-004, NET-009 to NET-013, TEST-012 to TEST-014, PLAN-P4-001 and REC-013 (amends REC-009).
+**Owner decisions in Phase 4:** ROAD-004, NET-009 to NET-013, TEST-012 to TEST-014, PLAN-P4-001, REC-013 (amends REC-009) and NET-014 (amends NET-013, REC-009, REC-013).
 
 **Not tested in Phase 4, and why:**
 - real home routers, carrier-grade NAT and mobile networks: Docker has only Linux NAT; phones come in the Android plan;
@@ -464,7 +523,7 @@ Spec §69 items Phase 4 covers: "Internet invite is one-way and has TurnNet admi
 **Still open:**
 - Q-5, the wire and hash freeze, before the first release to other people;
 - the M15 seed-1006 stall: seen once, not seen in any later soak;
-- whether the mesh's idle data use (above) is acceptable.
+- whether the mesh's idle data use is acceptable: NET-014 cut it to about 6–7 MB per player per hour at 8 players (from 10–15 MB).
 
 **Closing Phase 4 is the owner's call.** The plan's next step after it is the Android plan (ROAD-004).
 

@@ -764,6 +764,7 @@ Initial V2 defaults retain V1 values until measurements justify changes:
 
 ```text
 heartbeat_interval:       2s
+redial_interval:          2s
 peer_suspect_after:       6s
 host_election_after:      8s without host liveness
 reconnect_grace_period:   60s
@@ -772,7 +773,7 @@ join_timeout:             20s
 max_join_retries:         3
 ```
 
-Internet profile (NET-013): `peer_suspect_after` 18s and `host_election_after` 20s, because Iroh may keep a silent direct path for up to 15 s; the rest as above. `SessionConfig::for_profile` / `RuntimeConfig::for_profile` give them.
+Internet profile (NET-013, NET-014): `heartbeat_interval` 5s, `peer_suspect_after` 21s and `host_election_after` 23s, because Iroh may keep a silent direct path for up to 15 s (plus up to one heartbeat since the last message) and pings idle paths every 5 s itself; `redial_interval` stays 2s; the rest as above. Election view collection and join retries count in heartbeat intervals and follow the 5 s. `SessionConfig::for_profile` / `RuntimeConfig::for_profile` give them.
 
 All are configurable policy values, not wire constants.
 
@@ -1222,4 +1223,6 @@ References:
 **M18 is done (2026-12-21): Internet recovery.** Docker fault scenarios at 2, 4, 8 (UDP blocked, new public IP, moving homes, every peer at once, two relays, relay outages, host kill, restart, cuts) and a 24-round Internet soak all pass. Two owner decisions from the findings: NET-013 (Internet timers: suspect after 18 s, elect after 20 s, because Iroh keeps a silent direct path for up to 15 s; `SessionConfig::for_profile`, `RuntimeConfig::for_profile`) and REC-013 (amends REC-009: the older member of a pair also redials a lost link after five heartbeat intervals).
 
 **M19 is done (2026-12-21): Internet acceptance.** No WebRTC/ICE/STUN/TURN crate (`iroh/tests/dependencies.rs`); one run through n0's public relays (opt-in, `TN_PUBLIC_RELAY=1`); IPv6 homes go direct (`docker/ipv6.sh`; Iroh ignores ULA IPv6, so tests use global-style addresses); 8-player measurements (`docker/measure.sh`): 28 connections, about 160 KB/min per peer idle with direct links and 250 KB/min relayed, about 20 MiB and 0.2 % CPU per process, host handover 22 s, reconnect under 0.1 s. Every Spec §65 Internet item that needs no phone passes (Phase 4 plan, "Phase 4 summary"). Closing Phase 4 is the owner's call; next is the Android plan (ROAD-004).
+
+**NET-014 (2026-12-21): Internet heartbeat 5 s.** Owner decision to cut idle data: Internet `heartbeat_interval` 5 s (Iroh pings idle paths every 5 s itself), `peer_suspect_after` 21 s and `host_election_after` 23 s (amends NET-013's 18 s / 20 s after Docker paused play for up to 19.7 s), and a new public `SessionConfig::redial_interval_ms` (2 s on both profiles) that paces REC-009 redials and REC-013's late redial (five redial intervals). Measured at 8 players: about 98 KB/min per peer idle direct and 115 KB/min relayed (was 160 / 250), host handover 28.5 s (was 22.4 s); every Docker Internet suite passes. Tests: `sim/tests/internet_timers.rs`, `host_death_on_internet_timers_*` in `iroh/tests/internet_faults.rs`. No wire change.
 

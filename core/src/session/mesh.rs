@@ -77,10 +77,11 @@ impl SessionCore {
     }
 
     /// How long the older member of a pair waits after their link was lost
-    /// before it dials too: five heartbeat intervals (10 s by default), so
-    /// the newer member's own redial normally comes first.
+    /// before it dials too: five redial intervals (10 s by default, on both
+    /// profiles, NET-014), so the newer member's own redial normally comes
+    /// first.
     pub(super) fn late_redial_ms(&self) -> u64 {
-        self.env.config.heartbeat_interval_ms.saturating_mul(5)
+        self.env.config.redial_interval_ms.saturating_mul(5)
     }
 
     /// The older member of the pair: dial `peer` once the late redial is due.
@@ -186,14 +187,14 @@ impl SessionCore {
     }
 
     /// A dial to `peer` ended without a link: try again later, slower each
-    /// time (one to four heartbeat intervals), for as long as it is a member.
+    /// time (one to four redial intervals), for as long as it is a member.
     pub(super) fn mesh_attempt_failed(&mut self, _cx: &mut Cx<'_>, peer: PeerId) {
         if self.dial_purpose(peer).is_none() {
             self.mesh_retry.remove(&peer);
             self.schedule_late_redial(peer);
             return;
         }
-        let every = self.env.config.heartbeat_interval_ms;
+        let every = self.env.config.redial_interval_ms;
         let retry = self.mesh_retry.entry(peer).or_default();
         retry.attempts = retry.attempts.saturating_add(1);
         let wait = every.saturating_mul(u64::from(retry.attempts.min(4)));

@@ -332,6 +332,7 @@ fn config() -> RuntimeConfig {
         bind: Some("127.0.0.1:0".parse().unwrap()),
         session: SessionConfig {
             heartbeat_interval_ms: 300,
+            redial_interval_ms: 300,
             peer_suspect_after_ms: 1_000,
             host_election_after_ms: 1_500,
             election_round_timeout_ms: 1_000,

@@ -7,8 +7,9 @@
 //! has relayed links and most have direct ones too. NATs, moving homes and
 //! the relay container are tested in Docker (`docker/internet.sh`).
 //!
-//! Timers are shortened as in `faults.rs`, except for the relay outage,
-//! which uses the default timers of a real game.
+//! Timers are shortened as in `faults.rs`, except for the relay outage and
+//! the host deaths on Internet timers (NET-014), which use the default timers
+//! of a real game.
 
 mod common;
 
@@ -163,24 +164,44 @@ fn host_of(h: &SessionHandle) -> Option<PeerId> {
 /// survivors elect one host over their own mixed links, remove the dead one
 /// and play on with nothing lost.
 async fn host_death_over_relays(n: u32) {
+    host_death_over_relays_with(n, fast, WAIT).await;
+}
+
+/// As [`host_death_over_relays`], with `cfg` and `host_wait` for the new
+/// host. Returns the time from the host's death until every survivor had
+/// the new host.
+async fn host_death_over_relays_with(
+    n: u32,
+    cfg: impl Fn(&str, &str) -> RuntimeConfig,
+    host_wait: Duration,
+) -> Duration {
     let relay = relay_server(0).await;
     let url = url_of(&relay);
-    let mut peers = mixed_session(&url, n, fast).await;
+    let mut peers = mixed_session(&url, n, cfg).await;
     relayed_between(&peers, 0, 1).await;
     take_turns_from(&mut peers, 0, u64::from(n)).await;
     let old = peers.remove(0);
     let old_id = id_of(&old);
     old.h.abort().await; // process death: no goodbye
     old.rt.shutdown().await;
+    let died = Instant::now();
 
     for p in &mut peers {
-        expect_event(&mut p.h, "HostChanged", |e| match e {
-            SessionEvent::HostChanged { host, .. } if *host != old_id => Some(()),
-            SessionEvent::AuthorityConflict(c) => panic!("authority conflict: {c:?}"),
-            _ => None,
-        })
-        .await;
+        let changed = async {
+            loop {
+                match p.h.next_event().await {
+                    Some(SessionEvent::HostChanged { host, .. }) if host != old_id => break,
+                    Some(SessionEvent::AuthorityConflict(c)) => panic!("authority conflict: {c:?}"),
+                    Some(_) => {}
+                    None => panic!("session stopped before HostChanged"),
+                }
+            }
+        };
+        tokio::time::timeout(host_wait, changed)
+            .await
+            .expect("timed out waiting for HostChanged");
     }
+    let took = died.elapsed();
     let new_host = host_of(&peers[0].h).unwrap();
     for p in &mut peers {
         wait_until(&mut p.h, "same new host", |s| s.host == Some(new_host)).await;
@@ -206,6 +227,42 @@ async fn host_death_over_relays(n: u32) {
     take_turns_from(&mut peers, before, 2 * u64::from(left)).await;
     shutdown(peers).await;
     relay.shutdown().await.unwrap();
+    took
+}
+
+/// NET-014: the same with the Internet profile's default timers (heartbeat
+/// 5 s, elect after 23 s), as in a real game. The new host takes over once
+/// 23 s have passed without the old one plus the election's one-heartbeat
+/// collection window: 18–40 s after the death, never sooner.
+async fn host_death_on_internet_timers(n: u32) {
+    let took = host_death_over_relays_with(
+        n,
+        |u, b| inet_cfg(u, b, SessionConfig::for_profile(PlayProfile::Internet)),
+        Duration::from_secs(60),
+    )
+    .await;
+    eprintln!(
+        "{n} players, Internet timers: new host after {} ms",
+        took.as_millis()
+    );
+    assert!(
+        took >= Duration::from_secs(18),
+        "elected after only {took:?}"
+    );
+    assert!(took <= Duration::from_secs(40), "elected after {took:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_death_on_internet_timers_3() {
+    host_death_on_internet_timers(3).await;
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn host_death_on_internet_timers_4() {
+    host_death_on_internet_timers(4).await;
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn host_death_on_internet_timers_8() {
+    host_death_on_internet_timers(8).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
