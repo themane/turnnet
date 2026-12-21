@@ -60,6 +60,9 @@ impl SessionCore {
         s.chain = chain;
         s.roster = roster;
         s.head_rep = rep;
+        if self.session.as_ref().map(|s| s.chain.head_index()) > Some(kept) {
+            self.election_overtaken();
+        }
 
         let now = self.now;
         for (peer, join_order) in joined {

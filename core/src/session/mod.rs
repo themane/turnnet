@@ -17,6 +17,7 @@ mod links;
 mod mesh;
 mod reconnect;
 mod recovery;
+mod resume;
 mod sync;
 mod transfer;
 mod types;
@@ -31,6 +32,7 @@ pub use self::events::{
     SessionEndReason, SessionEvent,
 };
 pub use self::recovery::RestoreError;
+pub use self::resume::{RESUME_BLOB_VERSION, ResumeError, ResumeSeat, ResumedGame};
 pub use self::transfer::{MAX_EARLY as MAX_EARLY_STREAMS, TransferId};
 pub use self::types::{
     CloseReason, ConnectId, ConnectPurpose, ConnectRequest, Lifecycle, LinkDownReason, LinkId,

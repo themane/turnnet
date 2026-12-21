@@ -215,7 +215,7 @@ Not tested in Phases 2–3: phones, real Wi-Fi routers, multicast-blocking route
 | M12 ✅ | State transfer streams (P-4): core and sim first, then Iroh streams | sim suite of §6 at 2, 4, 8 over seeds; in-process 1 MiB and 16 MiB; Docker large state under a bandwidth limit with no false host suspicion |
 | M13 ✅ | Diagnostics and path events (step 22): path type, connection-loss reasons, redaction; Phase 2 docs sync and "as built" | diagnostics tests incl. redaction; full Docker suite; **Phase 2 done** |
 | M14 ✅ | mDNS address lookup (P-5), session probe over Iroh, `discover()`/`join_discovered()` | Docker discovery and join at 2, 4, 8; two hosts on one LAN both found; non-TurnNet endpoints ignored; probe timeouts reported as LAN diagnostics (LAN-005) |
-| M15 | Offline LAN acceptance (steps 25–26): `--internal` network, relay disabled, discovery + play + migration + reconnect; Docker fault soak; docs sync and "as built" | Spec §65 "Local LAN" items that do not need phones; **Phase 3 done**; then write the Android plan |
+| M15 ✅ | Offline LAN acceptance (steps 25–26): `--internal` network, relay disabled, discovery + play + migration + reconnect; Docker fault soak; docs sync and "as built" | Spec §65 "Local LAN" items that do not need phones; **Phase 3 done**; then write the Android plan |
 
 Work on one branch per milestone; commit only when asked (CLAUDE.md §5).
 
@@ -397,3 +397,72 @@ Built on branch `m14-discovery` (2026-12-20). The owner's answers M14-A to M14-D
   - one Docker run of `docker/play.sh`, all of `docker/faults.sh` (with the new multicast route in the harness) and all of `docker/discover.sh`, back to back: 89 checks, all passed, none failed. Each discovery scenario had also passed on its own before that.
 - **Not tested:** real Wi-Fi routers and access points that isolate clients (imitated by dropping one UDP port), IPv6-only networks, phones. `MdnsUnavailable` is covered only by code review: no test machine refused the mDNS socket.
 - **Not done in M14, as planned:** the offline LAN acceptance run and the fault soak (M15).
+
+### M15 as built: deviations from this plan
+
+Built on branch `m15-lan-acceptance` (2026-12-21). M15 adds tests and the harness they need, one core fix the soak found (HM-019, below), and, after two owner decisions on what the soak showed, the resume blob (LAN-009, RES-001, below). No wire change. The only API additions are `export_resume_blob` (core and runtime handle) and `ResumedGame`.
+
+- **What exists:**
+  - `docker/offline.sh`, the offline Local LAN acceptance (Spec §64 steps 25–26). The LAN has a gateway with no uplink, like a Wi-Fi router with its Internet unplugged. Relays are disabled, as in every Local LAN runtime, and DNS points off the LAN. Scenarios:
+    - `control`: a negative control showing that off-LAN traffic is counted for the right sender, so the check can fail.
+    - `accept` at 2–8 players: one session, no invites. Joiners find the host by mDNS. A member is killed and restored from its blob. The host is killed for good, a survivor takes over and removes it, and a fresh device finds the new host by mDNS and joins. At 2 players the host is restored from its blob instead, since one survivor cannot elect (HM-011).
+    - `soak`: seeded random rounds. Each round picks 2–8 players, a join method (mDNS or invite) and up to three faults: delay and loss, a member cut off, the host cut off below or past the election timeout, a member restored from its blob, an address change, or the host killed for good.
+  - Every scenario requires that all peers end with the same head, that every path was direct (none relayed), and that **no peer sent a single packet off the LAN**.
+  - Harness additions in `docker/lib.sh`: `tn_gateway_up` / `tn_gw_route` / `tn_offlan` (a gateway that forwards nothing and counts off-LAN packets per sender with `tc` ingress filters) and `tn_no_dns`.
+  - `turnnet-peer` prints `PATHS direct_max=<n> relayed=<k>` at the end.
+  - Simulator: `SimWorld::kill_silently(node)`, a process death that the other ends only notice through their own liveness checks, as with a QUIC connection to a killed process. `sim/tests/restore_catchup.rs`: a member restored from its blob while it cannot reach the host, for 0–16 s (below and past the 8 s election timeout), with a normal or a silent death, at 3–8 players. It must catch up and move, with no host change and no conflict. The sweep (1 440 cases) is `--ignored`.
+- **Derived (D-18): off-LAN traffic is counted at a gateway, not in the kernel.** The kernel's `OutNoRoutes` counter cannot be used: Iroh's netwatch does a UDP `connect()` to 10.254.254.254 at start to learn its source address. That is a route lookup that sends nothing, but it counts. The gateway counts only packets that are actually sent.
+- **Harness fixes found by the soak (test-side, not TurnNet):**
+  - The gateway also treats the second test network (`10.232.0.0/24`) as part of the LAN. A peer can dial another peer's new address there before its own second interface is up, and that one packet reached the gateway (seed 1005).
+  - The soak's address change now works like `faults.sh move`. Every peer first gains an address on the second network and announces it, and only then does the mover leave the first one. The first version moved the peer before anyone knew its new address (seeds 1010 and 1011). That is the case where every device's address changes at once, which TurnNet cannot recover from (below).
+  - No fault is injected after the host has ended the game: a device restored into an ended session finds nobody and ends `NoSurvivors`, which is right but tests nothing (seed 1023). The address change checks again just before the mover leaves, because its preparation can outlast the game (seed 2041: the mover left as the game ended, missed `End`, and ended `NoSurvivors` with the same final head as everyone).
+  - `TN_LOG_DIR` keeps every peer's full log of a failed soak round.
+- **Found and fixed in the core: a stale election fenced a healthy session (HM-019, accepted by the owner on 2026-12-21).** Soak seed 2018, 6 players. The host was cut off for 8 s, exactly the election timeout. The first candidate proposed term 2 on commit 14 and got one acknowledgement. Then the host came back and kept committing, and the candidate adopted commits 15 to 28. Its election was never called off, because a heartbeat only cancels one with no proposal or acknowledgement yet. At the round deadline the candidate activated term 2 on the stale commit-14 base, and the whole session fenced (`DivergentBranches`). The fix:
+  - A device that adopts new commits from the host it suspects calls the election off at any stage short of activation.
+  - As a backstop, a candidate never activates below its own head.
+
+  `sim/tests/stale_election.rs` scripts it at 4–8 players over 4 seeds. It fails without the fix (fenced, or a needless host change with only the backstop) and passes with it. A second test covers a host that returns and commits nothing new: the candidate may then activate, and the old host follows with no fence. The restored peer 5 in that round reached nobody only because every other peer had fenced, and the test peer exits on a conflict.
+- **Found: every device changing address at once is not recovered.** If all devices get new addresses at the same moment (for example a router restart that hands out new leases), nobody can reach anybody: dials use only the routes the core holds (LAN-008), and every one of them is stale. Every member ends with `NoSurvivors`; the host stays up, reports `PeerReconnectGraceExpired` once for each member and keeps the state. A member's saved recovery blob does not help, because it holds the same dead routes. One device moving at a time works (REC-012, `faults.sh move`, the soak). **Owner decision (2026-12-21, LAN-009):** this is a closed or dropped game. TurnNet does not try to recover it, so members do not publish on mDNS and LAN-008 stays. Tested in `sim/tests/everyone_moves.rs` at 2–8 players over 4 seeds each: every member ends `NoSurvivors`, the host keeps its state and every seat and reports each member once, nothing fences and no host changes; a restore from the blob ends again. Continuing the game in a new session, acknowledged by hand, was asked for at the same time (RES-001); the owner chose "host resume, no wire change", built below.
+- **Built after an owner decision: resuming a dropped game (RES-001, 2026-12-21).** The owner chose host resume with no wire change. The host's app calls `export_resume_blob()` (core and runtime handle), ends the old session, decodes the blob with `ResumedGame::decode` and hosts a new session from `create_options`. Players join the new session by hand, which is the manual acknowledgement. The blob is a local-only protobuf (`ResumeBlobV1`), never sent; no message, API call or hash on the wire changed. Seat matching and moving seat data to the new peer ids stay in the game. Tested:
+  - `sim/tests/resume.rs`, 2–8 players, 4 seeds each: a game dropped by every address changing at once is resumed with the same state, every old seat listed in join order, and play goes on; the first moves after resuming run under 10% loss and 10% duplication and each commits once (2, 4, 8); hidden cards: the blob holds every hand, the new host keeps them, and no joiner receives an old hand (2, 4, 8); a host elected after the first host died can resume (3, 4, 8); refusals: members, idle devices and ended sessions export nothing, and a malformed blob, another version, another policy, a changed state, a bad hash, bad player counts, a bad profile, no seats, a host with no seat, oversized metadata, a duplicate seat and seats out of order are each refused;
+  - `iroh/tests/session.rs` `resume_2`, `resume_4`, `resume_8`: over real Iroh, the host resumes on the same runtime and the players join the new session on theirs and play on;
+  - a core unit test that `ResumedGame`'s debug output hides the state unless `unredacted-debug` is on.
+
+  Not tested: the game-side seat matching (no reference game does it yet), and resuming on phones.
+- **Seen once, not reproduced: a stalled game (soak seed 1006, first run).** Three players. The host was cut off for 6 s, then a member had loss for 5 s, then that member was killed and restored from its blob. The restored member (peer 3) reconnected, but the game stopped until the 400 s timeout. The last line of peer 2 was its move at counter 31. After that, either that move was never committed, or peer 3, whose turn came next, never saw the commit. That run had no debug logs, so they cannot tell which. It did not happen again in:
+  - a rerun of the same seed;
+  - 80 cycles of the same fault sequence (`runs/stress.sh`, kill and restore every few seconds, debug logs on);
+  - 108 later soak rounds (seeds 1000–1023 and 2000–2047 on the build before HM-019, seeds 3000–3035 after it), with debug logs on;
+  - the simulator test above.
+
+  What the logs that exist show: the host never removed anyone, so it kept seeing both members as connected for minutes. The host printed peer 3's new route after the restore, and peer 2 never did, although the host passes route updates on to the other members. That fits peer 2 no longer receiving what the host sent on their link while its own heartbeats still reached the host. That would be in `turnnet-iroh` or below it rather than in the core, but code review found no path that blocks one direction of a link. HM-019 is not known to cover it: no commits flowed once the game stopped. **Open.** The soak keeps debug logs (`TN_PEER_DEBUG=1 TN_LOG_DIR=...`) so the next occurrence can be traced.
+- **Checks run (2026-12-21), on the final code:**
+  - `cargo fmt --check` and clippy with `-D warnings`;
+  - `cargo test --workspace` (332 passed) and with `unredacted-debug` (329; redaction tests are compiled out);
+  - the release soak (all 6 `--ignored` sweeps, including the new `restore_catchup` sweep of 1 440 cases);
+  - `iroh/offline-test.sh` (77 tests, no network);
+  - Docker, back to back on one build:
+    - seeds 1006, 2018 and 2041 again;
+    - a 36-round soak from seed 3000: 2–8 players, 20 mDNS and 19 invite joins over the 39 rounds, with 24 loss faults, 19 member cuts, 18 host cut-offs (9 below and 9 at or past the election timeout), 16 restores from a blob, 15 address changes and 4 host kills;
+    - `offline.sh control accept` at 2–8 (61 checks);
+    - `docker/play.sh` (16 checks), `docker/faults.sh` (19) and `docker/discover.sh` (54).
+
+    All passed, none failed.
+  - Before HM-019, the soak from seed 1000 (24 rounds) and from seed 2000 (48 rounds) also passed, except seed 1023 and seed 2041 (harness, fixed above) and seed 2018 (HM-019).
+- **Not tested:** phones; real Wi-Fi routers and client isolation by a real access point; IPv6 (the containers have none); off-LAN traffic from a peer that moved to the second test network (it has no gateway, so such packets fail to send and are not counted).
+
+### Phase 3 summary
+
+Phase 3 (Spec §64 steps 23–26) is complete: M14 discovery, M15 offline LAN acceptance. Against Spec §65 "Local LAN", tested on the Linux dev machine, in one process and in Docker:
+
+| §65 item | Status |
+|---|---|
+| Iroh QUIC works with outside Internet disconnected | ✅ gateway with no uplink, nothing sent off the LAN; `iroh/offline-test.sh` in a namespace with only loopback |
+| relay is disabled | ✅ every path direct, none relayed |
+| mDNS finds endpoints / session probe finds host | ✅ M14, and every `accept` join |
+| Android/iOS can host/join | ❌ not yet: the Android plan (Phase 5, ROAD-001) |
+| host migration / reconnect works without Internet | ✅ `accept` and the soak |
+
+**Not tested in Phase 3:** phones, real Wi-Fi routers and client-isolating access points, IPv6-only networks, Android/iOS lifecycle, resource use at 8 peers on devices. **Open:** the one unreproduced stall above.
+
+**Next:** write the Android plan (Phase 5 for Android and `LOCAL_LAN`, ROAD-001/ROAD-002). Before its first device release, ask about the wire and hash freeze (§2, "Still open").

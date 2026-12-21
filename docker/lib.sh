@@ -177,8 +177,9 @@ tn_no_dns() { tn_exec "$1" sh -c 'echo "nameserver 192.0.2.1" > /etc/resolv.conf
 # unplugged: container tn-gw at $TN_PREFIX.254, the default route of every
 # peer that calls tn_gw_route. It forwards nothing. It counts, per sender,
 # every IPv4 packet it receives that is addressed off the LAN (not to the
-# subnet, not multicast): relays, DNS, STUN, the Internet. Peer i's count is
-# tn_offlan i; packets from any other source are tn_offlan 0. A route lookup
+# subnet or the second test network, not multicast): relays, DNS, STUN, the
+# Internet. Peer i's count is tn_offlan i; packets from any other source are
+# tn_offlan 0. A route lookup
 # alone (a UDP connect() that sends nothing) is not counted.
 TN_GW_IP=$TN_PREFIX.254
 tn_gateway_up() { # n
@@ -188,6 +189,10 @@ tn_gateway_up() { # n
   docker exec "$gw" tc qdisc add dev eth0 ingress
   docker exec "$gw" tc filter add dev eth0 parent ffff: prio 1 protocol ip u32 match ip dst "$TN_PREFIX.0/24" action pass
   docker exec "$gw" tc filter add dev eth0 parent ffff: prio 2 protocol ip u32 match ip dst 224.0.0.0/4 action pass
+  # The second test network (tn_net2_join) is part of the LAN too: a peer
+  # that has just been told an address there may dial it before its own
+  # second interface is up, and the packet then reaches the gateway.
+  docker exec "$gw" tc filter add dev eth0 parent ffff: prio 3 protocol ip u32 match ip dst "$TN_PREFIX2.0/24" action pass
   for ((i = 1; i <= n; i++)); do
     docker exec "$gw" tc filter add dev eth0 parent ffff: prio $((10 + i)) protocol ip u32 match ip src "$(tn_ip "$i")/32" action pass
   done

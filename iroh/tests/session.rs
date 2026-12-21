@@ -461,3 +461,100 @@ async fn the_snapshot_already_shows_what_an_event_reports() {
     }
     shutdown(peers).await;
 }
+
+/// RES-001 over real Iroh: the host exports a resume blob, ends the session
+/// and hosts a new one from it on the same runtime; the players join the new
+/// session by invite (the manual acknowledgement) and play on from the same
+/// state. A member has no resume blob. (Dropping the game by changing every
+/// address is tested in the simulator, `sim/tests/resume.rs`.)
+async fn resume_on_the_same_runtimes(n: u32) {
+    let mut peers = session(config(), n).await;
+    take_turns(&mut peers, n as usize).await;
+    for p in &peers[1..] {
+        assert_eq!(p.h.export_resume_blob().await.unwrap(), None);
+    }
+    let blob = peers[0]
+        .h
+        .export_resume_blob()
+        .await
+        .unwrap()
+        .expect("host exports");
+    let resumed = turnnet_core::session::ResumedGame::decode(&blob, &*policy()).unwrap();
+    assert_eq!(resumed.seats.len(), n as usize);
+    assert_eq!(resumed.max_players, n);
+
+    peers[0].h.command(Command::End).unwrap();
+    for p in &mut peers {
+        tokio::time::timeout(WAIT, p.h.stopped()).await.unwrap();
+        assert!(!p.rt.has_session());
+    }
+
+    let mut h = peers[0]
+        .rt
+        .create_session(resumed.create_options(Vec::new()), game(), policy())
+        .await
+        .expect("resumed session created");
+    assert_eq!(counter(&h.snapshot()), u64::from(n), "the state came over");
+    h.command(Command::CreateInvite(
+        turnnet_core::invite::InviteOptions::default(),
+    ))
+    .unwrap();
+    let invite = expect_event(&mut h, "InviteCreated", |e| match e {
+        SessionEvent::InviteCreated(i) => Some(i.clone()),
+        _ => None,
+    })
+    .await;
+    peers[0].h = h;
+    for p in &mut peers[1..] {
+        let mut h =
+            p.rt.join_invite(client_opts(), invite.clone(), game(), policy())
+                .await
+                .expect("join started");
+        expect_event(&mut h, "SessionJoined", |e| match e {
+            SessionEvent::SessionJoined { .. } => Some(()),
+            SessionEvent::JoinRejected { reason } => panic!("join rejected: {reason:?}"),
+            _ => None,
+        })
+        .await;
+        p.h = h;
+    }
+    for p in &mut peers {
+        wait_until(&mut p.h, "full mesh", |s| mesh_complete(s, n)).await;
+        assert_eq!(counter(&p.h.snapshot()), u64::from(n));
+    }
+    // take_turns counts from 0, so play one more move per player by hand.
+    for (k, p) in peers.iter_mut().enumerate() {
+        let want = u64::from(n) + k as u64;
+        wait_until(&mut p.h, "previous moves", |s| counter(s) == want).await;
+        p.h.command(Command::SubmitAction {
+            payload: vec![1],
+            action_id: None,
+        })
+        .unwrap();
+        expect_event(&mut p.h, "ActionCommitted", |e| match e {
+            SessionEvent::ActionCommitted { .. } => Some(()),
+            SessionEvent::ActionRejected { reason, .. } => panic!("rejected: {reason:?}"),
+            _ => None,
+        })
+        .await;
+    }
+    for p in &mut peers {
+        wait_until(&mut p.h, "every move", |s| counter(s) == 2 * u64::from(n)).await;
+    }
+    shutdown(peers).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_2() {
+    resume_on_the_same_runtimes(2).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_4() {
+    resume_on_the_same_runtimes(4).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_8() {
+    resume_on_the_same_runtimes(8).await;
+}

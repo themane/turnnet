@@ -48,7 +48,7 @@ joining it, run through `sg docker -c "docker/smoke.sh"`.
 | `tn_kill i` / `tn_restart i` | Process death and restart. The address stays the same; faults are cleared, as in a real restart. |
 | `tn_drop_udp_port i PORT` | *(M14)* Drops peer i's outgoing UDP to `PORT` only (a `tc` filter): 7000 cuts TurnNet's QUIC in the scenarios, 5353 cuts mDNS. |
 | `tn_reach i j`, `tn_rtt_ms i j` | Reachability and average round trip. |
-| `tn_gateway_up N` / `tn_gw_route i` | *(M15)* A gateway container `tn-gw` at `.254` with no uplink (a Wi-Fi router with its Internet unplugged), made peer i's default route. It forwards nothing and counts, per sender, every IPv4 packet addressed off the LAN (not the subnet, not multicast), with `tc` ingress filters. |
+| `tn_gateway_up N` / `tn_gw_route i` | *(M15)* A gateway container `tn-gw` at `.254` with no uplink (a Wi-Fi router with its Internet unplugged), made peer i's default route. It forwards nothing and counts, per sender, every IPv4 packet addressed off the LAN (not the subnet, not the second test network, not multicast), with `tc` ingress filters. |
 | `tn_offlan i` | *(M15)* Packets peer i sent off the LAN so far (`tn_offlan 0`: from any other source). A route lookup alone, a UDP `connect()` that sends nothing, is not counted. |
 | `tn_no_dns i` | *(M15)* Points peer i's DNS at `192.0.2.1` (off the LAN), so any name lookup reaches the gateway and is counted, instead of Docker's resolver answering it. |
 
@@ -133,9 +133,9 @@ none may be relayed.
 |---|---|---|
 | `control` | negative control: a name lookup from one peer, one UDP packet off the LAN from another, a ping inside the LAN | the lookup and the packet are counted for the right sender, the LAN ping is not, and the off-LAN check fails |
 | `accept` (2–8) | one session, no invites: joiners find the host by mDNS; a member is killed and restored from its blob; the host is killed for good, a survivor takes over and removes it, and a fresh device in the dead host's container finds the new host by mDNS and joins. At 2 players the host is restored from its blob instead (one survivor cannot elect) | the gateway has no Internet route; every step happens; all peers end cleanly with the same head; every path was direct; nothing was sent off the LAN |
-| `soak` | `TN_SOAK_ROUNDS` rounds (default 12) from `TN_SOAK_SEED` (default: the time, printed). Each round picks 2–8 players, joining by mDNS or by invite, and three faults: delay and loss on a peer, a member cut off for 2–10 s, the host cut off for 3–12 s (below and past the 8 s election timeout), a member killed and restored from its blob, a member's address change (then no more faults), or, as the last fault with 3 or more players, the host killed for good | every survivor ends cleanly with the same head; every path was direct; nothing was sent off the LAN |
+| `soak` | `TN_SOAK_ROUNDS` rounds (default 12) from `TN_SOAK_SEED` (default: the time, printed). Each round picks 2–8 players, joining by mDNS or by invite, and three faults: delay and loss on a peer, a member cut off for 2–10 s, the host cut off for 3–12 s (below and past the 8 s election timeout), a member killed and restored from its blob, a member's address change (every peer first gains and announces an address on a second network, then the mover leaves the first; no more faults after it), or, as the last fault with 3 or more players, the host killed for good | every survivor ends cleanly with the same head; every path was direct; nothing was sent off the LAN |
 
-Each soak round prints its seed and faults; rerun one with
+No fault is injected once the host has ended the game. Each soak round prints its seed and faults; `TN_LOG_DIR=dir` keeps every peer's full log of a failed round, and `TN_PEER_DEBUG=1` makes those logs show every event. Rerun one with
 `TN_SOAK_SEED=<seed> TN_SOAK_ROUNDS=1 docker/offline.sh soak`. Cuts stay
 below the 20 s removal delay: a longer cut is a real split, which the
 `faults.sh` control shows the agreement check catches.

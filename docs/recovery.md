@@ -73,6 +73,17 @@ A valid blob comes back `Reconnecting` with a fresh transport identity and dials
 - A restored device that reaches nobody ends after the grace period: `ReconnectFailed` while still reconnecting, `NoSurvivors` after an election found nobody.
 - A device the host removed while it was away ends with `Removed` when it reconnects.
 
+## 5.1 A dropped game: the resume blob (RES-001)
+
+A restore needs someone reachable at a known route. When every device changed address at once nobody is (LAN-009): members end `NoSurvivors` and a restore from their blob ends again. The game can still continue in a **new** session:
+
+1. The host's app calls `export_resume_blob()` while it is still hosting. Only the current host can: it alone holds every player's hidden state.
+2. It ends the old session, decodes the blob with `ResumedGame::decode` and creates a new session from `create_options`.
+3. The players join the new session by hand (invite, QR or discovery). That is the manual acknowledgement; TurnNet never resumes by itself.
+4. The game matches each joiner to an old seat from `ResumedGame::seats` (the host's player confirms) and moves that seat's data to the new peer id with ordinary actions.
+
+The new session has a new session id and new peer ids. The resume blob holds hidden information but no reconnect secret; store it like the recovery blob.
+
 ## 6. Backgrounding
 
 Apps report `Lifecycle::Background` and `Foreground`. In the background the device stops being `host_capable` (it is not elected). A backgrounded host keeps its role until the others elect someone else; it follows on return. `SessionInterrupted` is raised if the device has no links left in the background (REL-007, D12).
@@ -86,6 +97,8 @@ All in `sim/tests/`, at 2, 4 and 8 players (several at 3, 5 or 7) over several s
 - `security.rs`: wrong secret, unknown peer, malformed frames on a member link;
 - `restart_chain.rs`: one session through a chain of cut-offs and restarts; 1 000 runs under `--ignored`;
 - `reorder.rs`: restarts with reordered frames;
-- `chaos.rs`: random restarts from saved blobs mixed with other faults.
+- `chaos.rs`: random restarts from saved blobs mixed with other faults;
+- `everyone_moves.rs`: every address changes at once, the game closes (LAN-009);
+- `resume.rs`: a dropped game resumed in a new session, under loss and duplication, with hidden cards, after an election, and bad blobs refused (RES-001). Over real Iroh: `iroh/tests/session.rs` `resume_2/4/8`.
 
 Not tested in Phase 1: real transports, devices, real mobile backgrounding, route changes of a running process.

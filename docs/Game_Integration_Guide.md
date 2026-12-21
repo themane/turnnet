@@ -11,7 +11,7 @@ audience:
 
 How to build a 2–8 player turn-based multiplayer game on TurnNet.
 
-> **Status: preview.** Phase 1 of TurnNet (M1 to M8) is complete: identities, protocol, commit chain, the session core with create, discover, join, member mesh, heartbeats, actions and commits, catch-up sync, leave/remove and invites, hidden-information replication policies, host migration, graceful host transfer, split-brain fencing, reconnect and redial, route rebinding, the recovery blob and lifecycle reports, all tested in the deterministic simulator (including a 1 000-seed randomized fault soak). **Phase 2 (M9 to M13) is complete:** `turnnet-iroh` runs sessions over Iroh QUIC on a local network with no Internet and no relay, and drives the core for you (§5.7). Discovery without an invite (Phase 3), the mobile SDKs (§6), Internet play and same-room transports come later. The session API in this guide follows [Session_API.md](Session_API.md). Names and signatures may change before release. Code marked *planned* will not compile yet.
+> **Status: preview.** Phase 1 of TurnNet (M1 to M8) is complete: identities, protocol, commit chain, the session core with create, discover, join, member mesh, heartbeats, actions and commits, catch-up sync, leave/remove and invites, hidden-information replication policies, host migration, graceful host transfer, split-brain fencing, reconnect and redial, route rebinding, the recovery blob and lifecycle reports, all tested in the deterministic simulator (including a 1 000-seed randomized fault soak). **Phase 2 (M9 to M13) is complete:** `turnnet-iroh` runs sessions over Iroh QUIC on a local network with no Internet and no relay, and drives the core for you (§5.7). **Phase 3 (M14 to M15) is complete:** players on the same Wi-Fi find a game without an invite, and the whole Local LAN profile is tested with no Internet. The mobile SDKs (§6), Internet play and same-room transports come later. The session API in this guide follows [Session_API.md](Session_API.md). Names and signatures may change before release. Code marked *planned* will not compile yet.
 >
 > Sections 1–4 and the checklist (§16) describe how the library works and how to design your game. They don't depend on API details and are safe to follow now.
 
@@ -26,7 +26,8 @@ How to build a 2–8 player turn-based multiplayer game on TurnNet.
 | Reconnect, route rebinding, recovery blob, lifecycle, grace periods | ✅ M7 |
 | In-process simulator for testing games (`turnnet-sim`) | ✅ M4 (frame loss and duplication), M6 (silent split), M7 (restart from blob) |
 | Iroh transport and runtime, `LOCAL_LAN`, join by invite (`turnnet-iroh`) | ✅ Phase 2 (M9–M13) |
-| `LOCAL_LAN` discovery (mDNS + session probe) | Phase 3 |
+| `LOCAL_LAN` discovery (mDNS + session probe), offline LAN acceptance | ✅ Phase 3 (M14–M15) |
+| Resume a dropped game in a new session (`export_resume_blob`, §9.4) | ✅ M15 (RES-001) |
 | Iroh `INTERNET` (relay fallback) | Phase 4 |
 | Android (Kotlin) / iOS (Swift) SDKs | Phase 5 |
 | Same-room (Google Nearby, Wi-Fi Aware) | Phase 6 |
@@ -493,7 +494,7 @@ Rules:
 | `SessionDiscovered` | Add to the "join a game" list. |
 | `PeerJoined` / `PeerLeft` | Update the player list. |
 | `PeerConnectionChanged` | Show or hide a "reconnecting…" badge on that player. |
-| `PeerReconnectGraceExpired` | Ask the host's player whether to remove, skip or wait (§2.3). |
+| `PeerReconnectGraceExpired` | Ask the host's player whether to remove, skip or wait (§2.3). If it comes for every member, nobody can reach the host any more (for example all addresses changed at once): treat the game as dropped (LAN-009), or offer to resume it in a new session (§9.4). |
 | `StateCommitted` | Re-render from the new state (also delivered via `on_state_committed`). |
 | `ActionSubmitted` / `ActionCommitted` | Show and clear a "sending…" indicator for that move. |
 | `ActionRejected` | Undo the optimistic UI and show why (your reason code). `StaleContext` means the state changed; let the player re-decide. |
@@ -505,7 +506,7 @@ Rules:
 | `PeerRouteChanged` | Nothing to show: a player came back from a new network address after a restart. Save a fresh recovery blob. |
 | `SessionInterrupted` | Networking is paused (the app is backgrounded and lost its links). Show "paused". |
 | `AuthorityConflict` | The group split and both halves kept playing. TurnNet stops play rather than silently losing moves. Offer "end game" or "start a new game". |
-| `SessionEnded` | Go to the results or menu screen. `NoSurvivors` / `ReconnectFailed`: this device could not reach anyone for the grace period. You may offer "try again", which restores from the saved blob. |
+| `SessionEnded` | Go to the results or menu screen. `NoSurvivors` / `ReconnectFailed`: this device could not reach anyone for the grace period. You may offer "try again", which restores from the saved blob. If every device changed network address at once (a router restart, for example), "try again" cannot work: treat the game as dropped (LAN-009); the host can offer to resume it (§9.4). |
 | `NetworkPathChanged` / `DiagnosticEvent` | Developer diagnostics only; no user action. |
 
 ---
@@ -553,6 +554,29 @@ if let Some(blob) = secure_storage.get("turnnet.recovery") {
 - `restore` refuses a damaged blob, one from another replication policy, or one whose secret does not match (`RestoreError`).
 - Delete the blob when the session ends.
 - **Never** log, upload or share the blob. It works like a password for that seat.
+
+### 9.4 Resuming a dropped game
+
+If every device changed network address at once (a router restart, for example), nobody can reach anybody and "try again" from the recovery blob cannot help (LAN-009). The host still has the whole game, so it can continue it in a new session. Only the host can do this, and only before it ends the old session:
+
+```rust
+// Host, after PeerReconnectGraceExpired for every player and the player chose "resume":
+let blob = session.export_resume_blob().expect("only the host has one");  // holds every hand: store securely
+let resumed = ResumedGame::decode(&blob, &policy)?;
+session.handle(now, Input::Command(Command::End), &mut game);
+let (new_session, outputs) =
+    SessionCore::create(resumed.create_options(my_display_metadata), env, now, &mut game)?;
+// Share a new invite or let players discover it. Each player taps "join" (that is the
+// acknowledgement). Match each joiner to one of `resumed.seats` (old peer id, join order,
+// display metadata), let the host's player confirm, then move the seat's data to the new
+// peer id with an ordinary action.
+```
+
+With `turnnet-iroh`: `handle.export_resume_blob().await?`, then `Command::End`, then `rt.create_session(resumed.create_options(meta), game, policy)`.
+
+- The new session has a new id and every player has a new peer id. Your state probably names players by peer id: remap it in the game.
+- Members cannot export a resume blob (they don't have the other players' hidden cards).
+- TurnNet never resumes on its own.
 
 ---
 
@@ -654,7 +678,7 @@ The helpers in `sim/tests/common/mod.rs` (`session_of`, `play`, `wait_new_host`,
 
 ## 14. Using what exists today
 
-Phase 2 ships three crates:
+Phases 2 and 3 ship three crates:
 
 - `turnnet-core`, the sans-IO session core;
 - `turnnet-sim`, the deterministic simulator (not published);
@@ -667,7 +691,7 @@ There are no mobile SDKs yet (Phase 5), so today you can:
 - run real multi-device sessions between desktop processes on one network with `turnnet-iroh`, joining by discovery or invite. `docker/` in the repository runs 2–8 of them in containers with network faults;
 - read [state_commit_model.md](state_commit_model.md), [host_migration.md](host_migration.md) and [recovery.md](recovery.md) for what TurnNet guarantees.
 
-Players on the same Wi-Fi find each other's games without an invite (§5.7, Phase 3). Invites still work, for networks that block discovery.
+Players on the same Wi-Fi find each other's games without an invite (§5.7). Invites still work, for networks that block discovery.
 
 The low-level building blocks are public too:
 
