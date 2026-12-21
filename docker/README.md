@@ -219,9 +219,10 @@ Faults act on routers and relays (`lib.sh`: `tn_udp_block`, `tn_home_cut`,
 
 ## IPv6 homes (M19, `ipv6.sh`)
 
-With `TN_INET6=1` the Internet network also has `fd00:240::/64`, and a home
+With `TN_INET6=1` the Internet network also has `2001:db8:240::/64`, and a home
 kind ending in `6` (`easy6`, `strict6`) adds routed IPv6 to that home
-(`fd00:241:i::/64`): no NAT, and the router drops unasked inbound IPv6, like
+(`2001:db8:241:i::/64`; global-style documentation addresses, since Iroh
+ignores unique local `fc00::/7` addresses when a device has others): no NAT, and the router drops unasked inbound IPv6, like
 most home and mobile IPv6. Its IPv4 side is as for the kind without the 6,
 so `strict6` blocks UDP on IPv4 only and any direct path there is IPv6.
 

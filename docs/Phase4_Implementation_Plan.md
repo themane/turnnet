@@ -167,7 +167,7 @@ Not testable here: real home routers and carrier-grade NAT, mobile networks, pho
 |---|---|---|
 | M16 ✅ | `Profile::Internet`, `RelayConfig`, relay-enabled endpoint (P-1); invite readiness (P-2); routes with relay URLs; relay-list fallback, first proved possible in Iroh (NET-010); `PathKind::Direct` (P-4); profile mismatch (P-6); in-process tests with Iroh's test relay | in-process join and play at every count 2–8 through a relay, direct and relay-only; readiness and refusal paths; LAN suites unchanged |
 | M17 ✅ | Docker Internet harness: relay image, NAT routers, homes (P-5); direct-through-NAT and relay-only play | smoke test of the harness itself; join and play at 2, 4, 8 with every path `Direct`, then every path `Relayed` |
-| M18 | Path changes, remote migration and recovery (steps 30–32): direct ↔ relay, moving homes, every address at once, host death, splits and fencing, restart from blob; Internet fault soak | the scenarios of §4 at 2, 4, 8; soak over many seeds with no unexplained failure |
+| M18 ✅ | Path changes, remote migration and recovery (steps 30–32): direct ↔ relay, moving homes, every address at once, host death, splits and fencing, restart from blob; Internet fault soak | the scenarios of §4 at 2, 4, 8; soak over many seeds with no unexplained failure |
 | M19 | Internet acceptance: Spec §65 "Internet" checklist, 8-player mesh measurements (§61), IPv6 homes (TEST-013), opt-in public-relay smoke run once (TEST-014), docs sync and "Phase 4 summary" (work list below) | every §65 Internet item that needs no phone ✅ or explained; **Phase 4 done**; then write the Android plan (ROAD-004) |
 
 Each milestone ends with an "as built: deviations" section here.
@@ -302,4 +302,89 @@ Built on branch `m17-internet-docker`. No wire change, no core change.
   - Docker LAN (the peer's `PATHS` line and the image changed): `offline.sh control accept` at 2–8 (61 checks: nothing sent off the LAN, every path direct) and `play.sh` (16 checks) all passed.
 
 **Not tested in M17:** real home routers and carrier-grade NAT (only Linux MASQUERADE), mobile networks, IPv6, the public relays, relays given by host name (DNS), path changes and host death over the Internet (M18).
+
+---
+
+## M18 as built (2026-12-21)
+
+Built on branch `m18-internet-recovery`. No wire change. Two behaviour changes, both decided by the owner after the tests found the problems: slower host suspicion on the Internet (NET-013) and a late redial by the older member of a pair (REC-013).
+
+**What exists**
+
+- **In-process Internet fault tests** (`iroh/tests/internet_faults.rs`). Devices alternate between IPv4 and IPv6 loopback, so pairs in different families reach each other only through the relay.
+- **Docker fault scenarios** (`docker/internet.sh faults`, faults in `docker/lib.sh`):
+  - UDP blocked at a home, the host's home included;
+  - a router's new public address;
+  - moving a peer to another home, and every peer at once;
+  - a second relay, and losing one relay for one home or for everyone;
+  - the relay stopped;
+  - host kill, member restart from its blob;
+  - cuts below and past the election timeout.
+
+  Every fault acts at a router or a relay, never inside TurnNet.
+- **An Internet fault soak** (`docker/internet.sh soak`): seeded rounds of 2–8 players, random home kinds, up to three faults each.
+- **`turnnet-peer`** prints `PATH_CHANGED`, `LINKS direct=<d> relayed=<r>` on each change, and `GAP max_ms=<n>`, the longest time the counter stood still.
+- **`SessionConfig::for_profile` and `RuntimeConfig::for_profile`** (NET-013): the Internet defaults are 18 s to suspect a peer and 20 s to elect.
+- **The core redials late from the older side** (REC-013): five heartbeat intervals after a link was lost.
+- **The simulator** gained `block_dials(from, to)`: dials one way fail, as for a device that can reach none of the relays the other uses.
+
+**Findings and decisions**
+
+- **A silent direct path stalls play for up to about 16 s** (NET-013).
+  - Iroh 1.7 keeps using a direct path that went silent for up to 15 s before moving the connection to the relay. This happens with UDP blocked, a NAT that lost its mapping, or a router with a new public address.
+  - A device whose own network changes (moving home) is not affected: its pauses were under 1 s.
+  - With the LAN's 6 s / 8 s, a silent path at the host made every member elect a new host (4 of 4 and 8 of 8).
+  - The owner chose slower host suspicion on the Internet (18 s / 20 s) over shortening Iroh's timeout to 3 s and over accepting the host change. Measured with 3 s: pauses of at most 4.7 s and no host change, but more keep-alive traffic and a 40 s return to direct.
+  - Cost of the choice: the pauses stay, and a real host death over the Internet starts an election after about 20 s.
+- **A member that could reach none of the others' relays was never found** (REC-013). In `rehome`, one home lost relay 1 and its peer re-homed on relay 2; everyone else stayed on relay 1.
+  - Under REC-009 only the newer member of a pair redials. The lost peer was the newest, so nobody dialed it, and it could not reach the host's relay. At 2 players the host removed it after 60 s.
+  - NET-010 (dialing the game's other relays) only helps a device that dials. The owner chose that the older member also redials, after five heartbeat intervals.
+- **NET-010 works for the case it was designed for** (`relaygone`): relay 1 goes away for everyone while a member is cut off, everyone re-homes on relay 2, and the member is found there. Play pauses for about 30–43 s. At 4 and 8 players the host changes, because the relay is gone longer than the election timeout.
+- **Harness findings, not TurnNet:**
+  - the first `rehome` and `newip` checks measured stale log lines, now fixed;
+  - editing `internet.sh` while it ran cut off a run's summary (bash reads a script as it goes).
+
+**Tested**
+
+- **In process, `iroh/tests/internet_faults.rs`** (10 tests):
+  - host death over relayed links at 3, 4 and 8: one new host, the dead one removed, no move lost;
+  - a 2-player host restart from its blob, the pair linked only through the relay;
+  - a member restored from its blob at 2, 4 and 8, reaching the host only through the relay and catching up;
+  - the relay down for 2 s with the Internet timers at 2, 4 and 8: a move made during the outage reached everyone 1.6–3.9 s after the relay was back, with no host change.
+- **Simulator, `sim/tests/late_redial.rs`** (REC-013):
+  - the newest member unable to dial is found at every count 2–8, and a middle member at 3, 4 and 8, each over 4 seeds, with no host change and no conflict;
+  - an ordinary cut still heals before the late redial is due;
+  - a host unable to dial is found by its members at once;
+  - the older side keeps redialing after a 30 s cut.
+
+  The three tests of the new case fail without the change.
+- **Unit tests:** the Internet timers outlast Iroh's 15 s and change nothing else; `RuntimeConfig::for_profile` carries them.
+- **Docker, `internet.sh faults` at 2, 4 and 8, with both fixes: 39 checks, all passed.** Longest pause in each scenario, at any player:
+
+  | Scenario | Longest pause | Host change |
+  |---|---|---|
+  | `pathswitch` (a member's UDP blocked, then unblocked) | 13.5–15.1 s; direct again 26–27 s after UDP returned | none |
+  | `hostudp` (the host's UDP blocked) | 15.1–16.7 s | none (every member changed host before NET-013) |
+  | `newip` | 13.5–15.4 s | none |
+  | `move` | under 0.7 s | none |
+  | `moveall` | under 1 s at 2 and 4; 15.4 s at 8 | none (all 8 changed host before NET-013) |
+  | `rehome` | 39.6–41.1 s | none (failed at every count before REC-013) |
+  | `relaygone` | 30–43 s | at 4 and 8, as expected |
+  | `relaydown` (5 s) | 8.0–9.4 s | none |
+  | `cut` (3 s) | under 4.2 s | — |
+  | `hostblip` (4 s) | 6.6 s | none |
+  | `hostkill`, `restart`, `isolate` (35 s) | — | as designed: the others elect after a kill or isolation |
+
+- **Internet soak:** 24 rounds from seed 4000, all passed, with debug logs kept.
+  - Player counts: 2 (3 rounds), 3 (1), 4 (4), 5 (2), 6 (7), 7 (4), 8 (3).
+  - Faults: 14 loss, 9 relay outages, 9 new public addresses, 9 restores from a blob, 8 home cuts, 8 host isolations, 7 UDP blocks, 7 moves, 1 host kill.
+  - The only round with a host change was the host kill. The seed-1006 stall from M15 did not appear.
+- **Checks:**
+  - `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings`: pass;
+  - `cargo test --workspace`: 381 passed;
+  - with `unredacted-debug`: 378 passed;
+  - `iroh/offline-test.sh`: 112 passed;
+  - Docker LAN suites, rerun because REC-013 is in the core: `play.sh` 16, `faults.sh` 19, `offline.sh control accept` 61, `discover.sh` 54 checks, all passed.
+
+**Not tested in M18:** real home routers and carrier-grade NAT (only Linux MASQUERADE), mobile networks, phones, a home relay that changes because another relay became faster (only relays that became unreachable).
 
