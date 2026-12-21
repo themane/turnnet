@@ -1627,6 +1627,7 @@ Initial defaults:
 
 ```text
 heartbeat_interval:       2s
+redial_interval:          2s (lost links: 1-4 apart; the older member after 5)
 peer_suspect_after:       6s
 host_election_after:      8s without host liveness
 reconnect_grace_period:   60s
@@ -1637,14 +1638,15 @@ max_join_retries:         3
 
 All timers are configurable.
 
-Internet profile defaults (Decisions NET-013): the same, except
+Internet profile defaults (Decisions NET-013, NET-014): the same, except
 
 ```text
-peer_suspect_after:       18s
-host_election_after:      20s without host liveness
+heartbeat_interval:       5s
+peer_suspect_after:       21s
+host_election_after:      23s without host liveness
 ```
 
-Iroh can keep a silent direct path for up to 15 s before moving to the relay; shorter timers would change the host over a path problem.
+Iroh can keep a silent direct path for up to 15 s before moving to the relay, and with a 5 s heartbeat the last message before the silence can be up to one heartbeat older: Docker measured pauses of up to 19.7 s with nobody gone. Shorter timers would change the host over a path problem. Iroh pings any path idle for 5 s, so a 5 s heartbeat is the slowest that still saves traffic (NET-014). The election's view collection, join retries and re-announcements count in heartbeat intervals and follow it; link redials have their own `redial_interval` and stay at 2 s.
 
 These values apply to active foreground sessions and are not protocol constants.
 

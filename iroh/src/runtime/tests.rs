@@ -346,8 +346,8 @@ fn the_default_invite_wait_is_30_s() {
     assert_eq!(DEFAULT_INVITE_READY_TIMEOUT_MS, 30_000);
 }
 
-/// NET-013: a configuration made for a profile carries that profile's
-/// session timers; Local LAN keeps the defaults.
+/// NET-013, NET-014: a configuration made for a profile carries that
+/// profile's session timers; Local LAN keeps the defaults.
 #[test]
 fn a_config_for_a_profile_has_its_timers() {
     let lan = RuntimeConfig::for_profile(Profile::LocalLan);
@@ -356,8 +356,11 @@ fn a_config_for_a_profile_has_its_timers() {
     let inet = RuntimeConfig::for_profile(Profile::Internet(InternetConfig::new(
         RelayConfig::IrohPublic,
     )));
-    assert_eq!(inet.session.peer_suspect_after_ms, 18_000);
-    assert_eq!(inet.session.host_election_after_ms, 20_000);
+    assert_eq!(inet.session.peer_suspect_after_ms, 21_000);
+    assert_eq!(inet.session.host_election_after_ms, 23_000);
+    assert_eq!(inet.session.heartbeat_interval_ms, 5_000);
+    assert_eq!(inet.session.redial_interval_ms, 2_000);
+    assert_eq!(lan.session.heartbeat_interval_ms, 2_000);
     assert!(matches!(inet.profile, Profile::Internet(_)));
 }
 

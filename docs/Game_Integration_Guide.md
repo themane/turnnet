@@ -413,7 +413,8 @@ use turnnet_iroh::{InternetConfig, Profile, RelayConfig, RuntimeConfig, TurnNetR
 let relays = RelayConfig::Custom(vec!["https://relay-eu.mygame.example/".into(),
                                       "https://relay-in.mygame.example/".into()]);
 // For development only: RelayConfig::IrohPublic (n0's free public relays, no guarantee).
-// for_profile: the Internet session timers (18 s / 20 s, Decisions NET-013).
+// for_profile: the Internet session timers (heartbeat 5 s, suspect 21 s, elect 23 s;
+// Decisions NET-013, NET-014).
 let rt = TurnNetRuntime::start(RuntimeConfig::for_profile(
     Profile::Internet(InternetConfig::new(relays)),
 )).await?;
@@ -430,10 +431,10 @@ host.command(Command::CreateInvite(InviteOptions { ttl_ms: Some(15 * 60_000), ma
 - **Relay URLs** are `https://`. `http://` is accepted for a local test relay only.
 - **Run your relays with QUIC address discovery on** (`enable_quic_addr_discovery`, UDP port 7842 open). That is how a device behind NAT learns its public address, and without it no direct path is ever punched: every player stays relayed (found in M17).
 - **A relay with a private CA certificate:** pass the CA in `InternetConfig::relay_root_certs` (DER). Relays with a public certificate need nothing (Decisions NET-012).
-- **Use the Internet timers** (`RuntimeConfig::for_profile` or `SessionConfig::for_profile`). When a player's network goes silent without the phone noticing (UDP blocked, a router that got a new public IP, a NAT that forgot its mapping), Iroh keeps trying the dead direct path for up to 15 s before it moves to the relay, and play pauses for up to about 16 s. The Internet timers wait that out, so such a pause does not change the host; with the LAN's 6 s / 8 s it would. A real host death therefore takes about 20 s to hand over (22 s measured at 8 players). Show a "waiting for <player>…" hint during pauses (Decisions NET-013).
+- **Use the Internet timers** (`RuntimeConfig::for_profile` or `SessionConfig::for_profile`). When a player's network goes silent without the phone noticing (UDP blocked, a router that got a new public IP, a NAT that forgot its mapping), Iroh keeps trying the dead direct path for up to 15 s before it moves to the relay, and play pauses for up to about 20 s (19.7 s measured). The Internet timers (heartbeat 5 s, suspect 21 s, elect 23 s) wait that out, so such a pause does not change the host; with the LAN's 6 s / 8 s it would. A real host death therefore takes about 28 s to hand over (28.5 s measured at 8 players). Show a "waiting for <player>…" hint during pauses (Decisions NET-013, NET-014).
 - **A phone that really changes network** (Wi-Fi to mobile data) recovers in under a second: the device sees its own change. Every player moving at once also recovers, through the relays.
 - **IPv6** (common on Jio): players with IPv6 get direct paths over it even when their IPv4 is behind a strict NAT. No setting needed.
-- **Data use while idle** (measured at 8 players, the worst case of the full mesh): about 160 KB per player per minute with direct links, about 250 KB when every link is relayed, roughly 10–15 MB per player per hour; less with fewer players. CPU and memory are small (about 0.2 % of a desktop core and 20 MiB per process).
+- **Data use while idle** (measured at 8 players, the worst case of the full mesh, with the Internet timers): about 100 KB per player per minute with direct links, about 115 KB when every link is relayed, roughly 6–7 MB per player per hour; less with fewer players. About half of it is Iroh's own upkeep with the relay. A LAN game, with its 2 s heartbeat, uses more but stays on the local network (Decisions NET-014). CPU and memory are small (about 0.2 % of a desktop core and 20 MiB per process).
 - **Relay capacity:** a relayed 8-player game streams each state to 7 players through your relay. 1 MiB states at 8 players and 16 MiB at 2 worked through one test relay.
 
 `turnnet-peer` (crate `peer/`) is a complete small example: a turn-based counter game with invite, discovery, restore, removal of players who stay out of touch, and machine-readable output.
@@ -628,9 +629,10 @@ Invites matter in sessions created with `JoinPolicy::RequireCapability`; an `Ope
 
 | Setting | Default | Notes |
 |---|---|---|
-| `heartbeat_interval` | 2 s | |
-| `peer_suspect_after` | 6 s (Internet: 18 s) | Player marked degraded/unreachable |
-| `host_election_after` | 8 s (Internet: 20 s) | Without host liveness, migration starts |
+| `heartbeat_interval` | 2 s (Internet: 5 s) | Also paces join retries and the election's collection window |
+| `redial_interval` | 2 s | Lost links are redialed 1–4 of these apart; the older player of a pair also dials after 5 |
+| `peer_suspect_after` | 6 s (Internet: 21 s) | Player marked degraded/unreachable |
+| `host_election_after` | 8 s (Internet: 23 s) | Without host liveness, migration starts |
 | `reconnect_grace_period` | 60 s | Then `PeerReconnectGraceExpired` |
 | `action_response_timeout` | 10 s | Automatic retry with the same `action_id` |
 | `join_timeout` / `max_join_retries` | 20 s / 3 | |
@@ -640,7 +642,7 @@ Invites matter in sessions created with `JoinPolicy::RequireCapability`; an `Ope
 | Max control message | 64 KiB | Library-owned; cannot be raised |
 | `state_transfer_timeout` | 30 s | *(M12)* A state larger than 64 KiB travels on its own stream; if it has not arrived this long after it was announced, the link is dropped and reconnect/sync recover |
 
-All timers are policy values and are not part of the wire protocol. Tune them for your game's pace. Start from `RuntimeConfig::for_profile(profile)` (or `SessionConfig::for_profile`): on the Internet a player's network can go silent for up to 15 s before Iroh moves the connection to the relay, so the Internet defaults wait longer before suspecting the host (Decisions NET-013). Shorter Internet timers make such a pause change the host.
+All timers are policy values and are not part of the wire protocol. Tune them for your game's pace. Start from `RuntimeConfig::for_profile(profile)` (or `SessionConfig::for_profile`): on the Internet a player's network can go silent for up to 15 s before Iroh moves the connection to the relay, so the Internet defaults wait longer before suspecting the host (Decisions NET-013, NET-014). Shorter Internet timers make such a pause change the host. A slower heartbeat saves little: Iroh pings idle paths every 5 s on its own.
 
 ---
 

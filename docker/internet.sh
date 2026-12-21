@@ -32,9 +32,9 @@
 #   relaygone   the last member is cut off and relay 1 goes away for
 #               everyone meanwhile: all re-home on relay 2 (NET-010)
 #   hostblip    the host's home is cut off for 4 s, well below the time after
-#               which members suspect a host (18 s on the Internet, NET-013)
+#               which members suspect a host (21 s on the Internet, NET-013, NET-014)
 #   isolate     the host's home is cut off for 35 s, past the election
-#               timeout (20 s): the others elect, the old host follows
+#               timeout (23 s): the others elect, the old host follows
 #   soak        seeded random rounds of the faults above (TN_SOAK_ROUNDS,
 #               TN_SOAK_SEED, TN_LOG_DIR), as M15's LAN soak
 # The kill, restart and cut scenarios use alternating homes (odd easy, even
@@ -515,7 +515,7 @@ sc_isolate() { # n
   tn_inet_topology "$n" $(alt_kinds "$n") || return 1
   fgame "$n" "$moves" 60 || return 1
   wait_moves 1 1 || return 1
-  # Past the Internet election timeout (20 s, NET-013).
+  # Past the Internet election timeout (23 s, NET-013, NET-014).
   tn_home_cut 1; sleep 35; tn_home_heal 1
   if (( n == 2 )); then
     all_agree "$moves" 1 2
