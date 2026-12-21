@@ -271,7 +271,7 @@ Built on branch `m17-internet-docker`. No wire change, no core change.
   - `cargo test --workspace`: 364 passed;
   - with `unredacted-debug`: 361 passed;
   - `iroh/offline-test.sh`: 101 passed;
-  - Docker LAN (the peer's `PATHS` line and the image changed): `offline.sh control accept` and `play.sh` were still running when this was committed; their results are added in a follow-up commit.
+  - Docker LAN (the peer's `PATHS` line and the image changed): `offline.sh control accept` at 2–8 (61 checks: nothing sent off the LAN, every path direct) and `play.sh` (16 checks) all passed.
 
 **Not tested in M17:** real home routers and carrier-grade NAT (only Linux MASQUERADE), mobile networks, IPv6, the public relays, relays given by host name (DNS), path changes and host death over the Internet (M18).
 
