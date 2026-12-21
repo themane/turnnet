@@ -772,6 +772,8 @@ join_timeout:             20s
 max_join_retries:         3
 ```
 
+Internet profile (NET-013): `peer_suspect_after` 18s and `host_election_after` 20s, because Iroh may keep a silent direct path for up to 15 s; the rest as above. `SessionConfig::for_profile` / `RuntimeConfig::for_profile` give them.
+
 All are configurable policy values, not wire constants.
 
 ## 26. Path migration and lifecycle

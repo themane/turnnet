@@ -24,6 +24,10 @@ TN_SOAK_SEED=1734700000 TN_SOAK_ROUNDS=1 docker/offline.sh soak  # rerun one soa
 TN_PEER_DEBUG=1 TN_DUMP_LINES=60 docker/faults.sh isolate -- 2  # print every event of failing peers
 docker/internet.sh       # M17 Internet: NAT routers and a relay, 2, 4 and 8 peers, about 8 minutes
 docker/internet.sh direct relayed -- 4           # chosen scenarios and counts
+docker/internet.sh faults                        # M18 Internet fault scenarios at 2, 4, 8, about 1.5 hours
+TN_SOAK_SEED=4000 TN_SOAK_ROUNDS=24 docker/internet.sh soak   # M18 Internet fault soak
+docker/ipv6.sh           # M19 IPv6 homes (routed, firewalled, no NAT), about 10 minutes
+docker/measure.sh        # M19 8-player mesh measurements (Spec §61), about 15 minutes
 ```
 
 These scripts are not part of `cargo test` and not in CI. They run before a
@@ -182,4 +186,56 @@ QUIC address discovery: through an HTTP-only relay every link stayed relayed.
 
 Not tested here: real home routers, carrier-grade NAT, mobile networks,
 IPv6, the public relays.
+
+## What the Internet fault test proves (M18)
+
+`internet.sh faults` runs every scenario below at 2, 4 and 8 peers on the
+M17 topology. A game passes only if every surviving peer ends with
+`ENDED Ended` and the same `DONE` line. The test peer also prints
+`LINKS direct=<d> relayed=<r>` on each change of its path mix,
+`PATH_CHANGED`, and at the end `GAP max_ms=<n>`, the longest time the
+counter stood still (think time included), which the scenarios report.
+
+| Scenario | Fault | Must hold |
+|---|---|---|
+| `pathswitch` | the last home starts dropping UDP mid-game, then stops | its links go relayed, then direct again; no host change |
+| `hostudp` | the host's home starts dropping UDP | the host's links go relayed; no host change (NET-013) |
+| `newip` | the last home's router gets a new public address | its links go relayed, then direct again; no host change |
+| `move` | the last peer moves to another home (new private and public address) | its route changes; links direct again; no host change |
+| `moveall` | every peer moves home at the same moment | the game goes on through the relay |
+| `rehome` | two relays, UDP blocked everywhere; the last home loses relay 1 | that peer re-homes on relay 2 and the others reach it there (NET-010, REC-013) |
+| `relaygone` | the last home is cut off and relay 1 stops for everyone meanwhile | everyone re-homes on relay 2; the game goes on |
+| `relaydown` | UDP blocked everywhere; the relay stops for 5 s | the game goes on |
+| `hostkill` | the host dies (2 peers: it restarts from its blob) | the others elect and finish |
+| `restart` | the last member dies and restarts from its blob | it reconnects and finishes |
+| `cut` | the last home is cut off for 3 s | all finish |
+| `hostblip` | the host's home is cut off for 4 s | all finish |
+| `isolate` | the host's home is cut off for 35 s, past the election timeout | the others elect; the old host follows |
+| `soak` | seeded rounds: 2–8 players, random home kinds, up to three of the faults above | one agreed head every round |
+
+Faults act on routers and relays (`lib.sh`: `tn_udp_block`, `tn_home_cut`,
+`tn_router_new_ip`, `tn_move_home`, `tn_relay_block`, `tn_relay_stop` /
+`tn_relay_start`, `tn_relay2_up`, `tn_inet_restart`), never inside TurnNet.
+
+## IPv6 homes (M19, `ipv6.sh`)
+
+With `TN_INET6=1` the Internet network also has `fd00:240::/64`, and a home
+kind ending in `6` (`easy6`, `strict6`) adds routed IPv6 to that home
+(`fd00:241:i::/64`): no NAT, and the router drops unasked inbound IPv6, like
+most home and mobile IPv6. Its IPv4 side is as for the kind without the 6,
+so `strict6` blocks UDP on IPv4 only and any direct path there is IPv6.
+
+| Scenario | Setup | Must hold |
+|---|---|---|
+| `control` | 2 IPv6 homes, 1 IPv4-only | IPv6 is routed; an unasked ping does not get in; the IPv4-only home has no IPv6 |
+| `v6only` (2, 4, 8) | every home `strict6` | the game ends with one head; every link ends direct |
+| `mixed` (4, 8) | homes 1–2 `strict6`, the others `strict` | the IPv6 pair direct, every link to an IPv4-only home relayed |
+
+## Mesh measurements (M19, `measure.sh`)
+
+Numbers for Spec §61, read from outside the process: links per peer from
+its `LINKS` line; bytes on each home router's public side, split into
+relay TCP, relay UDP (QUIC address discovery) and direct UDP; CPU, memory,
+threads and sockets of each peer from `/proc`; migration and reconnect time
+from the logs. Battery and phones are not measured here.
 

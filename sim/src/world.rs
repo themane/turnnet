@@ -142,6 +142,7 @@ pub struct SimWorld {
     sides: BTreeMap<NodeId, u32>,
     /// Directed pairs whose frames vanish silently.
     blackholed: BTreeSet<(NodeId, NodeId)>,
+    dials_blocked: BTreeSet<(NodeId, NodeId)>,
     /// Frame faults per directed pair, then for every pair.
     faults: BTreeMap<(NodeId, NodeId), Faults>,
     default_faults: Faults,
@@ -211,6 +212,7 @@ impl SimWorld {
             group: BTreeMap::new(),
             sides: BTreeMap::new(),
             blackholed: BTreeSet::new(),
+            dials_blocked: BTreeSet::new(),
             faults: BTreeMap::new(),
             default_faults: Faults::default(),
             default_rules: Rules::default(),
@@ -516,6 +518,17 @@ impl SimWorld {
 
     pub fn unblackhole(&mut self, from: NodeId, to: NodeId) {
         self.blackholed.remove(&(from, to));
+    }
+
+    /// New connections from `from` to `to` fail; `to` can still dial
+    /// `from`, and links already up stay up (M18). As when `from` can reach
+    /// none of the relays `to` uses, while `to` reaches `from`'s.
+    pub fn block_dials(&mut self, from: NodeId, to: NodeId) {
+        self.dials_blocked.insert((from, to));
+    }
+
+    pub fn unblock_dials(&mut self, from: NodeId, to: NodeId) {
+        self.dials_blocked.remove(&(from, to));
     }
 
     /// Frame faults from `from` to `to`, overriding the default.
@@ -1119,6 +1132,7 @@ impl SimWorld {
             (t.0 as usize) < self.nodes.len()
                 && self.nodes[t.0 as usize].alive
                 && self.reachable(node, *t)
+                && !self.dials_blocked.contains(&(node, *t))
                 && self.address(*t) == req.route.address_data.as_slice()
         });
         let Some(target) = target else {

@@ -86,7 +86,31 @@ impl Default for SessionConfig {
     }
 }
 
+/// Internet profile: a member suspects a silent peer after 18 s
+/// (Decisions NET-013). Iroh keeps using a direct path that went silent for
+/// up to 15 s before it moves the connection to the relay, so play can stall
+/// that long with nobody gone; the LAN's 6 s would elect a new host for it.
+pub const INTERNET_PEER_SUSPECT_AFTER_MS: u64 = 18_000;
+/// Internet profile: an election starts after 20 s without the host (NET-013).
+pub const INTERNET_HOST_ELECTION_AFTER_MS: u64 = 20_000;
+
 impl SessionConfig {
+    /// The default timers and limits for a play profile: [`Default`] for
+    /// Local LAN; for the Internet the same with slower host suspicion and
+    /// election ([`INTERNET_PEER_SUSPECT_AFTER_MS`],
+    /// [`INTERNET_HOST_ELECTION_AFTER_MS`], Decisions NET-013). A real host
+    /// death over the Internet takes about 20 s to start an election.
+    pub fn for_profile(profile: PlayProfile) -> Self {
+        match profile {
+            PlayProfile::LocalLan => Self::default(),
+            PlayProfile::Internet => Self {
+                peer_suspect_after_ms: INTERNET_PEER_SUSPECT_AFTER_MS,
+                host_election_after_ms: INTERNET_HOST_ELECTION_AFTER_MS,
+                ..Self::default()
+            },
+        }
+    }
+
     pub fn frame_limits(&self) -> FrameLimits {
         FrameLimits::new(self.max_frame_bytes, self.max_control_message_bytes)
     }
@@ -188,6 +212,30 @@ mod tests {
         assert_eq!(c.reconnect_grace_period_ms, 60_000);
         assert_eq!(c.frame_limits(), FrameLimits::default());
         assert!(CreateSessionOptions::default().validate(&c).is_ok());
+    }
+
+    /// NET-013: Internet timers wait out Iroh's 15 s silent-path timeout;
+    /// everything else is the same as on the LAN.
+    #[test]
+    fn internet_timers_outlast_a_silent_path() {
+        assert_eq!(
+            SessionConfig::for_profile(PlayProfile::LocalLan),
+            SessionConfig::default()
+        );
+        let i = SessionConfig::for_profile(PlayProfile::Internet);
+        assert_eq!(i.peer_suspect_after_ms, 18_000);
+        assert_eq!(i.host_election_after_ms, 20_000);
+        const IROH_PATH_IDLE_MS: u64 = 15_000;
+        assert!(i.peer_suspect_after_ms > IROH_PATH_IDLE_MS + i.heartbeat_interval_ms / 2);
+        assert!(i.host_election_after_ms > i.peer_suspect_after_ms);
+        assert_eq!(
+            SessionConfig {
+                peer_suspect_after_ms: 6_000,
+                host_election_after_ms: 8_000,
+                ..i
+            },
+            SessionConfig::default()
+        );
     }
 
     #[test]

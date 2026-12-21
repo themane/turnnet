@@ -39,9 +39,12 @@ impl SessionCore {
     /// Whether this device should dial `peer` now, and how (plan §7.9).
     ///
     /// The newer member of a pair dials the older one, so two members never
-    /// dial each other at once. After a restore the device dials everyone
-    /// (they hold its old route). A former host restored with company
-    /// reconnects to every member, since it no longer knows who hosts.
+    /// dial each other at once. The older one dials too once the link has
+    /// been down for [`Self::late_redial_ms`] (REC-009, amended in M18): the
+    /// newer one may be unable to reach it, for example when it can reach
+    /// none of the relays the older one uses. After a restore the device
+    /// dials everyone (they hold its old route). A former host restored with
+    /// company reconnects to every member, since it no longer knows who hosts.
     pub(super) fn dial_purpose(&self, peer: PeerId) -> Option<ConnectPurpose> {
         let s = self.session.as_ref()?;
         let me = self.my_peer_id()?;
@@ -57,7 +60,13 @@ impl SessionCore {
         }
         let older = |p: PeerId| s.roster.get(p).map(|m| m.join_order);
         let mine = older(me)?;
-        if !self.dial_all && !self.dial_after_move.contains(&peer) && older(peer)? >= mine {
+        let late = self
+            .peers
+            .get(&peer)
+            .and_then(|p| p.lost_at)
+            .is_some_and(|t| self.now.since(t) >= self.late_redial_ms());
+        if !self.dial_all && !self.dial_after_move.contains(&peer) && !late && older(peer)? >= mine
+        {
             return None;
         }
         Some(if self.abdicated || (peer == s.host && !self.is_host()) {
@@ -65,6 +74,40 @@ impl SessionCore {
         } else {
             ConnectPurpose::Mesh { peer }
         })
+    }
+
+    /// How long the older member of a pair waits after their link was lost
+    /// before it dials too: five heartbeat intervals (10 s by default), so
+    /// the newer member's own redial normally comes first.
+    pub(super) fn late_redial_ms(&self) -> u64 {
+        self.env.config.heartbeat_interval_ms.saturating_mul(5)
+    }
+
+    /// The older member of the pair: dial `peer` once the late redial is due.
+    /// Only while that is still ahead: a dial refused after it is due is
+    /// refused for another reason (the link is back, the session ended).
+    pub(super) fn schedule_late_redial(&mut self, peer: PeerId) {
+        let Some(p) = self.peers.get(&peer) else {
+            return;
+        };
+        let (Some(lost), None) = (p.lost_at, p.link) else {
+            return;
+        };
+        if self
+            .session
+            .as_ref()
+            .is_none_or(|s| !s.roster.is_active(peer))
+        {
+            return;
+        }
+        let at = lost.saturating_add(self.late_redial_ms());
+        if at <= self.now {
+            return;
+        }
+        let r = self.mesh_retry.entry(peer).or_default();
+        if r.due.is_none_or(|d| at < d) {
+            r.due = Some(at);
+        }
     }
 
     /// A dial to `peer` is outstanding or its link is still authenticating.
@@ -81,6 +124,7 @@ impl SessionCore {
     pub(super) fn start_mesh_dial(&mut self, cx: &mut Cx<'_>, peer: PeerId) {
         let Some(purpose) = self.dial_purpose(peer) else {
             self.mesh_retry.remove(&peer);
+            self.schedule_late_redial(peer);
             return;
         };
         if self.dial_in_flight(peer) {
@@ -146,6 +190,7 @@ impl SessionCore {
     pub(super) fn mesh_attempt_failed(&mut self, _cx: &mut Cx<'_>, peer: PeerId) {
         if self.dial_purpose(peer).is_none() {
             self.mesh_retry.remove(&peer);
+            self.schedule_late_redial(peer);
             return;
         }
         let every = self.env.config.heartbeat_interval_ms;

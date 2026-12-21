@@ -27,6 +27,7 @@ In every case the player keeps their `peer_id` and `join_order`. Reconnecting ne
 
 - When the link to the host drops, the device enters `Reconnecting` and dials the host, then other members.
 - Between members, the **newer** member of each pair (higher `join_order`) redials the older one. If both dial at once, the link dialed by the lower `peer_id` is kept (REC-009).
+- The **older** member dials too once the link has been down for five heartbeat intervals (10 s by default), for the case where the newer one cannot reach it, such as a device that can reach none of the relays the others use (REC-013).
 - Redials repeat every one to four heartbeat intervals for as long as the other device is an active member.
 - On a new link the device sends `RECONNECT_HELLO` with its reconnect secret. The roster stores only a hash of each secret (`reconnect_verifier`), so any later host can check it (REC-006, C-11). Knowing a `peer_id` alone never authenticates.
 - A member that follows a linked host answers `NOT_AUTHORITY` with the host's route (C-18), and the device dials the host. A member without a linked host (electing, or alone) accepts the link, so survivors can elect together (C-7).
