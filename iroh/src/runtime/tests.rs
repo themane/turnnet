@@ -345,3 +345,34 @@ fn the_default_invite_wait_is_30_s() {
     assert_eq!(c.invite_ready_timeout_ms, 30_000);
     assert_eq!(DEFAULT_INVITE_READY_TIMEOUT_MS, 30_000);
 }
+
+/// NET-012: extra relay root certificates. Bytes that are not a certificate
+/// are refused at start instead of failing every relay connection later.
+#[tokio::test(flavor = "multi_thread")]
+async fn relay_root_certs_that_are_not_certificates_are_refused() {
+    let mut c = InternetConfig::new(RelayConfig::Custom(vec!["https://r.example/".into()]));
+    c.relay_root_certs = vec![b"not a certificate".to_vec()];
+    let res = TurnNetRuntime::start(RuntimeConfig {
+        profile: Profile::Internet(c),
+        bind: Some(LOOPBACK.parse().unwrap()),
+        ..Default::default()
+    })
+    .await;
+    assert!(matches!(res, Err(StartError::BadRelayConfig(_))));
+}
+
+/// NET-012: a real CA certificate is accepted. (`testdata/test-ca.der` is a
+/// throwaway self-signed CA made for this test; its key was not kept.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relay_root_certificate_is_accepted() {
+    let mut c = InternetConfig::new(RelayConfig::Custom(vec!["https://r.example/".into()]));
+    c.relay_root_certs = vec![include_bytes!("testdata/test-ca.der").to_vec()];
+    let rt = TurnNetRuntime::start(RuntimeConfig {
+        profile: Profile::Internet(c),
+        bind: Some(LOOPBACK.parse().unwrap()),
+        ..Default::default()
+    })
+    .await
+    .expect("a valid CA is accepted");
+    rt.shutdown().await;
+}

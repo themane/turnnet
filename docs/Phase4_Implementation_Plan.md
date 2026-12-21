@@ -162,7 +162,7 @@ Not testable here: real home routers and carrier-grade NAT, mobile networks, pho
 | M | Content | Exit check |
 |---|---|---|
 | M16 ✅ | `Profile::Internet`, `RelayConfig`, relay-enabled endpoint (P-1); invite readiness (P-2); routes with relay URLs; relay-list fallback, first proved possible in Iroh (NET-010); `PathKind::Direct` (P-4); profile mismatch (P-6); in-process tests with Iroh's test relay | in-process join and play at every count 2–8 through a relay, direct and relay-only; readiness and refusal paths; LAN suites unchanged |
-| M17 | Docker Internet harness: relay image, NAT routers, homes (P-5); direct-through-NAT and relay-only play | smoke test of the harness itself; join and play at 2, 4, 8 with every path `Direct`, then every path `Relayed` |
+| M17 ✅ | Docker Internet harness: relay image, NAT routers, homes (P-5); direct-through-NAT and relay-only play | smoke test of the harness itself; join and play at 2, 4, 8 with every path `Direct`, then every path `Relayed` |
 | M18 | Path changes, remote migration and recovery (steps 30–32): direct ↔ relay, moving homes, every address at once, host death, splits and fencing, restart from blob; Internet fault soak | the scenarios of §4 at 2, 4, 8; soak over many seeds with no unexplained failure |
 | M19 | Internet acceptance: Spec §65 "Internet" checklist, 8-player mesh measurements (§61), opt-in public-relay smoke, docs sync and "Phase 4 summary" | every §65 Internet item that needs no phone ✅ or explained; **Phase 4 done**; then write the Android plan (ROAD-004) |
 
@@ -226,4 +226,52 @@ Built on branch `m16-internet-profile`. No wire change, no core behaviour change
   - Docker LAN suites, unchanged behaviour: `play.sh`, `faults.sh`, `discover.sh` (54 checks) and `offline.sh control accept` at 2–8 (61 checks, nothing sent off the LAN, every path direct) all passed.
 
 **Not tested in M16:** NATs and hole punching across them, real networks, the public relays (n0), relay URLs given as host names (DNS), a home relay changing in a running session, host death and restarts over relays. Those are M17–M19.
+
+---
+
+## M17 as built (2026-12-21)
+
+Built on branch `m17-internet-docker`. No wire change, no core change.
+
+**What exists**
+
+- **The Docker Internet topology** (P-5), in `docker/lib.sh`:
+  - an `--internal` "Internet" network with the relay and every NAT router's public side;
+  - one `--internal` home network per peer, behind its own NAT router;
+  - nothing reaches the real Internet.
+- **Router kinds.** `easy` is Linux MASQUERADE plus a home router's firewall that drops unasked inbound packets; Iroh punches through it. `strict` is the same with every outgoing UDP packet dropped, so only the relay works.
+- **The relay** is the official `iroh-relay` 1.7 binary, built from the local crate cache (`cargo install --offline`, TEST-012). It serves HTTPS on 443 and QUIC address discovery on 7842, on a certificate for its IP signed by a throwaway test CA made at start.
+- **`InternetConfig::relay_root_certs`** (NET-012, asked during M17): extra CA certificates (DER) trusted for relay TLS. A root that does not parse stops the start (`StartError::BadRelayConfig`). It is checked with Iroh's own TLS types, so there is no new dependency.
+- **`turnnet-peer` Internet mode:**
+  - `--relay URL` (repeatable), `--relay-cert PATH` and `--invite-wait MS`;
+  - `INVITE_NOT_READY direct=<b>` when no invite could be made;
+  - `PATHS` gained `relayed_max`, `direct_last` and `relayed_last` (the last moment every other member was linked);
+  - `offline.sh` accepts the longer `PATHS` line.
+- **`docker/internet.sh`:** scenarios `control`, `smoke`, `direct`, `relayed` and `mixed` (docker/README.md, "What the Internet test proves").
+
+**Deviations and findings**
+
+- **Hole punching needs the relay's QUIC address discovery.** It is how a device behind NAT learns its public address. Through a plain-HTTP relay (M16's test relays) every Docker link stayed relayed. With QUIC address discovery the host's route carried its public address (the router's, port kept) and links went direct. QUIC to the relay needs TLS, hence NET-012. Games must run their relays with QUIC address discovery on (Integration Guide).
+- **A NAT that answers unasked packets defeats hole punching.** Without the firewall rule, each router answered the other side's first punch packets itself. Linux then kept a connection entry for that sender and gave the device's own packets to it another source port, so neither punch matched. Real home routers drop unasked packets; the `easy` router now does too. This is about the test NAT, not TurnNet.
+- **The relay is the official binary**, not a relay built from TurnNet code. The `turnnet-relay` binary tried first was removed. Cargo cannot enable features of a non-workspace crate for `cargo build -p`, but `cargo install --offline` from the lockfile's cached crates works, with no network.
+- **Measuring paths at the end:** the first 8-peer run counted one link short, because links close one by one when the session ends. `direct_last`/`relayed_last` now come from the last snapshot in which every other member was linked.
+- **The first negative control was wrong, not TurnNet.** The host removed the killed member after 10 s (its normal rule), finished alone and ended cleanly. With `--remove-after 60` it waits and times out as intended.
+
+**Tested**
+
+- `docker/internet.sh`, full run, 23 checks, all passed:
+  - the controls: no relay gives `INVITE_NOT_READY direct=true` and no invite; a game that cannot finish is a `FAIL`;
+  - the topology smoke test at 4 homes;
+  - `direct` at 2, 4, 8: every game ended cleanly with one head, and every link ended direct;
+  - `relayed` at 2, 4, 8: the same games, every link relayed and none ever direct;
+  - `mixed` at 4: the easy pair direct, every link to a strict home relayed.
+- In-process (`iroh/src/runtime/tests.rs`): a root certificate that does not parse is refused at start; a real CA certificate (`testdata/test-ca.der`, a throwaway CA whose key was not kept) is accepted.
+- Checks:
+  - `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings`: pass;
+  - `cargo test --workspace`: 364 passed;
+  - with `unredacted-debug`: 361 passed;
+  - `iroh/offline-test.sh`: 101 passed;
+  - Docker LAN (the peer's `PATHS` line and the image changed): `offline.sh control accept` and `play.sh` were still running when this was committed; their results are added in a follow-up commit.
+
+**Not tested in M17:** real home routers and carrier-grade NAT (only Linux MASQUERADE), mobile networks, IPv6, the public relays, relays given by host name (DNS), path changes and host death over the Internet (M18).
 

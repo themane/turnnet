@@ -36,8 +36,12 @@ tn_build_peer() {
   local root ctx
   root=$(cd "$TN_DIR/.." && pwd)
   (cd "$root" && cargo build -q --release -p turnnet-peer) || return 1
+  # The official relay server of the locked Iroh version, built from the
+  # local crate cache (M17, Decisions TEST-012). Skipped once installed.
+  (cd "$root" && cargo install --offline -q iroh-relay --version 1.7.0 --features server \
+    --root "$root/target/iroh-relay") || return 1
   ctx=$(mktemp -d)
-  cp "$root/target/release/turnnet-peer" "$ctx/"
+  cp "$root/target/release/turnnet-peer" "$root/target/iroh-relay/bin/iroh-relay" "$ctx/"
   cp "$TN_DIR/turnnet-peer.Dockerfile" "$ctx/Dockerfile"
   docker build -q -t "$TN_PEER_IMAGE" "$ctx" >/dev/null 2>&1
   local rc=$?
@@ -76,6 +80,10 @@ tn_down() {
   [[ -n $ids ]] && docker rm -f $ids >/dev/null
   docker network rm "$TN_NET" >/dev/null 2>&1 || true
   docker network rm "$TN_NET2" >/dev/null 2>&1 || true
+  # The Internet topology's networks (M17).
+  ids=$(docker network ls -q --filter "label=$TN_LABEL")
+  [[ -n $ids ]] && docker network rm $ids >/dev/null 2>&1
+  return 0
 }
 
 # A second network for address changes. Peer i gets $TN_PREFIX2.(10+i) on it.
@@ -204,3 +212,129 @@ tn_offlan() { # i (0: any other source)
   (( $1 == 0 )) && pref=99
   docker exec tn-gw tc -s filter show dev eth0 ingress pref "$pref" | awk '/Sent/ { print $4; exit }'
 }
+
+# ---------------------------------------------------------------------------
+# (M17) Internet topology (Phase 4 plan P-5, Decisions TEST-012).
+#
+#   "Internet": network $TN_INET ($TN_INET_PREFIX.0/24, --internal, so
+#   nothing reaches the real Internet). On it: the relay tn-relay at
+#   $TN_RELAY_IP and every NAT router's public side, router i at
+#   $(tn_wan_ip i).
+#   Home i: network turnnet-home-i (10.241.i.0/24, --internal) holding peer
+#   tn-peer-i at 10.241.i.10 and its router tn-nat-i at 10.241.i.254, the
+#   peer's default route. The router masquerades the home behind its public
+#   address, as a home router or a carrier NAT does.
+#
+# Router kinds:
+#   easy    Linux MASQUERADE with a home router's firewall (unasked inbound
+#           packets dropped): keeps the source port when it can, and lets in
+#           replies to what went out. Iroh can punch through it: direct paths.
+#   strict  the same, and every UDP packet leaving the home is dropped (TCP
+#           passes, so the HTTP relay works): no direct path, only the relay,
+#           like a firewall that blocks UDP.
+# ---------------------------------------------------------------------------
+TN_INET=${TN_INET:-turnnet-inet}
+TN_INET_PREFIX=${TN_INET_PREFIX:-10.240.0}
+TN_RELAY_IP=$TN_INET_PREFIX.2
+TN_RELAY_URL=https://$TN_RELAY_IP/
+# The test CA of the relay's certificate (DER), copied into every peer: the
+# runtime trusts it through InternetConfig::relay_root_certs.
+TN_RELAY_CERT=/tmp/relay-cert.der
+tn_wan_ip() { echo "$TN_INET_PREFIX.$((10 + $1))"; }
+tn_home_net() { echo "turnnet-home-$1"; }
+tn_home_ip() { echo "10.241.$1.10"; }
+tn_router() { echo "tn-nat-$1"; }
+
+# The "Internet" network and the relay on it: the official iroh-relay with
+# HTTPS on 443 and QUIC address discovery on 7842 (how a device learns its
+# public address behind NAT, needed for hole punching), on a certificate
+# for its IP signed by a throwaway test CA. The CA's DER copy is in this
+# host's temp dir after the call, for tn_home_up to hand to the peers, which
+# trust it through InternetConfig::relay_root_certs.
+TN_RELAY_CERT_HOST=${TN_RELAY_CERT_HOST:-$(mktemp -u /tmp/tn-relay-cert.XXXXXX)}
+tn_inet_up() {
+  docker network create --internal --subnet "$TN_INET_PREFIX.0/24" --label "$TN_LABEL" "$TN_INET" >/dev/null
+  docker run -d --name tn-relay --hostname tn-relay --network "$TN_INET" --ip "$TN_RELAY_IP" \
+    --label "$TN_LABEL" "$TN_IMAGE" >/dev/null
+  docker exec tn-relay sh -c "mkdir -p /relay && cd /relay &&
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 7 \
+      -subj /CN=tn-test-ca -keyout ca.key -out ca.pem 2>/dev/null &&
+    openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+      -subj /CN=tn-relay -keyout key.pem -out relay.csr 2>/dev/null &&
+    printf 'basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:$TN_RELAY_IP\n' > ext.cnf &&
+    openssl x509 -req -in relay.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 7 \
+      -extfile ext.cnf -out cert.pem 2>/dev/null &&
+    openssl x509 -in ca.pem -outform DER -out cert.der &&
+    cat > relay.toml <<EOF
+enable_relay = true
+http_bind_addr = \"0.0.0.0:80\"
+enable_quic_addr_discovery = true
+enable_metrics = false
+relay_urls = [\"$TN_RELAY_URL\"]
+[tls]
+https_bind_addr = \"0.0.0.0:443\"
+quic_bind_addr = \"0.0.0.0:7842\"
+cert_mode = \"Manual\"
+manual_cert_path = \"/relay/cert.pem\"
+manual_key_path = \"/relay/key.pem\"
+EOF" || return 1
+  docker exec -d tn-relay sh -c "iroh-relay --config-path /relay/relay.toml >/relay/log 2>&1"
+  docker cp tn-relay:/relay/cert.der "$TN_RELAY_CERT_HOST" >/dev/null
+  local t
+  for ((t = 0; t < 50; t++)); do
+    docker exec tn-relay bash -c "exec 3<>/dev/tcp/127.0.0.1/443" 2>/dev/null && return 0
+    sleep 0.2
+  done
+  echo "tn_inet_up: the relay did not start" >&2
+  docker exec tn-relay cat /relay/log >&2
+  return 1
+}
+
+# Home i with its router (kind easy or strict) and peer i in it.
+tn_home_up() { # i kind
+  local i=$1 kind=${2:-easy} net router wan
+  net=$(tn_home_net "$i"); router=$(tn_router "$i")
+  docker network create --internal --subnet "10.241.$i.0/24" --label "$TN_LABEL" "$net" >/dev/null
+  docker run -d --name "$router" --hostname "$router" --network "$net" --ip "10.241.$i.254" \
+    --cap-add NET_ADMIN --sysctl net.ipv4.ip_forward=1 --label "$TN_LABEL" "$TN_IMAGE" >/dev/null
+  docker network connect --ip "$(tn_wan_ip "$i")" "$TN_INET" "$router"
+  wan=$(docker exec "$router" sh -c "ip -o -4 addr show | awk '/ $TN_INET_PREFIX\./ { print \$2 }'")
+  docker exec "$router" iptables -t nat -A POSTROUTING -o "$wan" -j MASQUERADE
+  # A home router's firewall: drop what arrives from the Internet unasked.
+  # Without it the router would answer such a packet itself and keep a
+  # connection entry for it, and then give the device's own packets to that
+  # sender another port, which defeats hole punching (found in M17).
+  docker exec "$router" iptables -A INPUT -i "$wan" -m conntrack --ctstate NEW -j DROP
+  if [[ $kind == strict ]]; then
+    docker exec "$router" iptables -A FORWARD -o "$wan" -p udp -j DROP
+  fi
+  docker run -d --name "$(tn_name "$i")" --hostname "$(tn_name "$i")" --network "$net" \
+    --ip "$(tn_home_ip "$i")" --cap-add NET_ADMIN --label "$TN_LABEL" "$TN_IMAGE" >/dev/null
+  tn_exec "$i" ip route replace default via "10.241.$i.254"
+  docker cp "$TN_RELAY_CERT_HOST" "$(tn_name "$i"):$TN_RELAY_CERT" >/dev/null
+}
+
+# The whole topology: the Internet with the relay, and homes 1..n. Kinds
+# per home, default easy: tn_inet_topology 4 easy strict easy easy
+tn_inet_topology() { # n [kind...]
+  local n=$1 i kinds
+  shift
+  kinds=("$@")
+  if (( n < 2 || n > 8 )); then echo "tn_inet_topology: players must be 2..8, got $n" >&2; return 1; fi
+  tn_inet_up || return 1
+  for ((i = 1; i <= n; i++)); do
+    tn_home_up "$i" "${kinds[i - 1]:-easy}"
+  done
+}
+
+# Peer i reaches the relay's HTTPS port (through its router).
+tn_reaches_relay() { tn_exec "$1" bash -c "exec 3<>/dev/tcp/$TN_RELAY_IP/443" 2>/dev/null; }
+# Peer i reaches another home's private address (it must not).
+tn_reaches_home() { tn_exec "$1" ping -c1 -W1 "$(tn_home_ip "$2")" >/dev/null 2>&1; }
+# Peer i reaches router j's public address (ICMP passes the NAT).
+tn_reaches_wan() { tn_exec "$1" ping -c1 -W1 "$(tn_wan_ip "$2")" >/dev/null 2>&1; }
+# Packets router i masqueraded so far (the NAT is in the path).
+tn_nat_packets() {
+  docker exec "$(tn_router "$1")" iptables -t nat -L POSTROUTING -v -n -x | awk '/MASQUERADE/ { print $1; exit }'
+}
+

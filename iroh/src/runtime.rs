@@ -96,6 +96,11 @@ pub struct InternetConfig {
     /// How long `CreateInvite` waits for this device to reach its home relay
     /// before it gives up with `RuntimeDiagnostic::InviteNotReady` (IROH-011, P-2).
     pub invite_ready_timeout_ms: u64,
+    /// Extra CA certificates (DER) to trust for relay TLS, on top of the
+    /// usual public roots: for relays whose certificate comes from a private
+    /// CA (Decisions NET-012). Public relay certificates need none. Each must
+    /// parse, or the runtime does not start.
+    pub relay_root_certs: Vec<Vec<u8>>,
 }
 
 impl InternetConfig {
@@ -103,6 +108,7 @@ impl InternetConfig {
         Self {
             relays,
             invite_ready_timeout_ms: DEFAULT_INVITE_READY_TIMEOUT_MS,
+            relay_root_certs: Vec::new(),
         }
     }
 }
@@ -352,17 +358,32 @@ impl TurnNetRuntime {
     ) -> Result<Self, StartError> {
         // `Minimal`: only the crypto provider; no address lookup in either
         // profile (LAN-008, NET-010).
-        let (relay_mode, relays) = match &config.profile {
-            Profile::LocalLan => (RelayMode::Disabled, Vec::new()),
+        let (relay_mode, relays, roots) = match &config.profile {
+            Profile::LocalLan => (RelayMode::Disabled, Vec::new(), Vec::new()),
             Profile::Internet(i) => {
                 let (map, urls) = i.relays.resolve()?;
-                (RelayMode::Custom(map), urls)
+                (RelayMode::Custom(map), urls, i.relay_root_certs.clone())
             }
         };
         let mut builder = Endpoint::builder(presets::Minimal)
             .relay_mode(relay_mode)
             .clear_address_lookup()
             .alpns(vec![ALPN.to_vec()]);
+        if !roots.is_empty() {
+            // rustls skips roots it cannot parse; refuse them here instead,
+            // so a bad certificate does not fail every relay connection later.
+            for der in &roots {
+                iroh::tls::CaTlsConfig::custom_roots([der.clone().into()])
+                    .server_cert_verifier(iroh::tls::default_provider())
+                    .map_err(|_| {
+                        StartError::BadRelayConfig("a relay root certificate does not parse")
+                    })?;
+            }
+            builder = builder.ca_tls_config(
+                iroh::tls::CaTlsConfig::embedded()
+                    .with_extra_roots(roots.into_iter().map(Into::into)),
+            );
+        }
         if let Some(addr) = config.bind {
             builder = builder
                 .clear_ip_transports()

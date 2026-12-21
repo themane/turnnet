@@ -59,8 +59,8 @@ fn free_port() -> u16 {
 fn inet_with(urls: Vec<String>, bind: &str, timeout_ms: u64) -> RuntimeConfig {
     RuntimeConfig {
         profile: Profile::Internet(InternetConfig {
-            relays: RelayConfig::Custom(urls),
             invite_ready_timeout_ms: timeout_ms,
+            ..InternetConfig::new(RelayConfig::Custom(urls))
         }),
         bind: Some(bind.parse().unwrap()),
         ..Default::default()

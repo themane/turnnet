@@ -19,7 +19,8 @@ turn-based games (2–8 players) on Android and iOS.
   invite. Offline LAN acceptance runs 2–8 Docker containers behind a router with no
   Internet: discovery, play, a member restored from its blob, host death and migration,
   and a seeded fault soak, with no packet leaving the LAN and no relayed path. **Next:**
-  Internet play (Phase 4; M16, the `INTERNET` runtime profile, is done), then the Android SDK. See
+  Internet play (Phase 4; M16, the `INTERNET` runtime profile, and M17, Docker
+  NAT and relay tests, are done), then the Android SDK. See
   [docs/Phase2_3_Implementation_Plan.md](docs/Phase2_3_Implementation_Plan.md) and
   [docs/Phase4_Implementation_Plan.md](docs/Phase4_Implementation_Plan.md).
 

@@ -428,6 +428,8 @@ host.command(Command::CreateInvite(InviteOptions { ttl_ms: Some(15 * 60_000), ma
 - **Changing IPs** (mobile data, home routers): players stay reachable through their relay, and TurnNet also tries your other relays if one moved (NET-010). See the Phase 4 plan, "Dynamic IPs and routes".
 - **One profile per session.** An Internet runtime refuses a Local LAN invite, options or recovery blob, and the reverse (`SessionError::ProfileMismatch`), before dialing anything. There is no Wi-Fi discovery in the Internet profile: share invites.
 - **Relay URLs** are `https://`. `http://` is accepted for a local test relay only.
+- **Run your relays with QUIC address discovery on** (`enable_quic_addr_discovery`, UDP port 7842 open). That is how a device behind NAT learns its public address, and without it no direct path is ever punched: every player stays relayed (found in M17).
+- **A relay with a private CA certificate:** pass the CA in `InternetConfig::relay_root_certs` (DER). Relays with a public certificate need nothing (Decisions NET-012).
 
 `turnnet-peer` (crate `peer/`) is a complete small example: a turn-based counter game with invite, discovery, restore, removal of players who stay out of touch, and machine-readable output.
 
