@@ -66,13 +66,13 @@ all_agree() { # moves peers...
 
 # The turnnet-peer process id in peer i's container.
 peer_pid() {
-  tn_exec "$1" sh -c 'for p in /proc/[0-9]*; do [ "$(cat $p/comm 2>/dev/null)" = turnnet-peer ] && echo ${p#/proc/}; done' | head -n1
+  tn_exec "$1" sh -c 'for p in /proc/[0-9]*; do [ "$(cat $p/comm 2>/dev/null)" = turnnet-peer ] && echo ${p#/proc/}; done; true' | head -n1
 }
 # CPU ticks used so far (user + system; 100 per second).
 cpu_ticks() { tn_exec "$1" sh -c "awk '{ print \$14 + \$15 }' /proc/$2/stat"; }
 rss_kib() { tn_exec "$1" sh -c "awk '/^VmRSS/ { print \$2 }' /proc/$2/status"; }
 threads() { tn_exec "$1" sh -c "awk '/^Threads/ { print \$2 }' /proc/$2/status"; }
-sockets() { tn_exec "$1" sh -c "ls -l /proc/$2/fd 2>/dev/null | grep -c socket:"; }
+sockets() { tn_exec "$1" sh -c "ls -l /proc/$2/fd 2>/dev/null | grep -c socket: || true"; }
 
 # Byte counters on home i's router, by kind of traffic crossing its public
 # side: TCP with the relay (relayed game traffic and relay upkeep), UDP with

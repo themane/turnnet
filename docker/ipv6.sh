@@ -76,7 +76,7 @@ control() {
   after=$(docker exec "$(tn_router 2)" ip6tables -L FORWARD -v -x -n | awk '/DROP/ { print $1; exit }')
   check "home 2's router dropped it" test "$after" -gt "$before"
   check "IPv4 UDP is still blocked in the strict6 homes" \
-    bash -c "docker exec $(tn_router 1) iptables -L FORWARD -n | grep -q 'DROP.*udp'"
+    bash -c "docker exec $(tn_router 1) iptables -L FORWARD -n | grep -Eq 'DROP +(udp|17) '"
   tn_down
 }
 

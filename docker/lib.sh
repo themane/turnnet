@@ -323,15 +323,17 @@ tn_relay_stop() { # name
 
 # (M19, TEST-013) IPv6. With TN_INET6=1 the Internet network also has
 # $TN_INET6_PREFIX::/64, router i's public side at $TN_INET6_PREFIX::(10+i).
-# A home kind ending in 6 (easy6, strict6) adds IPv6 to that home: prefix
-# fd00:241:i::/64, the router at ::254 and the peer at ::10, routed with no
+# Addresses are global unicast from the documentation range 2001:db8::/32,
+# as an ISP's are: Iroh ignores unique local addresses (fc00::/7) when a
+# device has any other address (found in M19). A home kind ending in 6
+# (easy6, strict6) adds IPv6 to that home: prefix 2001:db8:241:i::/64, the router at ::254 and the peer at ::10, routed with no
 # NAT, and the router drops unasked inbound IPv6, as home and mobile IPv6
 # do. The IPv4 side is as for the kind without the 6, so strict6 blocks UDP
 # on IPv4 only: a direct path there can only be an IPv6 one.
-TN_INET6_PREFIX=${TN_INET6_PREFIX:-fd00:240}
+TN_INET6_PREFIX=${TN_INET6_PREFIX:-2001:db8:240}
 tn_wan6_ip() { echo "$TN_INET6_PREFIX::$((10 + $1))"; }
-tn_home6_prefix() { echo "fd00:241:$1:"; }
-tn_home6_ip() { echo "fd00:241:$1::10"; }
+tn_home6_prefix() { echo "2001:db8:241:$1:"; }
+tn_home6_ip() { echo "2001:db8:241:$1::10"; }
 
 # Home i's network and router (kind easy, strict, easy6, strict6), no peer yet.
 tn_router_up() { # i kind
