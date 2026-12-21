@@ -1,0 +1,178 @@
+---
+document: turnnet_v2_phase4_implementation_plan
+version: 1.0
+status: approved
+date: 2026-12-21
+working_name: TurnNet
+derived_from:
+  - Turn_Based_Multiplayer_Harness_V2_Decisions.md
+  - Turn_Based_Multiplayer_Harness_V2_Implementation_Spec.md
+  - Turn_Based_Multiplayer_Harness_V2_AI_Context.md
+  - Phase2_3_Implementation_Plan.md
+scope: phase_4_internet
+---
+
+# TurnNet V2 - Phase 4 Implementation Plan (Internet)
+
+This plan covers **Phase 4 (Internet)**, Implementation Spec §64 steps 27–32. The owner moved it ahead of Android on 2026-12-21 (Decisions ROAD-004, amending ROAD-001). Its goal: **2–8 TurnNet peers on different networks join by one invite, play over a direct path where one exists and through a relay where it does not, and survive path changes, host death and restarts, with no TurnNet-run server.**
+
+Precedence: the V2 Decisions file > the V2 Implementation Spec > this plan. Items marked **[P-n]** are design choices this plan proposes; **[Q-n]** are questions the owner must answer before the code that needs them (PROC-001). Both are listed in §2.
+
+Milestones continue the numbering: **M16–M19**.
+
+---
+
+## 1. Scope
+
+### In scope
+
+1. An `INTERNET` profile in `turnnet-iroh`: relays enabled, relay configuration injected by the app (NET-003, NET-005) [P-1].
+2. Internet invites: wait for usable dialing data before creating one (IROH-011), and carry the host's relay URL and direct addresses in the invite's route (step 27) [P-2].
+3. Direct connectivity across NATs, using Iroh's own hole punching (step 28).
+4. Relay fallback when no direct path works, and its tests (step 29).
+5. Path changes: direct ↔ relay, a device whose network or public address changes (step 30).
+6. Host death, migration and fencing over remote paths, with the full mesh (NET-006, step 31).
+7. Route rebinding and process recovery over the Internet (step 32).
+8. Path diagnostics for Internet paths (direct or relayed), and mesh cost at 8 players (Spec §61: 28 connections, idle traffic, relay vs direct bytes).
+9. A Docker Internet harness: home networks behind NAT routers and a relay on a shared "Internet" network (TEST-010 style) [P-5, Q-2].
+
+### Out of scope here
+
+- Phones: C ABI, Kotlin, Android (next plan, ROAD-004), iOS.
+- Nearby and Wi-Fi Aware (Phase 6).
+- Running or operating production relays. TurnNet only takes a relay configuration (NET-004, NET-008).
+- WebRTC, ICE, STUN, TURN, any custom transport, any matchmaking or account service (Spec §66).
+- New core features. The session core is profile-independent (MODE-004); no core change is expected. Anything the tests find goes to the owner first, as HM-019 did.
+
+---
+
+## 2. Decisions and proposals
+
+### Already decided (do not reopen)
+
+| ID | What it fixes for Phase 4 |
+|---|---|
+| MODE-003, NET-001, NET-002 | Iroh QUIC; direct first; encrypted relay fallback. No WebRTC/ICE/STUN/TURN. |
+| NET-003, NET-005 | Relay configuration is injectable; development may use Iroh's defaults; production may use custom relay maps. |
+| NET-004, NET-008 | Relays carry encrypted traffic only, hold no game state; several regions are deployment advice, not protocol. |
+| NET-006, NET-007 | Full mesh (28 connections at 8 players); one QUIC connection per pair, streams multiplexed. |
+| INV-001 to INV-005 | `TurnNetInvite` is the admission object; one-way join; join capability with optional expiry and max uses; invites are bearer secrets. |
+| IROH-011 | Internet invite creation waits for usable remote dialing data; Local LAN never waits. |
+| LAN-008 | Dials use routes, not an address lookup service (decided for LAN; P-3 proposes the same for Internet). |
+
+### Proposals [P-n] (approve with the plan)
+
+| ID | Proposal |
+|---|---|
+| **P-1** | **Runtime profile.** `Profile::Internet(InternetConfig)` next to `Profile::LocalLan`. `InternetConfig { relays: RelayConfig, invite_ready_timeout_ms: u64 }` (default 10 000). `RelayConfig::Custom(Vec<url>)` maps to Iroh `RelayMode::Custom`; `RelayConfig::IrohPublic` maps to `RelayMode::Default` (n0's public relays) and is documented as for development (see Q-1). The session's `PlayProfile` comes from the runtime's profile, as today. |
+| **P-2** | **Invite readiness.** In `INTERNET`, the runtime holds a `CreateInvite` until the local route has a relay URL (the endpoint reached its home relay), or until `invite_ready_timeout_ms`. On timeout it refuses with a new runtime event `InviteNotReady { has_direct_addrs }` and no invite (see Q-4). The invite format does not change: its `host_route` already carries direct addresses and a relay URL (`IrohAddress`, M9 golden vectors). |
+| **P-3** | **Routes, no address lookup service** (with the relay-list fallback of NET-010). As LAN-008: no pkarr/DNS publishing or lookup. Invites and `PEER_ROUTE_UPDATE` carry the relay URL and direct addresses. A device whose IP changes keeps its home relay, so peers still reach it through the relay URL they hold, and Iroh then finds the new direct path. This also covers, on the Internet, the "every address changes at once" case that closes a LAN game (LAN-009). See Q-3. |
+| **P-4** | **Path kinds.** `PathKind::LocalDirect` becomes `PathKind::Direct` (any direct IP path, LAN or Internet); `Relayed` and `NoPath` stay. Path-change diagnostics report each direct ↔ relay switch. Small public API rename. |
+| **P-5** | **Docker Internet topology.** One "internet" network with the relay container; each peer in its own "home" network behind a NAT router container (`iptables` MASQUERADE). Two NAT kinds: endpoint-independent mapping (hole punching works → direct) and a blocked-UDP variant (no direct path → relay). Faults reuse the harness: netem latency and loss, cuts, kill/restart, moving a peer to another home. No public Internet needed. |
+| **P-6** | **Profile mismatch is refused locally.** A `LOCAL_LAN` runtime refuses an `INTERNET` invite (and the reverse) before dialing, with a clear error, instead of a join that can never work. No wire change. |
+| **P-7** | **Same session protocol.** No message, field or hash changes for Phase 4 (MODE-004). The wire and hash freeze stays open (Q-5). |
+
+### Answered by the owner (2026-12-21)
+
+| ID | Answer | Recorded as |
+|---|---|---|
+| Q-1 | **The app must choose its relays.** No silent default. `RelayConfig::IrohPublic` (n0's public relays) is an explicit option documented as development-only; production games list their own relays. | NET-009 |
+| Q-2 | **All four approved:** Iroh's `test-utils` dev feature (in-process relay), a relay Docker image from `iroh-relay` 1.7, NAT router containers, and an opt-in smoke test through n0's public relays (`TN_PUBLIC_RELAY=1`, never in CI). | TEST-012 |
+| Q-3 | **Routes plus the game's other relays** (option a+ of "Dynamic IPs and routes" below). No address lookup service and nothing published outside. A device that cannot reach a player at the relay URL it holds tries that player's `EndpointId` at each other relay in the game's list. Verified against Iroh in M16; if Iroh cannot do it, the owner is told and it falls back to routes only. | NET-010 |
+| Q-4 | **Refuse** (option a): wait up to 10 s for the relay, then `InviteNotReady` and no invite. Approved as part of P-2. | PLAN-P4-001 |
+| Plan | **Approved as written:** proposals P-1 to P-7 and milestones M16 to M19. Q-5 (wire and hash freeze) stays open until before the first release to other people. | PLAN-P4-001 |
+
+### Dynamic IPs and routes (background for Q-3)
+
+Most players are on mobile data (Jio, Airtel: carrier-grade NAT, the public IPv4 address shared and changing; Jio also gives IPv6) or home Wi-Fi (a router with a dynamic public IP that changes on reconnect or every day or so). What that means for TurnNet:
+
+- **A route is an identity plus hints.** It holds the Iroh `EndpointId` (a key that never changes while the app runs), the device's **home relay URL**, and its direct addresses. Connections are tied to the `EndpointId`, never to an IP.
+- **The relay URL is what keeps a player reachable.** Every device keeps an outgoing connection to its home relay, which works behind any NAT, including carrier-grade NAT. Others reach it by sending to its `EndpointId` through that relay, wherever the device is now. When its IP changes, it reconnects to the same relay, so the relay URL in everyone's route stays valid.
+- **Direct addresses are only hints and may go stale.** Iroh learns each side's current addresses live, over the relay, and punches a direct path from those. A stale address in a route costs nothing.
+- **An IP change mid-game** (Wi-Fi to mobile data, a tower handover, a router reconnect): the QUIC connection keeps going over the relay at once, then Iroh tries a new direct path. Expect a stall of well under the 8 s before TurnNet suspects a host. M18 measures it. The route update (P-3, REC-012) shares the new addresses, but reachability does not depend on it.
+- **Mobile data will often be relayed.** Carrier-grade NAT often defeats hole punching on IPv4. Two players with IPv6 (common on Jio) may still connect directly. Home Wi-Fi usually punches through. Relayed play is fine for card games and Ludo: a few small messages a minute.
+- **When the home relay changes.** Iroh picks the lowest-latency relay in the game's list. It switches only when that relay becomes unreachable, or when another is clearly faster (below two-thirds of the current latency; Iroh 1.7 `net_report`). With one relay in the list, it never changes. The new relay URL then reaches the others in a route update over the live connections.
+- **The case routes alone cannot recover.** A player whose home relay changed while every link was down (for example, the relay itself went away during a long outage) cannot be found until it dials the others itself. It can, because it holds their routes, and the members redial too (REC-009, REC-012). A session is lost only if every player's relay changed while all links were down: the Internet form of LAN-009.
+
+What each Q-3 option adds for that last case:
+
+- **(a) Routes only:** nothing more; that case is accepted as a known limit, as on LAN.
+- **(a+) Routes plus every relay in the game's list:** every player of a game uses the same relay list (NET-009). A device that cannot reach a player at the relay URL it holds tries that player's `EndpointId` at each other relay in the list. No outside service is used. Iroh's support for this is to be verified in M16; if it does not work, this falls back to (a).
+- **(b) Iroh DNS/pkarr lookup:** each device publishes its relay URL and addresses (signed) to n0's DNS service, and others look it up by `EndpointId`. This covers the case fully, but uses one more outside service, and a player's addresses become visible there.
+
+### Questions for the owner [Q-n] (answer before the milestone that needs them)
+
+| ID | Question | Options | Recommendation | Needed by |
+|---|---|---|---|---|
+| **Q-1** | Default relays when the app sets none | (a) No default: the app must pass a `RelayConfig`; `IrohPublic` is an explicit choice documented as development-only. (b) Default to n0's public relays when none is given. (c) Only `Custom` relays; no n0 option at all. | (a): honours NET-003 (no hard-coded vendor) while keeping development easy. | M16 |
+| **Q-2** | Test infrastructure | Adds: Iroh's `test-utils` feature as a dev-dependency (an in-process relay for tests); a relay Docker image built from `iroh-relay` 1.7 (`server` feature); NAT router containers; and an opt-in smoke test against n0's public relays, which sends traffic to an outside service. | Approve all four; the n0 smoke test runs only when asked (`TN_PUBLIC_RELAY=1`), never in CI. | M16 (test-utils), M17 (Docker) |
+| **Q-3** | Address lookup service (see "Dynamic IPs and routes" above) | (a) Routes only (P-3). (a+) Routes plus trying the game's other relays. (b) Also Iroh's DNS/pkarr lookup (n0). | (a+): covers a changed home relay with no outside service; if Iroh cannot do it, (a). | M16 |
+| **Q-4** | An invite when the endpoint is not online yet | (a) Wait up to 10 s, then refuse (`InviteNotReady`). (b) Wait, then create a direct-only invite anyway. | (a): a direct-only invite usually fails across NATs and the user would not know why. | M16 |
+| **Q-5** | Wire and hash freeze | Players on the Internet install at different times, so mixed builds are likelier than on one Wi-Fi. (a) Freeze at the end of Phase 4, with a clear protocol-version refusal. (b) At the end of the Android plan. (c) Now. | (b) unless an outside release happens first; Phase 4 needs no wire change (P-7). | before the first release to other people |
+
+---
+
+## 3. Repository layout after M19
+
+```text
+iroh/src/
+  runtime.rs          Profile::Internet, InternetConfig, RelayConfig (P-1), invite readiness (P-2)
+  handle.rs           PathKind::Direct (P-4), InviteNotReady
+iroh/tests/
+  internet.rs         in-process: in-process relay, direct and relay-only joins, readiness, mismatch
+docker/
+  relay.Dockerfile    iroh-relay 1.7 (dev mode, plain HTTP on the test network)
+  nat.Dockerfile      NAT router (iptables), two NAT kinds (P-5)
+  internet.sh         Internet scenarios: play, migration, restart, path changes, soak
+docs/
+  Phase4_Implementation_Plan.md   this plan, with "as built" sections
+```
+
+`turnnet-core` and `turnnet-sim` are not expected to change.
+
+---
+
+## 4. Test plan
+
+Every milestone runs the four project checks (fmt, clippy `-D warnings`, `cargo test --workspace`, and with `unredacted-debug`), `iroh/offline-test.sh` (Local LAN must still never touch the Internet), and the existing Docker LAN suites (`play`, `faults`, `discover`, `offline`).
+
+| Area | In-process (`iroh/tests/internet.rs`) | Docker (`docker/internet.sh`) |
+|---|---|---|
+| Join by invite | 2–8 players through an in-process relay; invite carries the relay URL | 2, 4, 8 peers in separate NATed homes |
+| Direct path | loopback direct path reported as `Direct` | hole punching through endpoint-independent NAT: every pair ends `Direct` |
+| Relay fallback | route with only the relay URL: play works, path is `Relayed` | blocked-UDP NAT: every pair `Relayed`, play works |
+| Readiness | no relay reachable → `InviteNotReady` within the timeout; relay up → invite at once | relay container started late |
+| Path changes | relay restart while direct; direct lost → relay | UDP blocked mid-game (direct → relay), unblocked (→ direct); a peer moves to another home (new public address) |
+| Every address at once | — | every peer moves home at once: the game continues through the relays (P-3) |
+| Home relay changed while cut off | a member's relay is stopped while it is cut off, so it re-homes on another relay: the others find it through the relay list (NET-010) | the same with two relay containers |
+| Host death / migration | host aborted mid-game over relay-only paths | host container killed at 2, 4, 8; split by cutting the relay and UDP for less and more than the election timeout; fencing |
+| Restart | restore from blob, rebinding over the relay | kill + restart from blob behind NAT |
+| Mesh cost | — | at 8: 28 connections per peer pair counted; idle bytes per minute; relay vs direct bytes |
+| Refusals | profile mismatch (P-6); bad relay URL; expired and used-up invites | — |
+| Soak | — | seeded fault soak on the Internet topology, as M15 |
+| Real Internet | — | opt-in: two processes on the dev machine through n0's public relays, relay-only route (Q-2) |
+
+Not testable here: real home routers and carrier-grade NAT, mobile networks, phones. Every summary says so.
+
+---
+
+## 5. Milestones
+
+| M | Content | Exit check |
+|---|---|---|
+| M16 | `Profile::Internet`, `RelayConfig`, relay-enabled endpoint (P-1); invite readiness (P-2); routes with relay URLs; relay-list fallback, first proved possible in Iroh (NET-010); `PathKind::Direct` (P-4); profile mismatch (P-6); in-process tests with Iroh's test relay | in-process join and play at every count 2–8 through a relay, direct and relay-only; readiness and refusal paths; LAN suites unchanged |
+| M17 | Docker Internet harness: relay image, NAT routers, homes (P-5); direct-through-NAT and relay-only play | smoke test of the harness itself; join and play at 2, 4, 8 with every path `Direct`, then every path `Relayed` |
+| M18 | Path changes, remote migration and recovery (steps 30–32): direct ↔ relay, moving homes, every address at once, host death, splits and fencing, restart from blob; Internet fault soak | the scenarios of §4 at 2, 4, 8; soak over many seeds with no unexplained failure |
+| M19 | Internet acceptance: Spec §65 "Internet" checklist, 8-player mesh measurements (§61), opt-in public-relay smoke, docs sync and "Phase 4 summary" | every §65 Internet item that needs no phone ✅ or explained; **Phase 4 done**; then write the Android plan (ROAD-004) |
+
+Each milestone ends with an "as built: deviations" section here.
+
+---
+
+## 6. Risks
+
+- **Docker NAT is not a real router.** Linux MASQUERADE behaves like an easy, endpoint-independent NAT. Hard NATs, carrier-grade NAT and mobile networks need real networks; the opt-in public-relay test and, later, phones cover part of it.
+- **Hole punching depends on the relay.** Iroh learns each peer's public address through its relay. A relay that is down at join time means no invite (P-2) and, for new pairs, no direct path until it is back.
+- **n0's public relays** have no service guarantee and may rate-limit; they are for development only (Q-1).
+- **Relay version coupling.** The relay image must match the Iroh version (1.7); upgrading Iroh upgrades both.
+- **Mesh cost at 8 over relays.** 28 relayed connections share each peer's relay link; M19 measures it. If it is too costly, changing the topology is an architecture decision for the owner (Spec §61).

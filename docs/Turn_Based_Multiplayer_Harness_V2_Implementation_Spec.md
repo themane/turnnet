@@ -2069,6 +2069,8 @@ Implement in this order.
 15. reconnect + route rebinding + recovery blob.
 
 > **Order amended (2026-12-20, Decisions ROAD-001, ROAD-002, TEST-010):** after Phase 1 the work runs Phase 2 → Phase 3 → Phase 5 for Android and Local LAN only → Phase 4 → the rest of Phase 5 (iOS, Internet matrix) → Phase 6 → Phase 7. A Docker multi-process harness is built before Phase 2 code. The phase contents below are unchanged.
+>
+> **Order amended again (2026-12-21, Decisions ROAD-004):** after Phase 3 the work runs Phase 4 (Internet) → Phase 5 for Android (`LOCAL_LAN` and `INTERNET`) → the rest of Phase 5 (iOS) → Phase 6 → Phase 7. Plan: `Phase4_Implementation_Plan.md`.
 
 ## Phase 2 - Iroh core transport
 

@@ -19,8 +19,9 @@ turn-based games (2–8 players) on Android and iOS.
   invite. Offline LAN acceptance runs 2–8 Docker containers behind a router with no
   Internet: discovery, play, a member restored from its blob, host death and migration,
   and a seeded fault soak, with no packet leaving the LAN and no relayed path. **Next:**
-  the Android SDK plan. See
-  [docs/Phase2_3_Implementation_Plan.md](docs/Phase2_3_Implementation_Plan.md).
+  Internet play (Phase 4), then the Android SDK. See
+  [docs/Phase2_3_Implementation_Plan.md](docs/Phase2_3_Implementation_Plan.md) and
+  [docs/Phase4_Implementation_Plan.md](docs/Phase4_Implementation_Plan.md).
 
 ## Using TurnNet in your game
 
@@ -35,7 +36,7 @@ information, recovery, invites, configuration, testing, and a checklist.
 
 > Phases 1 to 3 (M1 to M15) are complete: the session core, the simulator, and the Iroh
 > runtime for the same Wi-Fi/LAN with no Internet, joining by discovery or invite. Not yet:
-> phones (the Android SDK comes next), Internet play, same room.
+> Internet play (next), phones (the Android SDK after it), same room.
 
 ## Building
 
