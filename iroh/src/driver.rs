@@ -153,6 +153,9 @@ impl Driver {
                     Some(Request::ExportBlob(tx)) => {
                         let _ = tx.send(self.core.export_recovery_blob());
                     }
+                    Some(Request::ExportResume(tx)) => {
+                        let _ = tx.send(self.core.export_resume_blob());
+                    }
                 },
                 Some(ev) = self.link_rx.recv() => self.on_link_event(ev),
                 // The core ignores a route equal to its current one.

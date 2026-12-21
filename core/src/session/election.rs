@@ -672,6 +672,18 @@ impl SessionCore {
             return;
         }
         let base = p.base;
+        // Never activate below our own head (HM-019): the acknowledgements were
+        // for a state we have moved past. Propose again at the head.
+        let at_head = self
+            .session
+            .as_ref()
+            .is_some_and(|s| base.holds(&head_of(s.chain.head())));
+        if !at_head {
+            if let Some(p) = self.election.as_mut().and_then(|e| e.proposal.as_mut()) {
+                p.acks.clear();
+            }
+            return self.propose(cx);
+        }
         self.activate(cx, base);
     }
 
@@ -1094,6 +1106,23 @@ impl SessionCore {
             SessionState::HostSuspected | SessionState::Interrupted
         );
         if cancel {
+            self.election = None;
+            self.state = SessionState::ConnectedClient;
+        }
+    }
+
+    /// We just adopted new commits from the host we suspect (HM-019, found by
+    /// the M15 soak): it is alive and still committing, so every view,
+    /// proposal and acknowledgement of this election is below our head and
+    /// stale. Call the election off at any stage short of activation, and
+    /// follow the host again. A restarted host is a voter, not an authority,
+    /// so its elections stay (`host_is_returning`).
+    pub(super) fn election_overtaken(&mut self) {
+        let host = self.current_host();
+        let stale = self.election.as_ref().is_some_and(|e| {
+            Some(e.suspected) == host && !e.host_returned && !e.views.contains_key(&e.suspected)
+        });
+        if stale && !self.is_host() {
             self.election = None;
             self.state = SessionState::ConnectedClient;
         }

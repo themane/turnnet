@@ -669,6 +669,26 @@ impl SimWorld {
         self.scanning.remove(&node);
     }
 
+    /// Process death as a peer on a real network sees it (M15): `node`
+    /// stops, but nobody is told. The other ends of its links stay up and
+    /// frames sent on them vanish, as on a QUIC connection to a killed process
+    /// until its idle timeout; only the remote core's own liveness checks
+    /// notice. [`kill`](Self::kill) instead closes the links at once.
+    pub fn kill_silently(&mut self, node: NodeId) {
+        self.nodes[node.0 as usize].alive = false;
+        let mine: Vec<(NodeId, LinkId)> = self
+            .ends
+            .keys()
+            .filter(|(n, _)| *n == node)
+            .copied()
+            .collect();
+        for key in mine {
+            self.ends.remove(&key);
+        }
+        self.drop_advertisement(node);
+        self.scanning.remove(&node);
+    }
+
     // ---- running ----
 
     /// Processes the next event. Returns `false` when the queue is empty.

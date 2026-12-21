@@ -23,7 +23,8 @@
 #            (loss, member cut, host isolation below or past the election
 #            timeout, member restart from its blob, address change, host
 #            death); passes when every survivor ends with the same head and
-#            nothing left the LAN. Seeded: TN_SOAK_SEED, TN_SOAK_ROUNDS.
+#            nothing left the LAN. Seeded: TN_SOAK_SEED, TN_SOAK_ROUNDS;
+#            TN_LOG_DIR keeps the full peer logs of a failed round.
 #
 # Usage: docker/offline.sh [scenario...] [-- counts...]
 #   default: control accept soak; accept at 2 3 4 5 6 7 8
@@ -219,6 +220,11 @@ soak_round() { # seed
   start_game "$n" "$moves" "$rm" "$mode" || { tn_down; return 1; }
   for k in 1 2 3; do
     wait_moves 1 $((k * 2)) 60 || true
+    # A fault after the host has ended the game tests nothing: a device
+    # restored then finds no one (seed 1023 did this before the guard).
+    if log_has 1 DONE || log_has 1 ENDED; then
+      desc+=("(the game was over before fault $k)"); break
+    fi
     # The host is killed for good only as the last fault, and only when two
     # or more would survive (one survivor cannot elect, HM-011).
     f=$((RANDOM % 6))
@@ -240,7 +246,17 @@ soak_round() { # seed
          restore_peer "$i" "$moves" "$rm"
          tn_peer_wait "$i" 60 "RECONNECTED\|FAIL" || true ;;
       4) desc+=("move: peer $i changes address")
-         [[ -n $(docker network ls -q --filter "name=^${TN_NET2}$") ]] || tn_net2_join "$n"
+         # Everyone gains an address on a second network first, and waits
+         # until the others have it, as in faults.sh `move`; only then does
+         # the mover leave the first one. (Everyone changing address at the
+         # same moment is a different case: plan, "M15 as built".)
+         tn_net2_join "$n"
+         for ((j = 1; j <= n; j++)); do tn_peer_wait "$j" 30 ROUTE_CHANGED || true; done
+         sleep 3
+         # The wait above can outlast the game (seed 2041).
+         if log_has 1 DONE || log_has 1 ENDED; then
+           desc+=("(the game was over before the mover left)"); break
+         fi
          tn_net1_leave "$i" ;;
       5) desc+=("hostkill: container 1 killed for good")
          kill_peer 1; killed=1 ;;
@@ -256,6 +272,11 @@ soak_round() { # seed
   all_agree "$moves" "${alive[@]}" || rc=1
   direct_only "${alive[@]}" || rc=1
   nothing_left_lan "$n" || rc=1
+  # TN_LOG_DIR=dir keeps every peer's full log of a failed round there.
+  if (( rc )) && [[ -n ${TN_LOG_DIR:-} ]]; then
+    mkdir -p "$TN_LOG_DIR"
+    for ((i = 1; i <= n; i++)); do tn_peer_log "$i" >"$TN_LOG_DIR/soak-$seed-peer$i.log"; done
+  fi
   tn_down
   return $rc
 }

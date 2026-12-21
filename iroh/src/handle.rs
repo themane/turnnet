@@ -120,6 +120,7 @@ pub struct Snapshot {
 pub(crate) enum Request {
     Command(Command),
     ExportBlob(oneshot::Sender<Option<Vec<u8>>>),
+    ExportResume(oneshot::Sender<Option<Vec<u8>>>),
     /// Stop like a process death: links dropped without flushing.
     Abort,
 }
@@ -140,6 +141,7 @@ impl std::fmt::Debug for Request {
         match self {
             Self::Command(c) => f.debug_tuple("Command").field(c).finish(),
             Self::ExportBlob(_) => f.write_str("ExportBlob"),
+            Self::ExportResume(_) => f.write_str("ExportResume"),
             Self::Abort => f.write_str("Abort"),
         }
     }
@@ -205,6 +207,18 @@ impl SessionHandle {
         let (tx, rx) = oneshot::channel();
         self.requests
             .send(Request::ExportBlob(tx))
+            .map_err(|_| SessionClosed)?;
+        rx.await.map_err(|_| SessionClosed)
+    }
+
+    /// The host's resume blob for continuing a dropped game in a new session
+    /// (Decisions RES-001); `None` unless this device is the current host.
+    /// Export it before ending the session, then decode it with
+    /// `ResumedGame::decode` and pass `create_options` to `create_session`.
+    pub async fn export_resume_blob(&self) -> Result<Option<Vec<u8>>, SessionClosed> {
+        let (tx, rx) = oneshot::channel();
+        self.requests
+            .send(Request::ExportResume(tx))
             .map_err(|_| SessionClosed)?;
         rx.await.map_err(|_| SessionClosed)
     }

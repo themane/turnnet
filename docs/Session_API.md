@@ -270,9 +270,12 @@ pub fn known_route(&self, peer: PeerId) -> Option<(&RouteDescriptor, u64)>;  // 
 pub fn invite_uses(&self, id: InviteId) -> Option<u32>;    // host that issued it
 pub fn next_deadline(&self) -> Option<Millis>;
 pub fn export_recovery_blob(&self) -> Option<Vec<u8>>;     // M7; None without a live session
+pub fn export_resume_blob(&self) -> Option<Vec<u8>>;       // RES-001; current host only
 ```
 
 `export_recovery_blob()` *(M7, D15)* returns the bytes to persist for process-death recovery: a versioned protobuf `RecoveryBlobV1` ([protocol.md](protocol.md) §3.9). It contains the **reconnect secret**; store it in secure platform storage (REC-003). TurnNet does not encrypt it. There is no event for "blob changed": save it after `StateCommitted`, `PeerJoined`/`PeerLeft`, `PeerRouteChanged`, `HostChanged` and after each `SubmitAction`. A blob that is a little old still restores; the peer catches up from the host.
+
+`export_resume_blob()` *(RES-001)* returns, on the current host only, a `ResumeBlobV1` for continuing a dropped game in a new session: the full authoritative state at the head, the old seats and the session settings. `None` on members, idle devices and ended sessions, so export it before `Command::End`. It holds hidden information but no secret. `ResumedGame::decode(&blob, &policy)` checks it (`ResumeError`: malformed, another version or policy, a state that does not match its hash, inconsistent seats or settings); `resumed.create_options(display_metadata)` gives the `CreateSessionOptions` for `SessionCore::create`. `resumed.seats` lists each old seat's peer id, join order and display metadata, for the game to match joiners.
 
 - Queries take `&self` and never change state.
 - `PeerView::acked_through` is the highest commit that member acknowledged; only the host knows it.

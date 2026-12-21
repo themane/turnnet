@@ -1361,6 +1361,20 @@ Applications choose persistence and use platform-appropriate secure storage for 
 
 Phase 1 as built: the blob is the protobuf `RecoveryBlobV1` (`version = 1`), obtained on demand (REC-007). `restore` validates version, policy, chain, roster, membership, secret and head state before using anything. A former host restored while other members are active does not resume authority from the blob, which may be older than its last commit: the members elect a host for a new term with it as a voter (REC-008). A former host that was alone resumes hosting.
 
+## 36.1 Continuing a dropped game (RES-001)
+
+When a game is dropped (for example every device changed address at once, LAN-009), the host still holds the authoritative state. Public API:
+
+```text
+export_resume_blob() -> bytes?          // current host only
+ResumedGame::decode(blob, policy) -> ResumedGame | ResumeError
+ResumedGame::create_options(display_metadata) -> CreateSessionOptions
+```
+
+The resume blob (`ResumeBlobV1`, local only, never on the wire) holds the full authoritative state at the head with its logical hash, the old session id and host, `app_id`, `max_players`, join policy, play profile, policy id, and every active seat (old peer id, join order, display metadata). It holds hidden information and no reconnect secret.
+
+The host's app ends the old session and creates a new one from `create_options`: new session id, new peer ids, the same state. Players join by hand (invite, QR or discovery); TurnNet never resumes by itself. Matching joiners to old seats and moving seat data to the new peer ids is game logic, done with ordinary actions.
+
 # 37. Route updates
 
 Iroh endpoint addresses can change as network/relay conditions change.
@@ -2073,6 +2087,8 @@ Implement in this order.
 ## Phase 3 - Local LAN
 
 > **Steps 23–24 built in M14 (2026-12-20).** Hosts publish on mDNS under the service `turnnet-v2` (LAN-007); clients probe each endpoint over `turnnet/2`; mDNS is not the endpoint's address resolver (LAN-008); LAN isolation is a diagnostic (LAN-005). Wire detail: protocol.md §5.6. As built: Phase 2–3 Plan, "M14 as built".
+>
+> **Steps 25–26 built in M15 (2026-12-21); Phase 3 done.** `docker/offline.sh` tests relay-disabled play, host migration and reconnect behind a LAN gateway with no uplink that counts every off-LAN packet (0 required). The soak found one election bug, fixed as HM-019 (Decisions §30): an election is called off once the suspected host's new commits are adopted. Owner decision LAN-009: every device changing address at once closes the game (no recovery; LAN-008 unchanged). RES-001: a dropped game continues in a new session from the host's resume blob (§36.1). Android/iOS hosting and joining (§65) waits for Phase 5. As built: Phase 2–3 Plan, "M15 as built" and "Phase 3 summary".
 
 23. mDNS address lookup integration.
 24. TurnNet session probe/advertisement.

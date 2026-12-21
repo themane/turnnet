@@ -532,3 +532,37 @@ message RecoveryBlobV1 {
   // Highest commit another peer acknowledged (C-13 orphan-tail rule).
   optional uint64 acked_through = 19;
 }
+
+// ---------------------------------------------------------------------------
+// Resume blob (RES-001, owner decision 2026-12-21). Exported by the host of a
+// dropped game and used to start a new session from its state. Stored by the
+// app, never sent on the wire. Holds the full authoritative state, hidden
+// information included, but no reconnect secret.
+// ---------------------------------------------------------------------------
+
+message ResumeSeat {
+  bytes peer_id = 1;
+  uint32 join_order = 2;
+  bytes display_metadata = 3;
+}
+
+message ResumeBlobV1 {
+  // Always 1 for this message.
+  uint32 version = 1;
+  bytes previous_session_id = 2;
+  bytes previous_host_peer_id = 3;
+  bytes app_id = 4;
+  uint32 max_players = 5;
+  bool requires_capability = 6;
+  // 1 = local LAN, 2 = Internet (as in TurnNetInvite).
+  uint32 play_profile = 7;
+  uint32 policy_id = 8;
+  // The head commit the state belongs to.
+  uint64 commit_index = 9;
+  uint64 state_version = 10;
+  // The host's authoritative state at that commit, and its logical hash.
+  bytes game_state = 11;
+  bytes logical_state_hash = 12;
+  // Every active member at that commit, the host included, in join order.
+  repeated ResumeSeat seats = 13;
+}

@@ -38,6 +38,8 @@ The winner sends `HOST_PROPOSE`. A member acknowledges (`HOST_ACK`) if the propo
 
 If a round stalls (`election_round_timeout`), the unresponsive candidate is skipped for that round and the next one is tried. `HostMigrationFailed` reports each failed round.
 
+**The host comes back in time (HM-019, M15).** A heartbeat from the suspected host calls the election off while nothing has been proposed or acknowledged. Once something has, the election goes on, unless the device adopts new commits from that host. Then the host is plainly alive, every proposal and acknowledgement is below the device's head, and the election is called off at any stage short of activation. A candidate also never activates on a base below its own head: it proposes again at the head. If the host returns but commits nothing new, the candidate may still activate, and the returning host follows it, since it holds the base and nothing after it (§5, "Compatible").
+
 ## 4. After the election
 
 - The new host sends `HOST_ANNOUNCE` with its term and base. Members check the base against their own chain (§5), follow, and become `ConnectedClient`. `HostChanged` is raised.
@@ -105,5 +107,6 @@ All in `sim/tests/`, at 2–8 players over several seeds, with the invariant che
 - `conflict.rs`: same-term dual host, incompatible higher term, partition branches fence and never merge;
 - `lifecycle.rs`: background host, `host_capable` flips;
 - `soak_findings.rs`: the D21–D23 cases, scripted;
+- `stale_election.rs`: the host returns after a proposal and an acknowledgement, at 4–8 players (HM-019);
 - `reorder.rs`: host death with reordered frames;
 - `chaos.rs`: random schedules of kills, restarts, splits and noise; 1 000 seeds under `--ignored`.

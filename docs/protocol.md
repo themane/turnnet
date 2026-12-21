@@ -213,6 +213,8 @@ No wire change: these use the M7 messages.
 | `pending_actions` | `action_id`, payload and expected context of each unresolved action |
 | `policy_id`, `display_metadata`, `play_profile`, `acked_through` | Policy check, client options, and the C-13 ACK mark |
 
+**Resume blob (RES-001).** `ResumeBlobV1` is also local only, written by the current host for continuing a dropped game in a new session. Fields: `version` (1), `previous_session_id`, `previous_host_peer_id`, `app_id`, `max_players`, `requires_capability`, `play_profile`, `policy_id`, `commit_index` and `state_version` of the head, `game_state` (the host's authoritative state) and its `logical_state_hash`, and `seats` (`ResumeSeat`: `peer_id`, `join_order`, `display_metadata`, every active member in join order). No secret. Nothing in it is sent; the new session is created with `game_state` as its initial state.
+
 Restore validates the version, policy id, chain hashes, roster hash, membership, secret and the head state (as a follower would) before using anything. A former host with other members comes back as a voter, not as host; a former host that was alone resumes hosting.
 
 **Grace periods.** The host raises `PeerReconnectGraceExpired` once per outage for a member unreachable for `reconnect_grace_period` (C-6). A device that is `Interrupted` for that long ends with `NoSurvivors` (C-7); one still `Reconnecting` ends with `ReconnectFailed` (D13).
