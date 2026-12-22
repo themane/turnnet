@@ -312,3 +312,31 @@ No Rust change in M21: the facade of M20 already covered every runtime call, so 
 - `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`: pass. `cargo test --workspace`: 402 passed; with `unredacted-debug`: 399 passed.
 
 **Not tested in M22:** a phone hosting for a desktop peer and joining one (the M22 exit check on a phone; no phones were reachable, see the owner instructions above); real Wi-Fi ↔ mobile data switches; Android 17's permission on a phone.
+
+## M23 as built (2026-12-22)
+
+**What exists**
+
+- **The phone matrix scripts** (`platform/android/device-tests/`, see its README for setup and the checklist):
+  - `matrix.sh lan|internet`: games at 2, 4 and 8 with every attached phone, filled up with desktop `turnnet-peer` processes; each count once with a phone host and once with a desktop host. Every player must end with the same commit hash.
+  - `faults.sh`: Spec §58 faults on a phone mid-game: airplane mode, background and foreground, process kill and restore from the blob, Wi-Fi ↔ mobile data (Internet), a phone host's death, a desktop host's death.
+  - `measure.sh`: idle data, battery (`batterystats`), CPU and memory of the sample app at 8 players (Spec §61).
+- `turnnet-peer --relay n0`: n0's public relays (development only), so desktop peers can join phones on the Internet without a relay of the owner's.
+
+**Not tested in M23 (no phones reachable): every phone row of §4.** The scripts were checked on the emulator only: the M22 game (a desktop host, the emulator joining) runs through the same `tn_game` helper the matrix uses. The M23 exit check (the phone rows for LAN and Internet at 2, 4 and 8) is open until the owner runs the checklist in `platform/android/device-tests/README.md`.
+
+### Phase 5 Android summary (M20–M23)
+
+**Done and tested on the desktop and the emulator**
+
+- Kotlin SDK: `turnnet-kotlin` (plain JVM, also for desktop Kotlin/Java apps) and `turnnet-android` (AAR, `arm64-v8a` and `x86_64`, `minSdk` 26) over the Rust runtime through UniFFI. Both play profiles, every runtime call, typed errors, Kotlin game adapters and hidden-state policies, recovery and resume blobs.
+- Android integration: network changes passed to Iroh, a multicast lock only while mDNS runs, foreground and background reported to the session, the runtime permissions including Android 17's `ACCESS_LOCAL_NETWORK`.
+- Tests: 41 Kotlin/JVM tests at 2–8 players, LAN and Internet, including Kotlin↔Rust games in both directions; Rust tests of the bindings; 2 Android JVM tests; 8 instrumented tests on the API 37 emulator; a desktop-hosted LAN game joined from the emulator.
+- Desktop unchanged: `turnnet-core` and `turnnet-iroh` changed only by additions (`SessionHandle::into_parts`, `TurnNetRuntime::network_changed`); every earlier test passes unchanged.
+
+**Not done or not tested**
+
+- **Phones: nothing has run on a phone yet.** That covers LAN and Internet games mixing phones and desktop peers, network switches, airplane mode, background, kill and restore, host death on a phone, measurements, discovery between phones, Android 17's permission on a phone, and phone makers' battery savers.
+- Windows and macOS: built and tested only in the new CI jobs, which have not run yet (they run on GitHub when the PR is opened); never run on the owner's Windows machine or Mac.
+- A JVM desktop app outside the test suite (packaging the jar for another machine).
+- iOS (after this plan, ROAD-005).

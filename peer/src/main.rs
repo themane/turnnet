@@ -57,7 +57,8 @@
 //!                        a plain Iroh endpoint (not a TurnNet host) on mDNS
 //! common: [--bind ADDR] [--timeout S] [--blob PATH] [--remove-after S] [--move-delay MS]
 //!         [--pad BYTES] [--app NAME] [--name NAME]
-//!         [--relay URL]...  Internet profile with these relays (repeatable, M17)
+//!         [--relay URL]...  Internet profile with these relays (repeatable, M17);
+//!                           `--relay n0`: n0's public relays (development only)
 //!         [--invite-wait MS] Internet: how long an invite waits for the relay
 //!
 //! `--app` sets the app id (default the counter app); `--name` the host's
@@ -139,7 +140,14 @@ impl Args {
         if self.relays.is_empty() {
             return Profile::LocalLan;
         }
-        let mut c = InternetConfig::new(RelayConfig::Custom(self.relays.clone()));
+        // `--relay n0`: n0's public relays, for development only (NET-009;
+        // the Android device tests, M23).
+        let relays = if self.relays == ["n0"] {
+            RelayConfig::IrohPublic
+        } else {
+            RelayConfig::Custom(self.relays.clone())
+        };
+        let mut c = InternetConfig::new(relays);
         if let Some(ms) = self.invite_wait_ms {
             c.invite_ready_timeout_ms = ms;
         }
