@@ -1237,11 +1237,11 @@ References:
   - Wi-Fi Aware (Android 10+): one PSK data path per pair with a TCP socket;
   - the fallback rule: Nearby, then Aware.
 - **Tests:** Rust in-process tests over a fake platform transport; JVM tests run whole games through the real adapters over fake Nearby and Wi-Fi Aware networks; tests on the API 37 emulator.
+- **HM-020 (implemented after M28):** every peer takes a member's `host_capable` from the `Capabilities` of the `HELLO` (or `JOIN_REQUEST`) its link opened with; heartbeats still update it. A host that leaves right after a join or a reconnect now hands over instead of ending the game (`NO_ELIGIBLE_HOST`). No wire change.
 
 Open items:
 
 - every phone row of the plan (the M23 matrix, the M25 Nearby spike, same room on phones, Android 17's permission on a phone);
-- HM-020 (approved, not implemented): a host learns `host_capable` from the join or reconnect `Capabilities`, so a host leaving right after a join still finds a successor;
 - HM-021 (accepted limitation): a member that misses `SESSION_END` while re-linking ends as `NoSurvivors`, with the final state;
 - iOS (ROAD-005);
 - Phase 7.

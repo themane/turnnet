@@ -1026,6 +1026,8 @@ Derived from:
 - ability to advertise/accept/dial as required;
 - resource health.
 
+As built (HM-020): a peer learns another member's `host_capable` from the `Capabilities` in the `HELLO` (or `JOIN_REQUEST`) its link opened with, then from every heartbeat. So a host that hands over right after a join or a reconnect already knows who can take over.
+
 ## 24.2 `migration_eligible`
 
 Derived from the state replication policy and latest commit.

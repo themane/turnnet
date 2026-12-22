@@ -585,7 +585,7 @@ Recorded as an open end-of-game edge for the owner (Phase 7 hardening): a member
 
 1. **Every phone row of §4.** No phone was reachable. The owner's devices (Q-6): Galaxy S26 Ultra, Galaxy S21, a OnePlus phone, Galaxy Tab S8 Ultra. Run `platform/android/device-tests/` in order: `matrix.sh lan`, `matrix.sh internet`, `faults.sh`, `measure.sh`, then `nearby-spike.sh` and `sameroom.sh` (Nearby, then `TN_ROOM=aware`). The README there says what each run must show. The scripts report each device's Android version and Wi-Fi Aware support.
 2. **The Nearby mesh limit (plan §6)**: unknown until `nearby-spike.sh` runs. If phones hold fewer than (players − 1) connections, the options (for example host-only links in same room, or `P2P_STAR`) are an architecture decision for the owner.
-3. **The core finding of M26:** a host that leaves before its members' first heartbeat finds no eligible successor and ends the session for everyone. **Owner decision (2026-12-22): fix it** by taking `host_capable` from the join or reconnect `Capabilities` (Decisions HM-020). Not implemented in this branch; it is the next session's first task.
+3. **The core finding of M26:** a host that leaves before its members' first heartbeat finds no eligible successor and ends the session for everyone. **Owner decision (2026-12-22): fix it** by taking `host_capable` from the join or reconnect `Capabilities` (Decisions HM-020). **Done** in the finalization below.
 4. **Windows and macOS:** the new CI jobs run when the PR opens; nothing has run on the owner's Windows machine or Mac.
 5. **Android 17's local-network permission on a phone** (the emulator did not block LAN play without it).
 6. **An end-of-game edge seen once in the M26 soak:** a member that misses `SESSION_END` while re-linking ends as `NoSurvivors`, with the right final state, rather than `Ended`. It did not come back in 3 re-runs of the seed. **Owner decision (2026-12-22): accepted as a documented limitation** (Decisions HM-021); the Docker offline soak may still flag it rarely.
@@ -603,3 +603,37 @@ Run on the M28 commit in a separate worktree; stopped early at the owner's reque
 | `docker/discover.sh` | 54 checks ok |
 | `docker/offline.sh`, `docker/internet.sh` | **not run at M28** (stopped); both ran at M26 on the same Rust code |
 | Emulator (API 37) | 9 instrumented tests and 3 Android unit tests pass |
+
+## Finalization as built (2026-12-22)
+
+**HM-020 is implemented.** No wire change; `turnnet-core` only.
+
+- A link keeps the `host_capable` its `HELLO` `Capabilities` carried (a `JOIN_REQUEST`'s own `Capabilities` override it for a join). When the link is bound to a member, that value becomes the member's `host_capable`. Heartbeats still update it afterwards.
+- **Deviation (internal, no question needed):** HM-020 names the host admitting a join or accepting a reconnect. The code does this on every bound link, mesh links between members included. So a member that later becomes host also knows the others' `host_capable` before their heartbeats. Only the leaving host reads this value (`HOST_TRANSFER`), so nothing else changes.
+- The JVM tests of M26 still wait one heartbeat before the host leaves. They pass either way and were left as they are.
+
+**Tested** (`sim/tests/migration.rs`, 4 seeds each, invariant checker on every step):
+
+- `host_leave_right_after_join_hands_over_to_the_newcomer` at 2, 4 and 8. Only the last joiner can host, and its heartbeats to the host are dropped. The host leaves right after the join; the newcomer takes over at term 2; nobody ends; play goes on.
+- `host_leave_right_after_reconnect_hands_over` at 2, 4 and 8. The only member that can host is in the background, so it reports "not capable". It loses its links and comes back to the foreground, with its heartbeats to the host dropped. The host leaves as soon as the link is back, and the member takes over.
+- `host_leave_right_after_a_non_capable_join_ends_the_session` at 2, 4 and 8: a newcomer whose join says it cannot host is not chosen (`NoEligibleHost`).
+- `host_leave_skips_a_member_that_went_to_background` at 2, 4 and 8: heartbeats still override the join's value.
+- Without the core change, the first two tests fail and the other two pass.
+
+**Checks on the final code**
+
+| Check | Result |
+|---|---|
+| `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` | pass |
+| `cargo test --workspace` | 420 passed, 0 failed, 8 ignored |
+| `cargo test --workspace --features turnnet-core/unredacted-debug` | 417 passed, 0 failed, 8 ignored |
+| Kotlin/JVM (`:turnnet-kotlin:test`) | 80 passed |
+| `iroh/offline-test.sh` | 134 passed |
+| `docker/play.sh`, `faults.sh`, `discover.sh` | 16, 19 and 54 checks ok |
+| `docker/offline.sh` (with the soak) | 73 checks ok, 0 failed |
+| `docker/internet.sh` | 23 checks ok |
+| Emulator (API 37) | 9 instrumented tests and 3 Android unit tests pass |
+
+This also covers the two suites skipped at the M28 checkpoint (`offline`, `internet`).
+
+**Still open:** items 1, 2 and 4–7 of the Phases 5–6 summary (every phone row, the Nearby mesh limit, Windows and macOS runs, Android 17's permission on a phone, HM-021 as accepted, iOS and Phase 7).

@@ -162,6 +162,10 @@ impl SessionCore {
         if let Some(r) = reason {
             return self.reject_join(cx, link, r);
         }
+        // HM-020: the join's own `Capabilities` say whether it can host.
+        if let (Some(c), Some(l)) = (req.capabilities.as_ref(), self.links.get_mut(&link)) {
+            l.host_capable = Some(c.host_capable);
+        }
         if self.commit_join(cx, link, candidate, route, req.display_metadata)
             && let (Some(id), Some(s)) = (invite, self.session.as_mut())
         {

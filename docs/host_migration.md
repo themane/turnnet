@@ -103,7 +103,7 @@ Splits shorter than the election timeout do not fence: nobody elects, and the ho
 
 All in `sim/tests/`, at 2–8 players over several seeds, with the invariant checker after every step (at most one host per term, unless the two were elected on different sides of a split and fence within 20 s; followers of one host never disagree on a commit for more than 20 s without fencing):
 
-- `election.rs`, `migration.rs`: candidate rules, host death right after a commit and while a member is behind, repeated migration, transfer, old host returns;
+- `election.rs`, `migration.rs`: candidate rules, host death right after a commit and while a member is behind, repeated migration, transfer, old host returns; transfer right after a join or a reconnect, before any heartbeat (HM-020);
 - `conflict.rs`: same-term dual host, incompatible higher term, partition branches fence and never merge;
 - `lifecycle.rs`: background host, `host_capable` flips;
 - `soak_findings.rs`: the D21–D23 cases, scripted;

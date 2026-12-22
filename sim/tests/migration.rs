@@ -5,8 +5,10 @@ mod common;
 
 use common::*;
 use turnnet_core::config::SessionConfig;
+use turnnet_core::protocol::MessageType;
 use turnnet_core::session::{
-    Command, Diagnostic, MigrationFailure, SessionEndReason, SessionEvent, SessionState,
+    Command, Diagnostic, Lifecycle, MigrationFailure, PeerConnectivity, SessionEndReason,
+    SessionEvent, SessionState,
 };
 use turnnet_sim::{NodeId, SimWorld};
 
@@ -395,6 +397,176 @@ fn host_leave_without_successor_ends_the_session() {
                 assert!(w.run_until_pred(5_000, |w| ended(w, n).is_some()));
                 assert_eq!(ended(&w, n), Some(SessionEndReason::NoEligibleHost));
             }
+        }
+    }
+}
+
+// ---- HM-020: `host_capable` is known from the join and the reconnect ----
+
+/// Host plus `players - 1` members joined one after another; only the last
+/// joiner may host (`last_capable`). Returns right after the last join; the
+/// last joiner's heartbeats to the host are dropped.
+fn session_until_last_join(seed: u64, players: u32, last_capable: bool) -> (SimWorld, Vec<NodeId>) {
+    let mut w = SimWorld::new(seed);
+    let host = w.add_host(host_opts(8));
+    let mut nodes = vec![host];
+    let cannot = SessionConfig {
+        host_capable: false,
+        ..SessionConfig::default()
+    };
+    for _ in 2..players {
+        let c = w.add_client_with(client_opts(), cannot.clone());
+        join(&mut w, c);
+        nodes.push(c);
+    }
+    if players > 2 {
+        settle(&mut w, &nodes);
+        w.run_for(SessionConfig::default().heartbeat_interval_ms + 500);
+    }
+    let last = w.add_client_with(
+        client_opts(),
+        SessionConfig {
+            host_capable: last_capable,
+            ..SessionConfig::default()
+        },
+    );
+    // No heartbeat of the newcomer reaches the host: only its join can say
+    // whether it can host.
+    for _ in 0..50 {
+        w.drop_next(last, host, MessageType::Heartbeat);
+    }
+    join(&mut w, last);
+    nodes.push(last);
+    (w, nodes)
+}
+
+/// HM-020: the host leaves right after a member joins, before that member's
+/// first heartbeat. The host knows from the join that the newcomer can host,
+/// hands over to it, and nobody ends with `NoEligibleHost`.
+#[test]
+fn host_leave_right_after_join_hands_over_to_the_newcomer() {
+    for players in [2, 4, 8] {
+        for seed in seeds(7_200, players) {
+            let (mut w, nodes) = session_until_last_join(seed, players, true);
+            let (old, new) = (nodes[0], *nodes.last().unwrap());
+            w.command(old, Command::Leave);
+            assert!(w.run_until_pred(20_000, |w| ended(w, old).is_some()));
+            assert_eq!(ended(&w, old), Some(SessionEndReason::Left), "seed {seed}");
+            let rest = without(&nodes, &[old]);
+            assert!(
+                w.run_until_pred(30_000, |w| one_host(w, &rest, Some(old)) == Some(new)),
+                "seed {seed}: states {:?}, ended {:?}",
+                rest.iter().map(|n| state(&w, *n)).collect::<Vec<_>>(),
+                rest.iter().map(|n| ended(&w, *n)).collect::<Vec<_>>()
+            );
+            for &n in &rest {
+                assert_eq!(ended(&w, n), None, "seed {seed}");
+                assert_eq!(host_changes(&w, n), vec![(pid(&w, new), 2)]);
+            }
+            assert_eq!(w.node(new).core.info().unwrap().active_players, players - 1);
+            assert!(play(&mut w, new, &[1]).is_ok());
+            wait_converged(&mut w, &rest);
+            assert_eq!(counter(&w, new), 1);
+        }
+    }
+}
+
+/// HM-020, the other way: a newcomer whose join says it cannot host is not
+/// taken for a successor before its first heartbeat either.
+#[test]
+fn host_leave_right_after_a_non_capable_join_ends_the_session() {
+    for players in [2, 4, 8] {
+        for seed in seeds(7_300, players) {
+            let (mut w, nodes) = session_until_last_join(seed, players, false);
+            w.command(nodes[0], Command::Leave);
+            assert_eq!(ended(&w, nodes[0]), Some(SessionEndReason::Left));
+            for &n in &nodes[1..] {
+                assert!(w.run_until_pred(5_000, |w| ended(w, n).is_some()));
+                assert_eq!(
+                    ended(&w, n),
+                    Some(SessionEndReason::NoEligibleHost),
+                    "seed {seed}"
+                );
+            }
+        }
+    }
+}
+
+/// HM-020 on reconnect: the only member that can host was in the background
+/// (its heartbeats said "not capable"), lost its links, and comes back to
+/// the foreground. Its heartbeats to the host are dropped, so only the
+/// reconnect's `HELLO` can say it can host again; the host leaves as soon as
+/// the link is back.
+#[test]
+fn host_leave_right_after_reconnect_hands_over() {
+    for players in [2, 4, 8] {
+        for seed in seeds(7_400, players) {
+            let (mut w, nodes) = session_with(seed, players, |i| SessionConfig {
+                host_capable: i == 0 || i == players as usize - 1,
+                ..SessionConfig::default()
+            });
+            let (old, me) = (nodes[0], *nodes.last().unwrap());
+            w.command(me, Command::SetLifecycle(Lifecycle::Background));
+            w.run_for(SessionConfig::default().heartbeat_interval_ms + 500);
+            w.partition(&[&[me], &without(&nodes, &[me])]);
+            let linked = |w: &SimWorld| {
+                w.node(old)
+                    .core
+                    .peers()
+                    .iter()
+                    .find(|p| p.peer_id == pid(w, me))
+                    .and_then(|p| p.connectivity)
+                    == Some(PeerConnectivity::Connected)
+            };
+            assert!(w.run_until_pred(5_000, |w| !linked(w)));
+            // No heartbeat of `me` reaches the host from here on: only the
+            // reconnect's `HELLO` can say that `me` can host again.
+            for _ in 0..50 {
+                w.drop_next(me, old, MessageType::Heartbeat);
+            }
+            w.heal();
+            w.command(me, Command::SetLifecycle(Lifecycle::Foreground));
+            assert!(w.run_until_pred(15_000, linked), "seed {seed}");
+            w.command(old, Command::Leave);
+            assert!(w.run_until_pred(20_000, |w| ended(w, old).is_some()));
+            assert_eq!(ended(&w, old), Some(SessionEndReason::Left), "seed {seed}");
+            let rest = without(&nodes, &[old]);
+            assert!(
+                w.run_until_pred(30_000, |w| one_host(w, &rest, Some(old)) == Some(me)),
+                "seed {seed}: ended {:?}",
+                rest.iter().map(|n| ended(&w, *n)).collect::<Vec<_>>()
+            );
+            for &n in &rest {
+                assert_eq!(ended(&w, n), None, "seed {seed}");
+            }
+            assert!(play(&mut w, me, &[1]).is_ok());
+            wait_converged(&mut w, &rest);
+        }
+    }
+}
+
+/// HM-020 keeps heartbeats in charge: a member that could host when it
+/// joined but went to the background since is skipped when the host leaves.
+#[test]
+fn host_leave_skips_a_member_that_went_to_background() {
+    for players in [2, 4, 8] {
+        for seed in seeds(7_500, players) {
+            let (mut w, nodes) = session_of(seed, players);
+            w.command(nodes[1], Command::SetLifecycle(Lifecycle::Background));
+            w.run_for(SessionConfig::default().heartbeat_interval_ms + 500);
+            let old = nodes[0];
+            w.command(old, Command::Leave);
+            let rest = without(&nodes, &[old]);
+            if players == 2 {
+                assert!(w.run_until_pred(5_000, |w| ended(w, nodes[1]).is_some()));
+                assert_eq!(ended(&w, nodes[1]), Some(SessionEndReason::NoEligibleHost));
+                continue;
+            }
+            assert!(
+                w.run_until_pred(30_000, |w| one_host(w, &rest, Some(old)) == Some(nodes[2])),
+                "seed {seed}"
+            );
+            assert!(!w.node(nodes[1]).core.is_host());
         }
     }
 }

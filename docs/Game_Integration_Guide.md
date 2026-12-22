@@ -672,10 +672,9 @@ With `turnnet-iroh`: `handle.export_resume_blob().await?`, then `Command::End`, 
 
 ---
 
-**Known limits at the end of a game** (Decisions HM-020, HM-021):
+**Known limit at the end of a game** (Decisions HM-021):
 
 - A device that was re-linking when the host ended the game can get `SessionEnded(NoSurvivors)` instead of `Ended`. Its state is the final one, so decide "game over" from your game state, not from the end reason.
-- Until HM-020 is implemented, a host that leaves right after someone joins (within about one heartbeat: 2 s on LAN and same room, 5 s on the Internet) can end the game for everyone (`NoEligibleHost`). Avoid that UX: show results first, then leave.
 
 ## 10. Invites (Internet play)
 
