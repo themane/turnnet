@@ -17,6 +17,7 @@ supported_players:
 primary_platforms:
   - android
   - ios
+  - desktop  # PLAT-001 (2026-12-22)
 web_support: out_of_scope_v2
 documentation_format: markdown
 ---
@@ -1112,7 +1113,7 @@ Implement V2 in this order:
 18. Wi-Fi Aware same-room adapter.
 19. cross-platform matrix, packaging, performance, diagnostics, release hardening.
 
-**Order after step 9 (amended 2026-12-20, Decisions ROAD-001, ROAD-002, TEST-010):** a Docker multi-process harness first; then steps 10–12; then step 15 and step 16 for Android and Local LAN only (real-device tests on Android phones); then steps 13–14; then iOS and the Internet device matrix (rest of 15–16); then 17–19. The first game targets Android phones on the same Wi-Fi. **Amended again 2026-12-21 (ROAD-004):** after Phase 3 comes Phase 4 (Internet), then Phase 5 for Android on both `LOCAL_LAN` and `INTERNET`, then iOS, same room and hardening.
+**Order after step 9 (amended 2026-12-20, Decisions ROAD-001, ROAD-002, TEST-010):** a Docker multi-process harness first; then steps 10–12; then step 15 and step 16 for Android and Local LAN only (real-device tests on Android phones); then steps 13–14; then iOS and the Internet device matrix (rest of 15–16); then 17–19. The first game targets Android phones on the same Wi-Fi. **Amended again 2026-12-21 (ROAD-004):** after Phase 3 comes Phase 4 (Internet), then Phase 5 for Android on both `LOCAL_LAN` and `INTERNET`, then iOS, same room and hardening. **Amended 2026-12-22 (ROAD-005):** Phases 5 and 6 are one Android plan, `docs/Phase5_6_Android_Implementation_Plan.md` (M20–M28): Android bindings, Kotlin SDK and device tests on LAN and Internet, then Nearby and Wi-Fi Aware on Android; iOS after it. **Desktop apps stay supported (PLAT-001):** Linux, Windows and macOS, Rust and Kotlin/JVM apps; `turnnet-core` and `turnnet-iroh` change only by additions, and every milestone passes the desktop checks. Plan approved (PLAN-P56-001): UniFFI bindings (only `turnnet-ffi` may allow unsafe code), `minSdk` 26. The owner installs tools from a list given before each milestone (TOOL-001).
 
 **Phase 2 is done (M9–M13, 2026-12-20).** `turnnet-iroh` (runtime, driver, links, state streams, diagnostics) and `turnnet-peer` (Docker test peer) exist. The as-built notes are in the Phase 2–3 Plan. Next: M14 (mDNS discovery). REC-012 (route changes) is in Decisions §30.
 
