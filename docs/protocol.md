@@ -405,3 +405,36 @@ Bytes after the preamble are the link's frames. Bytes that arrive before the ada
 
 The driver tells the adapter what to advertise and scan for: `advertise_session` (the core's `Advertise`, on the host), `discover` (the core's `Discover`), and `in_session` (this device is a member: it keeps advertising its identity, so other members can link to it, reconnect, and find a new host after migration; plan P-8). As on the LAN (§5.6), a discovered endpoint is probed with `SESSION_PROBE`. The session data a client shows comes only from the host's answer. Advertisements carry the identity and the adapter's own service scoping, nothing about the session (INV-006).
 
+### 6.5 Inside the adapters: Nearby *(M25)*
+
+These bytes are between two TurnNet adapters. The core never sees them; they carry the links of §6.2.
+
+**Service scope.** Nearby's service id is `"turnnet-"` followed by the hex of the first 12 bytes of SHA-256(`app_id`). Devices of other games, or of a game version with another `app_id`, never see each other.
+
+**Advertised info** (Nearby endpoint info), 20 bytes:
+
+| Bytes | Field |
+|---|---|
+| 0–1 | `"TN"` |
+| 2 | version `1` |
+| 3 | flags: bit 0 set while the device hosts a session |
+| 4–19 | the 16-byte transport identity |
+
+A device advertises while it is in a session (the host flag only while it hosts) and scans while the app discovers or while it must link to an identity it has not seen. Only hosts are reported to the core as found endpoints. There is nothing about the session in the info (INV-006).
+
+**Channels.** Nearby holds one connection per pair of devices, so one connection carries every TurnNet link between two devices as a *channel*. A channel is named by the link number of the side that opened it, plus a flag saying whether the sender opened it. Every message is:
+
+| Bytes | Field |
+|---|---|
+| 0–3 | sequence number (u32, big-endian), per connection and direction, from 0 |
+| 4 | type: `1` OPEN, `2` DATA, `3` CLOSE, `4` STREAM |
+| 5 | flags: bit 0 set when the sender opened the channel |
+| 6–13 | channel (u64, big-endian) |
+| 14– | body |
+
+- `OPEN` opens a channel; the receiver makes a new inbound link for it.
+- `DATA` carries link bytes. A link frame larger than the payload limit is split over several `DATA` messages, in order.
+- `CLOSE` ends a channel.
+- **Nearby:** each message is one BYTES payload. The receiver hands messages on in sequence order whatever order they arrive in, holding up to 4 096 early ones; a gap that never fills drops the connection. A state frame goes as a STREAM payload, announced by a `STREAM` message whose body is the 16-byte `transfer_id` and the STREAM payload's id (the same on both sides). Whichever of the two arrives first waits for the other, up to 4.
+
+**Connections accepted automatically** (plan Q-8): any TurnNet device's connection request is accepted. Membership is decided by the session: join rules, capabilities and reconnect secrets.

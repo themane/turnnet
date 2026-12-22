@@ -77,6 +77,8 @@ dependencies {
     }
     api("net.java.dev.jna:jna:5.17.0@aar")
     implementation("androidx.lifecycle:lifecycle-process:2.11.0")
+    // Same room over Google Nearby (plan Q-3, from M25).
+    implementation("com.google.android.gms:play-services-nearby:19.5.1")
     implementation("androidx.lifecycle:lifecycle-common:2.11.0")
     testImplementation(kotlin("test"))
     testImplementation("junit:junit:4.13.2")

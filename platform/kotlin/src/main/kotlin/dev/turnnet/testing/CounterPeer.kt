@@ -106,6 +106,32 @@ class CounterPeer(
         }
     }
 
+    /**
+     * Joins with no invite (as `turnnet-peer discover`): the first joinable
+     * session of the counter app that discovery finds (LAN mDNS, or the
+     * same-room adapter's discovery).
+     */
+    suspend fun discover(): String {
+        val s = rt.idleSession(ClientOptions(COUNTER_APP, ByteArray(0)), CounterRules(pad))
+        s.use {
+            s.startDiscovery(COUNTER_APP)
+            val found = waitFor(s) { (it as? SessionEvent.SessionDiscovered)?.session?.takeIf { d -> d.joinable } }
+                ?: return fail(s, "nothing discovered")
+            say("DISCOVERED players=${found.playerCount}/${found.maxPlayers}")
+            s.joinDiscovered(found.sessionId)
+            val joined = waitFor(s) {
+                when (it) {
+                    is SessionEvent.SessionJoined -> true
+                    is SessionEvent.JoinRejected -> false
+                    else -> null
+                }
+            }
+            if (joined != true) return fail(s, "join failed")
+            say("JOINED")
+            return play(s, s.snapshot().info?.maxPlayers?.toInt() ?: 0, restored = false)
+        }
+    }
+
     /** Restores from a recovery blob (as `turnnet-peer restore`). */
     suspend fun restore(blob: ByteArray): String {
         val s = rt.restore(blob, CounterRules(pad))
@@ -155,6 +181,9 @@ class CounterPeer(
     private fun meshReady(s: Snapshot, n: Int) =
         s.info?.activePlayers == n.toUInt() && others(s).all { it.connectivity == PeerConnectivity.CONNECTED }
 
+    /** Leave the game gracefully at the next step (a host hands authority on first). */
+    @Volatile var leaveRequested = false
+
     private fun report(s: Snapshot) {
         val i = s.info
         say("DONE counter=${counter(s)} commit=${i?.commitIndex ?: 0} state_version=${i?.stateVersion ?: 0} hash=${i?.commitHash ?: ""}")
@@ -169,8 +198,14 @@ class CounterPeer(
         var turnSince: Pair<Long, Long>? = null
         var linksSaid: Pair<Int, Int>? = null
         val deadline = System.currentTimeMillis() + timeoutMs
+        var leaveSent = false
         while (true) {
             if (System.currentTimeMillis() > deadline) return fail(s, "timeout")
+            if (leaveRequested && !leaveSent) {
+                leaveSent = true
+                say("LEAVING")
+                s.leave()
+            }
             val snap = s.snapshot()
             val direct = snap.paths.count { it.path == PathKind.DIRECT }
             val relayed = snap.paths.count { it.path == PathKind.RELAYED }

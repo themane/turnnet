@@ -10,6 +10,9 @@ import dev.turnnet.android.TurnNetPermissions
 import dev.turnnet.ffi.PlayProfile
 import dev.turnnet.ffi.Relays
 import dev.turnnet.ffi.RuntimeSettings
+import dev.turnnet.android.SameRoom
+import dev.turnnet.ffi.SameRoomKind
+import dev.turnnet.testing.COUNTER_APP
 import dev.turnnet.testing.CounterPeer
 import java.io.File
 import kotlinx.coroutines.CoroutineScope
@@ -34,8 +37,14 @@ data class RunSpec(
     val pad: Int = 0,
     val bindPort: Int = 0,
     val timeoutMs: Long = 300_000,
+    /** Same room: `nearby` or `aware` (M25, M27); `null` for LAN or Internet. */
+    val room: String? = null,
 ) {
-    val profile: PlayProfile get() = if (relays.isEmpty()) PlayProfile.LOCAL_LAN else PlayProfile.INTERNET
+    val profile: PlayProfile get() = when {
+        room != null -> PlayProfile.SAME_ROOM
+        relays.isEmpty() -> PlayProfile.LOCAL_LAN
+        else -> PlayProfile.INTERNET
+    }
 
     fun settings(): RuntimeSettings {
         val bind = if (bindPort > 0) "0.0.0.0:$bindPort" else null
@@ -89,15 +98,16 @@ object SampleController {
         spec = s
         result = null
         val app = ctx.applicationContext
-        val missing = TurnNetPermissions.missing(app, s.profile)
+        val missing = TurnNetPermissions.missing(app, s.profile) +
+            (s.room?.let { TurnNetPermissions.missingForSameRoom(app, roomKind(it)) } ?: emptyList())
         if (missing.isNotEmpty()) log("PERMISSIONS_MISSING ${missing.joinToString(",")}")
         job = scope.launch {
             val rt = try {
-                TurnNetRuntime.start(s.settings())
+                if (s.room != null) startRoom(app, s) else TurnNetRuntime.start(s.settings())
             } catch (e: Exception) {
                 log("FAIL start: $e")
                 return@launch
-            }
+            } ?: return@launch
             runtime = rt
             val w = TurnNetAndroid.watchNetwork(app, rt, scope)
             watcher = w
@@ -108,10 +118,12 @@ object SampleController {
                 pad = s.pad, timeoutMs = s.timeoutMs,
                 onBlob = { b -> runCatching { File(blob.path + ".tmp").apply { writeBytes(b) }.renameTo(blob) } },
             )
+            current = peer
             result = try {
                 when (s.role) {
                     "host" -> peer.host(s.players)
                     "join" -> peer.join(s.invite ?: error("no invite"))
+                    "discover" -> peer.discover()
                     "restore" -> peer.restore(blob.readBytes())
                     else -> error("unknown role ${s.role}")
                 }
@@ -126,6 +138,26 @@ object SampleController {
             runtime = null
             log("STOPPED ${result}")
         }
+    }
+
+    private fun roomKind(room: String) = if (room == "aware") SameRoomKind.WIFI_AWARE else SameRoomKind.NEARBY
+
+    /** A same-room runtime over Nearby or Wi-Fi Aware, or `null` (logged) when unavailable here. */
+    private suspend fun startRoom(ctx: Context, s: RunSpec): TurnNetRuntime? {
+        val kind = roomKind(s.room!!)
+        val adapter = SameRoom.adapter(ctx, kind, COUNTER_APP)
+        if (adapter == null) {
+            log("FAIL same room unavailable: ${SameRoom.why(ctx, kind)}")
+            return null
+        }
+        return TurnNetRuntime.startSameRoom(kind, adapter, TurnNet.defaultSessionSettings(PlayProfile.SAME_ROOM))
+    }
+
+    @Volatile private var current: CounterPeer? = null
+
+    /** Leaves the running game gracefully (the host hands authority on first). */
+    fun leave() {
+        current?.leaveRequested = true
     }
 
     /** Ends this process's game like a crash would (for restart tests use `am force-stop`). */

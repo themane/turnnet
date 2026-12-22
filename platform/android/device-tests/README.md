@@ -63,3 +63,30 @@ peer hosts. Every player must end with `DONE` and the same commit hash.
 
 Not covered by these scripts: iOS (later), phones without Google Play
 services (not needed until Nearby, M25), and battery savers of every maker.
+
+## Same room (M25–M28)
+
+Same room needs a phone (or tablet) per player: no desktop takes part.
+Nearby needs Google Play services; Wi-Fi Aware needs a phone with Wi-Fi
+Aware and Android 10 or newer. The scripts grant the permissions.
+
+```bash
+platform/android/device-tests/nearby-spike.sh                   # first: raw Nearby limits
+platform/android/device-tests/sameroom.sh                       # Nearby, every scenario, all devices
+TN_ROOM=aware platform/android/device-tests/sameroom.sh         # Wi-Fi Aware
+N=3 platform/android/device-tests/sameroom.sh host-death        # the first 3 devices only
+```
+
+| Run | Pass when |
+|---|---|
+| `nearby-spike.sh` | Every phone's `SPIKE_DONE` shows `max` = phones − 1 and `out_of_order=0`. Send the `SPIKE_*` lines of every phone to the owner, with the models and Android versions. If a phone cannot hold phones − 1 connections, same-room games of that size are not trusted until the owner decides (plan §6). |
+| `sameroom.sh play` | Every device ends with the same hash. |
+| `sameroom.sh discover` | Joins work with no invite (Nearby discovery). |
+| `sameroom.sh host-death` | (3+ devices) the others elect a new host and finish. |
+| `sameroom.sh transfer` | The host leaves; the next member takes over; the others finish. |
+| `sameroom.sh reconnect` | A device with Wi-Fi and Bluetooth off for 8 s rejoins the mesh and finishes. |
+| `sameroom.sh restart` | A killed device comes back from its blob and finishes. |
+| `sameroom.sh large` | 1 MiB states arrive (STREAM payloads). |
+| `sameroom.sh no-router` | Nearby with Wi-Fi and mobile data off on every device: the game still runs (Bluetooth only). |
+| `TN_ROOM=aware sameroom.sh ...` | The same over Wi-Fi Aware. On a phone without Aware, the app logs `FAIL same room unavailable: …` with the reason at once, and never hangs (ROOM-005). |
+| Fallback | On a phone without Play services (or with Nearby permissions denied), `SameRoom.choose()` picks Wi-Fi Aware. |

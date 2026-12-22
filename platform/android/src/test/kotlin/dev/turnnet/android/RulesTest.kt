@@ -1,6 +1,7 @@
 package dev.turnnet.android
 
 import dev.turnnet.ffi.PlayProfile
+import dev.turnnet.ffi.SameRoomKind
 import dev.turnnet.ffi.SessionState
 import dev.turnnet.ffi.Snapshot
 import kotlin.test.assertEquals
@@ -39,5 +40,18 @@ class RulesTest {
         }
         assertEquals(emptyList(), TurnNetPermissions.required(PlayProfile.LOCAL_LAN, 26))
         assertEquals(emptyList(), TurnNetPermissions.required(PlayProfile.SAME_ROOM, 37))
+    }
+
+    @Test
+    fun sameRoomPermissionsByVersion() {
+        val n = SameRoomKind.NEARBY
+        assertEquals(listOf(TurnNetPermissions.ACCESS_COARSE_LOCATION), TurnNetPermissions.requiredForSameRoom(n, 26))
+        assertEquals(listOf(TurnNetPermissions.ACCESS_FINE_LOCATION), TurnNetPermissions.requiredForSameRoom(n, 29))
+        assertTrue(TurnNetPermissions.BLUETOOTH_SCAN in TurnNetPermissions.requiredForSameRoom(n, 31))
+        assertTrue(TurnNetPermissions.ACCESS_FINE_LOCATION in TurnNetPermissions.requiredForSameRoom(n, 32))
+        val t = TurnNetPermissions.requiredForSameRoom(n, 33)
+        assertTrue(TurnNetPermissions.NEARBY_WIFI_DEVICES in t && TurnNetPermissions.ACCESS_FINE_LOCATION !in t)
+        assertEquals(listOf(TurnNetPermissions.ACCESS_FINE_LOCATION), TurnNetPermissions.requiredForSameRoom(SameRoomKind.WIFI_AWARE, 26))
+        assertEquals(listOf(TurnNetPermissions.NEARBY_WIFI_DEVICES), TurnNetPermissions.requiredForSameRoom(SameRoomKind.WIFI_AWARE, 37))
     }
 }

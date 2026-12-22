@@ -18,12 +18,14 @@ import android.widget.ScrollView
 import android.widget.TextView
 import dev.turnnet.android.TurnNetPermissions
 import dev.turnnet.ffi.PlayProfile
+import dev.turnnet.ffi.SameRoomKind
 
 /**
  * The sample's one screen: buttons to host, join and restore, and a
  * diagnostics view (Spec §62.1) refreshed twice a second. Started by adb
  * with extras (`tn_role`, `tn_players`, `tn_moves`, `tn_invite`, `tn_relays`,
- * `tn_move_delay`, `tn_remove_after`, `tn_pad`, `tn_port`), it runs that game at once.
+ * `tn_move_delay`, `tn_remove_after`, `tn_pad`, `tn_port`, `tn_room` = `nearby`|`aware`), it runs
+ * that game at once; `tn_role` = `discover` joins with no invite, `spike` runs the Nearby spike.
  */
 class MainActivity : Activity() {
     private val ui = Handler(Looper.getMainLooper())
@@ -61,6 +63,14 @@ class MainActivity : Activity() {
 
     private fun handle(i: Intent?) {
         val role = i?.getStringExtra("tn_role") ?: return
+        if (role == "leave") {
+            SampleController.leave()
+            return
+        }
+        if (role == "spike") {
+            NearbySpike.start(this, i.getIntExtra("tn_spike_secs", 60))
+            return
+        }
         SampleController.start(
             this,
             RunSpec(
@@ -74,6 +84,7 @@ class MainActivity : Activity() {
                 pad = i.getIntExtra("tn_pad", 0),
                 bindPort = i.getIntExtra("tn_port", 0),
                 timeoutMs = i.getLongExtra("tn_timeout", 300_000),
+                room = i.getStringExtra("tn_room"),
             ),
         )
     }
@@ -96,7 +107,8 @@ class MainActivity : Activity() {
     }
 
     private fun askPermissions() {
-        val missing = PlayProfile.entries.flatMap { TurnNetPermissions.missing(this, it) }.distinct()
+        val missing = (PlayProfile.entries.flatMap { TurnNetPermissions.missing(this, it) } +
+            SameRoomKind.entries.flatMap { TurnNetPermissions.missingForSameRoom(this, it) }).distinct()
         if (missing.isNotEmpty()) requestPermissions(missing.toTypedArray(), 1)
     }
 

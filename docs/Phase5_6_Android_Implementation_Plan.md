@@ -404,3 +404,52 @@ The emulator run is the one made at the end of M22: M23 changed no Android code.
   - joining by discovery;
   - an adapter whose `send` throws: that link drops (`LinkOverflow`), the process lives, the link and the pending move come back.
 - The Iroh suites ran unchanged and passed. `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings`: pass. `cargo test --workspace`: 416 passed; with `unredacted-debug`: 413 passed.
+
+## M25 as built (2026-12-22)
+
+**The spike could not be run** (no phones). The tooling is written so the owner can run it first: `device-tests/nearby-spike.sh` with the sample app's raw-Nearby spike mode (no TurnNet). Every phone connects to every other over `P2P_CLUSTER` and sends numbered BYTES payloads. Each phone reports:
+
+- `MAX_BYTES_DATA_SIZE`;
+- each connection's setup time;
+- the most connections it held at once;
+- payloads received, and out-of-order ones;
+- refused connections.
+
+Until it runs, the mesh-size limit of plan §6 stays open. Same-room games larger than what the phones measure are not to be trusted.
+
+**What exists**
+
+- **The Nearby adapter** (`dev.turnnet.sameroom.NearbyLinks`, in `turnnet-kotlin`, plain Kotlin) over a small `NearbyApi` interface; the wire format is protocol.md §6.5. It does:
+  - advertising while in a session, with the host flag while hosting;
+  - discovery while the app discovers or a link needs an identity not seen yet; only hosts are reported;
+  - connections accepted automatically (Q-8);
+  - **one Nearby connection per pair, carrying TurnNet's links as channels**;
+  - **sequence numbers**, so bytes go on in order whatever order Nearby delivers them in;
+  - frames split to fit `MAX_BYTES_DATA_SIZE`, read at run time;
+  - state frames as STREAM payloads, matched to a header message by payload id;
+  - a queue limit (8 MiB) that makes `send` say "full";
+  - idle connections dropped 10 s after their last channel closes.
+- **`GmsNearbyApi`** (`turnnet-android`): `NearbyApi` over Play services' `ConnectionsClient`, strategy `P2P_CLUSTER`. **`TurnNetNearby`** gives the service id (derived from `app_id`), the Play services check and the adapter.
+- **`SameRoom`** (`turnnet-android`): which transport can run here and why not, in words. Wi-Fi Aware followed in M27.
+- **Permissions:** `TurnNetPermissions.requiredForSameRoom(kind, sdk)`:
+  - Nearby: Bluetooth scan/advertise/connect and nearby Wi-Fi from API 33, fine location before 33, coarse location before 29;
+  - Wi-Fi Aware: nearby Wi-Fi from API 33, fine location before.
+  
+  The library's manifest does not declare them, so a LAN-only game does not ask for Bluetooth or location; the sample app declares them.
+- **The fake Nearby network** (`dev.turnnet.testing.FakeNearby`) follows Nearby as the adapter relies on it: endpoint ids, endpoint info, one connection per pair, accept on both sides, a BYTES limit, stream ids known to both sides, `onDisconnected` only on the side that did not hang up. Faults: reordering, a connection cap, dropped connections, death.
+- **Sample app:** `tn_room=nearby` plays the counter game over Nearby; `tn_role=discover` joins with no invite; `tn_role=spike` runs the spike. `CounterPeer.discover()` was added, as `turnnet-peer discover`.
+- **Device scripts:** `nearby-spike.sh`; `sameroom.sh` for same-room games on the attached phones only (play, discover, host death, transfer, reconnect, restart, 1 MiB, no router).
+- `play-services-nearby` 19.5.1 (approved in Q-3).
+
+**Deviations and findings**
+
+- **Channels over one connection (protocol.md §6.5):** P-8 did not foresee that Nearby holds one connection per pair while TurnNet may open two links between the same devices (a probe then a join; two members dialing each other). The adapter multiplexes; the core is unchanged.
+- **Sequence numbers always**, rather than only if the phones show reordering (P-8), because the cost is 4 bytes per payload.
+- **The adapter's logic lives in the plain-JVM `turnnet-kotlin` module**, behind `NearbyApi`, so whole TurnNet games run through the real adapter code in JVM tests. Only `GmsNearbyApi` needs Android.
+
+**Tested (JVM, the real adapter on the fake Nearby):**
+
+- the adapter alone: two links as two channels on one connection; 5 000 bytes in 64-byte payloads with reordering, arriving whole and in order; replies; six state streams with header and payload in either order; a close; a dropped connection failing every link at both ends; only hosts reported; an idle connection dropped; a dial to an identity nobody advertises stays unopened until TurnNet gives up; a connection cap refusing the dial;
+- whole games: play at 2, 4 and 8 with 1 KiB payloads and 20 % reordering, one Nearby connection per pair; 1 MiB states as STREAM payloads.
+
+**Not tested in M25:** `GmsNearbyApi` on a phone; the spike; Nearby over Bluetooth only; real `MAX_BYTES_DATA_SIZE` and connection limits; phones without Play services.
