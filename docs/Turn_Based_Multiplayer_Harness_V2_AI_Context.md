@@ -1239,6 +1239,8 @@ References:
 - **Tests:** Rust in-process tests over a fake platform transport; JVM tests run whole games through the real adapters over fake Nearby and Wi-Fi Aware networks; tests on the API 37 emulator.
 - **HM-020 (implemented after M28):** every peer takes a member's `host_capable` from the `Capabilities` of the `HELLO` (or `JOIN_REQUEST`) its link opened with; heartbeats still update it. A host that leaves right after a join or a reconnect now hands over instead of ending the game (`NO_ELIGIBLE_HOST`). No wire change.
 
+**SDK packaging (PKG-001 to PKG-003, 2026-12-22):** game apps outside this repository get `dev.turnnet:turnnet-kotlin` and `dev.turnnet:turnnet-android` (`0.1.0-SNAPSHOT` until the wire freeze) from Maven local (`./gradlew publishToMavenLocal` in `platform/`). The AAR ships R8 rules for JNA and the bindings. `platform/consumer-check/check.sh` proves it on the published coordinates only; it also runs in CI.
+
 Open items:
 
 - every phone row of the plan (the M23 matrix, the M25 Nearby spike, same room on phones, Android 17's permission on a phone);
