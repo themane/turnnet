@@ -55,18 +55,12 @@ pub enum RestoreError {
 }
 
 fn profile_to_pb(p: PlayProfile) -> u32 {
-    match p {
-        PlayProfile::LocalLan => 1,
-        PlayProfile::Internet => 2,
-    }
+    p.code()
 }
 
+/// Blobs written before the Internet profile carry 0: Local LAN.
 fn profile_from_pb(v: u32) -> PlayProfile {
-    if v == 2 {
-        PlayProfile::Internet
-    } else {
-        PlayProfile::LocalLan
-    }
+    PlayProfile::from_code(v).unwrap_or(PlayProfile::LocalLan)
 }
 
 impl SessionCore {

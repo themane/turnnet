@@ -10,12 +10,15 @@ mod conn;
 pub mod discovery;
 mod driver;
 pub mod handle;
+pub mod platform;
 pub mod route;
 pub mod runtime;
 
 pub use handle::{
-    LinkLoss, PathKind, PeerPath, RuntimeDiagnostic, SessionClosed, SessionHandle, Snapshot,
+    LinkLoss, PathKind, PeerPath, RuntimeDiagnostic, SessionClosed, SessionControl,
+    SessionDiagnostics, SessionEvents, SessionHandle, Snapshot,
 };
+pub use platform::{PlatformLinks, PlatformSink, PlatformTransport, Presence};
 pub use route::{IrohRoute, RouteError};
 pub use runtime::{
     ALPN, DialError, InternetConfig, Profile, RelayConfig, RuntimeConfig, SessionError, StartError,

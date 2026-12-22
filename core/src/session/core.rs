@@ -80,7 +80,8 @@ pub(super) struct PeerState {
     pub last_seen: Millis,
     /// Host only: highest commit this peer has acknowledged.
     pub acked: Option<CommitIndex>,
-    /// From its latest heartbeat.
+    /// From the `Capabilities` its link opened with (HM-020), then from its
+    /// latest heartbeat.
     pub host_capable: bool,
     pub migration_eligible: bool,
     /// Host only: when `HOST_ANNOUNCE` last went to this peer unasked.

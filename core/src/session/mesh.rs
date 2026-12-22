@@ -255,10 +255,15 @@ impl SessionCore {
 
     pub(super) fn set_link(&mut self, cx: &mut Cx<'_>, peer: PeerId, link: LinkId) {
         let now = self.now;
+        let announced = self.links.get(&link).and_then(|l| l.host_capable);
         let p = self
             .peers
             .entry(peer)
             .or_insert_with(|| PeerState::new(now));
+        // HM-020: what it said when the link opened; heartbeats update it.
+        if let Some(capable) = announced {
+            p.host_capable = capable;
+        }
         p.link = Some(link);
         p.last_seen = now;
         p.lost_at = None;

@@ -23,6 +23,7 @@ Reference for the sans-IO `SessionCore`. The tutorial view is the [Game Integrat
 | Non-trivial `StateReplicationPolicy`, eligibility rules, policy check at join | **M5, built** |
 | Election, host transfer, `HostChanged`, conflict fencing, `End` | **M6, built** |
 | Reconnect and redial, route rebinding, `restore`, `export_recovery_blob`, `SetLifecycle`, grace periods | **M7, built** |
+| `PlayProfile::SameRoom` (wire code 3), `PlayProfile::code`/`from_code` | **M24, built** |
 
 ---
 
@@ -127,7 +128,7 @@ pub enum Command {
 | `RevokeInvite(id)` | host | The invite admits nobody else. `UnknownInvite` if there is no such invite. |
 | `SubmitAction { payload, action_id }` | member, in `Hosting`/`ConnectedHost`/`ConnectedClient`; a client also in `Reconnecting`/`HostSuspected`/`Migrating`/`Interrupted` | Raises `ActionSubmitted{action_id}` (the core picks the id if `None`), then exactly one `ActionCommitted` or `ActionRejected` with that id. The host's own actions resolve inside the same call. A client resends every `action_response_timeout` with the same id until it has a result. An id already in the chain resolves at once as `ActionCommitted`; one already pending is refused (`ActionPending`). During an election, or while `Reconnecting`, a client's actions stay pending and go to the host on `HostChanged` or `ConnectionRestored`, with the same id. *(M7)* An `ACTION_REJECT{NOT_AUTHORITY}` from a peer that turned out not to be the host keeps the action pending instead of rejecting it. |
 | `RemovePeer(peer)` | host | Commits `MEMBER_REMOVE`. The member stays as a tombstone, so its `join_order` is never reused. `UnknownPeer` for the host itself or a non-member. |
-| `Leave` | member | A client enters `Leaving` and sends `PEER_LEFT`; it ends (`SessionEnded{Left}`) on its `MEMBER_LEAVE` commit, or after `action_response_timeout` if no answer comes. A host alone ends at once. A host with members *(M6)* hands over: it sends `HOST_TRANSFER` to the lowest-join-order connected, `host_capable`, migration-eligible member and enters `Leaving`; that member announces itself at term + 1 and commits the old host's `MEMBER_LEAVE` as its first commit, which ends the old host (`Left`), or the old host gives up after `election_round_timeout`. With no such member the host sends `SESSION_END` (everyone else gets `SessionEnded{NoEligibleHost}`). During an election a client simply ends (`Left`). Refused in `AuthorityConflict`. |
+| `Leave` | member | A client enters `Leaving` and sends `PEER_LEFT`; it ends (`SessionEnded{Left}`) on its `MEMBER_LEAVE` commit, or after `action_response_timeout` if no answer comes. A host alone ends at once. A host with members *(M6)* hands over: it sends `HOST_TRANSFER` to the lowest-join-order connected, `host_capable`, migration-eligible member and enters `Leaving` (a member's `host_capable` is known from the `Capabilities` its link opened with, then from its heartbeats: HM-020); that member announces itself at term + 1 and commits the old host's `MEMBER_LEAVE` as its first commit, which ends the old host (`Left`), or the old host gives up after `election_round_timeout`. With no such member the host sends `SESSION_END` (everyone else gets `SessionEnded{NoEligibleHost}`). During an election a client simply ends (`Left`). Refused in `AuthorityConflict`. |
 | `SetLifecycle(l)` *(M7)* | any | `Background`: this device stops being `host_capable` (D12), so elections pass it over; a host keeps its role. If the device has no links left it raises `SessionInterrupted` once. `Foreground`: `host_capable` comes back and every missing link is dialed now. |
 | `End` *(M6)* | host | Sends `SESSION_END`; every member gets `SessionEnded{Ended}`, and so does the host. A non-host is refused (`NotHost`). In `AuthorityConflict` any device may `End` its own copy; it is the only way out of that state. |
 
@@ -306,7 +307,18 @@ Followers verify everything a host sends: hash chain, roster hash, representatio
 
 - Invites are host-local and stop working after a host change (C-16).
 - `ActionOutcome::Accepted.event` is not delivered (D1).
+- A member that is not linked to the host when the host ends the game never receives `SESSION_END`. Its game state is the final one, but it ends with `SessionEndReason::NoSurvivors` once the others are gone, instead of `Ended`. Accepted as a limitation (Decisions HM-021): tell a finished game by its game state.
 - Recovery material and the recovery blob are not encrypted by the core (D4, REC-003).
 - A peer that holds a commit no reachable member had at election time fences when it returns (C-13). Correct, but harsh; see Plan §11.
 - There is no input for a running process whose own route changes (`Env::local_route` is fixed). In Phase 1 a new transport identity means a restart through `restore`. Iroh's route watcher is Phase 2.
 - Only the simulated transport exists. Real-network timing, Nearby and Wi-Fi Aware are not tested.
+
+## 11. Runtime additions for the mobile SDKs (Phase 5–6, `turnnet-iroh`)
+
+All additive (Phase 5–6 plan P-10):
+
+- `SessionHandle::into_parts() -> (SessionControl, SessionEvents, SessionDiagnostics)` (M20): the command side (cloneable) apart from the two streams, so one task waits for events while another sends commands.
+- `TurnNetRuntime::network_changed()` (M22): tell Iroh the device's network may have changed (Android's network callback; IROH-010).
+- `Profile::SameRoom(PlatformLinks)` (M24): a runtime whose links a platform adapter supplies through `platform::PlatformTransport` / `PlatformSink`, with `TurnNetRuntime::platform_identity()` and `DialError::BadPlatformRoute`. Wire details: [protocol.md](protocol.md) §6. `platform::fake::FakeRoom` is a faulty in-memory transport for tests.
+
+Kotlin reaches all of it through `turnnet-ffi` and the facade in `platform/kotlin` ([Game_Integration_Guide.md](Game_Integration_Guide.md) §6).

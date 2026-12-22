@@ -1026,6 +1026,8 @@ Derived from:
 - ability to advertise/accept/dial as required;
 - resource health.
 
+As built (HM-020): a peer learns another member's `host_capable` from the `Capabilities` in the `HELLO` (or `JOIN_REQUEST`) its link opened with, then from every heartbeat. So a host that hands over right after a join or a reconnect already knows who can take over.
+
 ## 24.2 `migration_eligible`
 
 Derived from the state replication policy and latest commit.
@@ -2087,7 +2089,7 @@ Implement in this order.
 >
 > **Steps 28–29 built in M17 (2026-12-21):** direct (hole-punched) and relayed play at 2, 4, 8 behind Docker NAT routers with the official relay; `InternetConfig::relay_root_certs` for relays on a private CA (NET-012). Relays must run QUIC address discovery for hole punching. As built: Phase 4 Plan, "M17 as built".
 >
-> **Order amended again (2026-12-22, Decisions ROAD-005, PLAT-001):** Phases 5 and 6 are planned together for Android in `Phase5_6_Android_Implementation_Plan.md` (M20–M28): steps 33, 34 and the Android parts of 36–37, then the Android parts of 38–41. iOS (step 35, the iOS parts of 36–37 and 38–41) follows, then Phase 7. Desktop apps (Linux, Windows, macOS; Rust and Kotlin/JVM) stay supported: mobile work only adds to `turnnet-core` and `turnnet-iroh`. Plan approved (PLAN-P56-001): UniFFI bindings, Android `minSdk` 26.
+> **Order amended again (2026-12-22, Decisions ROAD-005, PLAT-001):** Phases 5 and 6 are planned together for Android in `Phase5_6_Android_Implementation_Plan.md` (M20–M28): steps 33, 34 and the Android parts of 36–37, then the Android parts of 38–41. iOS (step 35, the iOS parts of 36–37 and 38–41) follows, then Phase 7. Desktop apps (Linux, Windows, macOS; Rust and Kotlin/JVM) stay supported: mobile work only adds to `turnnet-core` and `turnnet-iroh`. Plan approved (PLAN-P56-001): UniFFI bindings, Android `minSdk` 26. **As built (2026-12-22, M20–M28):** steps 33, 34 and the Android parts of 36–41 are built and tested on the desktop JVM and the emulator, with phone tests pending. Same room runs on the one driver over a platform link seam (`Profile::SameRoom`, protocol.md §6), with the Nearby and Wi-Fi Aware adapters in Kotlin (ARCH-004, IROH-008). The Kotlin facade is `dev.turnnet`. See the plan's Phases 5–6 summary.
 
 ## Phase 2 - Iroh core transport
 

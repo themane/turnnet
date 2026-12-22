@@ -1,0 +1,47 @@
+[package]
+name = "turnnet-ffi"
+description = "TurnNet V2 bindings: the turnnet-iroh runtime for Kotlin (and later Swift) through UniFFI."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+# cdylib: the native library Kotlin loads (JNA). lib: for the Rust tests.
+crate-type = ["cdylib", "lib"]
+name = "turnnet_ffi"
+
+[[bin]]
+# Generates the Kotlin bindings from the built library (`--library` mode).
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen"]
+
+[features]
+bindgen = ["uniffi/cli"]
+
+[dependencies]
+turnnet-core = { path = "../../core" }
+turnnet-iroh = { path = "../../iroh" }
+# Plan Q-2 / PLAN-P56-001: UniFFI. The only crate that may contain unsafe
+# code, and only what UniFFI's macros generate.
+uniffi = "0.33"
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+thiserror.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+turnnet-sim = { path = "../../sim" }
+
+# The workspace forbids unsafe code; `forbid` cannot be relaxed per crate, so
+# this crate restates the workspace lints with `unsafe_code = "deny"`:
+# UniFFI's generated code opts out where it needs to, and hand-written
+# `unsafe` still fails to build (PLAN-P56-001).
+[lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

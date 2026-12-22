@@ -11,12 +11,36 @@ pub use crate::membership::MAX_DISPLAY_METADATA;
 /// Upper bound on `app_id` length.
 pub const MAX_APP_ID_LEN: usize = 128;
 
-/// Which network family a session is played on. Game code is identical for both.
+/// Which network family a session is played on. Game code is identical for all.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum PlayProfile {
     #[default]
     LocalLan,
     Internet,
+    /// Same room, phone to phone over links the platform supplies (Google
+    /// Nearby, Wi-Fi Aware), with no router or Internet (Decisions MODE-001,
+    /// ROOM-001; Phase 5–6 plan P-6, P-7).
+    SameRoom,
+}
+
+impl PlayProfile {
+    /// The wire code (`play_profile` in invites and blobs): 1, 2 or 3.
+    pub const fn code(self) -> u32 {
+        match self {
+            Self::LocalLan => 1,
+            Self::Internet => 2,
+            Self::SameRoom => 3,
+        }
+    }
+
+    pub const fn from_code(code: u32) -> Option<Self> {
+        Some(match code {
+            1 => Self::LocalLan,
+            2 => Self::Internet,
+            3 => Self::SameRoom,
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -119,7 +143,9 @@ impl SessionConfig {
     /// death over the Internet takes about 23 s to start an election.
     pub fn for_profile(profile: PlayProfile) -> Self {
         match profile {
-            PlayProfile::LocalLan => Self::default(),
+            // Same room uses the LAN timers until the M25 phone measurements
+            // say otherwise (Phase 5–6 plan §6).
+            PlayProfile::LocalLan | PlayProfile::SameRoom => Self::default(),
             PlayProfile::Internet => Self {
                 heartbeat_interval_ms: INTERNET_HEARTBEAT_INTERVAL_MS,
                 peer_suspect_after_ms: INTERNET_PEER_SUSPECT_AFTER_MS,
@@ -241,6 +267,10 @@ mod tests {
     fn internet_timers_outlast_a_silent_path() {
         assert_eq!(
             SessionConfig::for_profile(PlayProfile::LocalLan),
+            SessionConfig::default()
+        );
+        assert_eq!(
+            SessionConfig::for_profile(PlayProfile::SameRoom),
             SessionConfig::default()
         );
         let i = SessionConfig::for_profile(PlayProfile::Internet);

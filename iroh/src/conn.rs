@@ -34,7 +34,7 @@ pub(crate) enum LinkEvent {
         connect: Option<ConnectId>,
         identity: TransportIdentity,
         inbound: bool,
-        writer: LinkWriter,
+        writer: Writer,
     },
     ConnectFailed {
         connect: ConnectId,
@@ -56,6 +56,73 @@ pub(crate) enum LinkEvent {
         reason: LinkDownReason,
         cause: LinkLoss,
     },
+    /// Same room: the platform adapter's discovery (plan P-6).
+    Discovered(turnnet_core::session::DiscoveryEvent),
+    /// Same room: this device's platform route changed.
+    LocalRoute(turnnet_core::routes::RouteDescriptor),
+}
+
+/// The driver's writer for a link: Iroh QUIC, or a platform link (P-6).
+#[derive(Debug)]
+pub(crate) enum Writer {
+    Iroh(LinkWriter),
+    Platform(crate::platform::PlatformWriter),
+}
+
+impl Writer {
+    pub(crate) fn send(&self, frame: Bytes) -> Result<(), Overflow> {
+        match self {
+            Self::Iroh(w) => w.send(frame),
+            Self::Platform(w) => w.send(frame),
+        }
+    }
+
+    pub(crate) fn send_stream(&self, id: TransferId, frame: Bytes) -> Result<(), Overflow> {
+        match self {
+            Self::Iroh(w) => w.send_stream(id, frame),
+            Self::Platform(w) => w.send_stream(id, frame),
+        }
+    }
+
+    /// Flushes and closes; an Iroh link returns its flushing task.
+    pub(crate) fn close(self, reason: CloseReason) -> Option<tokio::task::JoinHandle<()>> {
+        match self {
+            Self::Iroh(w) => w.close(reason),
+            Self::Platform(w) => {
+                w.close(reason);
+                None
+            }
+        }
+    }
+
+    pub(crate) fn abort(self, code: u32) {
+        match self {
+            Self::Iroh(w) => w.abort(code),
+            Self::Platform(w) => w.close(CloseReason::Done),
+        }
+    }
+
+    pub(crate) fn remote_identity(&self) -> TransportIdentity {
+        match self {
+            Self::Iroh(w) => w.remote_identity(),
+            Self::Platform(w) => w.remote_identity(),
+        }
+    }
+
+    pub(crate) fn path(&self) -> (crate::handle::PathKind, Option<u32>) {
+        match self {
+            Self::Iroh(w) => w.path(),
+            Self::Platform(w) => w.path(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_bytes(&self) -> usize {
+        match self {
+            Self::Iroh(w) => w.pending_bytes(),
+            Self::Platform(_) => 0,
+        }
+    }
 }
 
 enum WriteOp {
@@ -201,7 +268,7 @@ pub(crate) async fn start_link(
         connect,
         identity: identity_of(conn.remote_id()),
         inbound: connect.is_none(),
-        writer,
+        writer: Writer::Iroh(writer),
     };
     if events.send(up).await.is_err() {
         conn.close(VarInt::from_u32(close_code::REFUSED), b"");

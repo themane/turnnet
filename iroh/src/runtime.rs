@@ -69,6 +69,11 @@ pub enum Profile {
     /// Across the Internet: direct paths where possible, relays otherwise
     /// (MODE-003). There is no default relay list (NET-009).
     Internet(InternetConfig),
+    /// Same room, phone to phone, over links a platform adapter supplies
+    /// (Google Nearby, Wi-Fi Aware; Phase 5–6 plan P-6). The runtime still
+    /// binds an Iroh endpoint, on loopback only, so its API is unchanged;
+    /// no session traffic uses it.
+    SameRoom(crate::platform::PlatformLinks),
 }
 
 impl Profile {
@@ -77,6 +82,7 @@ impl Profile {
         match self {
             Self::LocalLan => PlayProfile::LocalLan,
             Self::Internet(_) => PlayProfile::Internet,
+            Self::SameRoom(_) => PlayProfile::SameRoom,
         }
     }
 }
@@ -233,6 +239,10 @@ pub enum DialError {
     EndpointClosed,
     #[error("peer negotiated an unexpected ALPN")]
     WrongAlpn,
+    /// Same room: the route is not a platform route this runtime can dial
+    /// (wrong kind, identity length or address data).
+    #[error("not a usable platform route")]
+    BadPlatformRoute,
     /// Any other QUIC or transport failure.
     #[error("transport error")]
     Transport,
@@ -305,6 +315,11 @@ pub(crate) struct Inner {
     pub(crate) relays: Vec<RelayUrl>,
     /// Whether a session holds this runtime (one at a time).
     active: AtomicBool,
+    /// Same room: the platform adapter's side (plan P-6).
+    pub(crate) platform: Option<Arc<crate::platform::PlatformHub>>,
+    /// Link numbers, for every session of this runtime and the platform's
+    /// inbound links.
+    pub(crate) next_link: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Inner {
@@ -331,7 +346,10 @@ impl Inner {
     }
 
     pub(crate) fn local_route(&self) -> RouteDescriptor {
-        IrohRoute::from_endpoint_addr(&self.endpoint.addr()).to_descriptor()
+        match &self.platform {
+            Some(p) => p.local_route(),
+            None => IrohRoute::from_endpoint_addr(&self.endpoint.addr()).to_descriptor(),
+        }
     }
 
     pub(crate) fn is_internet(&self) -> bool {
@@ -341,7 +359,7 @@ impl Inner {
     pub(crate) fn invite_ready_timeout(&self) -> std::time::Duration {
         match &self.config.profile {
             Profile::Internet(i) => std::time::Duration::from_millis(i.invite_ready_timeout_ms),
-            Profile::LocalLan => std::time::Duration::ZERO,
+            Profile::LocalLan | Profile::SameRoom(_) => std::time::Duration::ZERO,
         }
     }
 
@@ -372,7 +390,9 @@ impl TurnNetRuntime {
         // `Minimal`: only the crypto provider; no address lookup in either
         // profile (LAN-008, NET-010).
         let (relay_mode, relays, roots) = match &config.profile {
-            Profile::LocalLan => (RelayMode::Disabled, Vec::new(), Vec::new()),
+            Profile::LocalLan | Profile::SameRoom(_) => {
+                (RelayMode::Disabled, Vec::new(), Vec::new())
+            }
             Profile::Internet(i) => {
                 let (map, urls) = i.relays.resolve()?;
                 (RelayMode::Custom(map), urls, i.relay_root_certs.clone())
@@ -397,7 +417,12 @@ impl TurnNetRuntime {
                     .with_extra_roots(roots.into_iter().map(Into::into)),
             );
         }
-        if let Some(addr) = config.bind {
+        // Same room: the endpoint carries no traffic; keep it on loopback.
+        let bind = match (&config.profile, config.bind) {
+            (Profile::SameRoom(_), None) => Some(SocketAddr::from(([127, 0, 0, 1], 0))),
+            (_, b) => b,
+        };
+        if let Some(addr) = bind {
             builder = builder
                 .clear_ip_transports()
                 .bind_addr(addr)
@@ -408,6 +433,23 @@ impl TurnNetRuntime {
             .await
             .map_err(|e| StartError::Bind(e.to_string()))?;
         let (tx, rx) = mpsc::channel(INCOMING_QUEUE);
+        let next_link = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let platform = match &config.profile {
+            Profile::SameRoom(links) => {
+                let mut id = [0u8; crate::platform::IDENTITY_LEN];
+                rand_core::RngCore::fill_bytes(
+                    &mut rand_core::UnwrapErr(rand_core::OsRng),
+                    &mut id,
+                );
+                Some(crate::platform::PlatformHub::start(
+                    links.clone(),
+                    id,
+                    next_link.clone(),
+                    config.max_stream_bytes(),
+                ))
+            }
+            _ => None,
+        };
         let inner = Arc::new(Inner {
             endpoint,
             config,
@@ -415,6 +457,8 @@ impl TurnNetRuntime {
             lan,
             relays,
             active: AtomicBool::new(false),
+            platform,
+            next_link,
         });
         let accept_task = tokio::spawn(accept_loop(inner.clone(), tx));
         Ok(Self { inner, accept_task })
@@ -430,8 +474,16 @@ impl TurnNetRuntime {
     }
 
     /// This runtime's transport identity. Not a TurnNet `peer_id` (IROH-004).
+    /// In the same-room profile this is the unused loopback endpoint's; see
+    /// [`Self::platform_identity`].
     pub fn endpoint_id(&self) -> EndpointId {
         self.inner.endpoint.id()
+    }
+
+    /// Same room: the random transport identity the platform adapter
+    /// advertises and routes name (plan P-7). `None` in the other profiles.
+    pub fn platform_identity(&self) -> Option<[u8; crate::platform::IDENTITY_LEN]> {
+        self.inner.platform.as_ref().map(|p| p.identity)
     }
 
     /// The canonical route other devices use to dial this runtime. Its
@@ -444,6 +496,16 @@ impl TurnNetRuntime {
     /// The sockets the endpoint is bound to.
     pub fn bound_sockets(&self) -> Vec<SocketAddr> {
         self.inner.endpoint.bound_sockets()
+    }
+
+    /// Tells Iroh that the device's network may have changed (Phase 5–6 plan
+    /// P-4, Decisions IROH-010): Android does not let native code watch the
+    /// network, so the app's network callback calls this. Iroh then re-reads
+    /// its interfaces and addresses at once; a changed address reaches the
+    /// session as a route update, as when Iroh notices it itself (REC-012).
+    /// Harmless when nothing changed, and on a shut-down runtime.
+    pub async fn network_changed(&self) {
+        self.inner.endpoint.network_change().await;
     }
 
     /// Whether a session currently holds this runtime.
@@ -509,6 +571,9 @@ impl TurnNetRuntime {
     /// Closes every connection and the endpoint. Running sessions stop.
     pub async fn shutdown(self) {
         self.accept_task.abort();
+        if let Some(p) = &self.inner.platform {
+            p.stop();
+        }
         self.inner.endpoint.close().await;
     }
 

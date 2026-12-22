@@ -26,7 +26,12 @@ turn-based games (2–8 players) on desktop and Android, with iOS later.
   through n0's public relays. Then Android: the Kotlin SDK, phone tests, and same-room
   play over Nearby and Wi-Fi Aware, in one plan (approved:
   [docs/Phase5_6_Android_Implementation_Plan.md](docs/Phase5_6_Android_Implementation_Plan.md));
-  iOS after it. Desktop apps stay supported throughout. See
+  iOS after it. Desktop apps stay supported throughout. **Phases 5–6 for Android
+  (M20–M28) are built**: the Kotlin SDK (`platform/kotlin`, also for desktop
+  JVM apps), the Android library and sample app (`platform/android`), the
+  same-room profile over Google Nearby with Wi-Fi Aware as fallback. All of
+  it is tested on the desktop JVM and the Android emulator. **Phone tests are
+  pending** (`platform/android/device-tests/README.md`). See
   [docs/Phase2_3_Implementation_Plan.md](docs/Phase2_3_Implementation_Plan.md) and
   [docs/Phase4_Implementation_Plan.md](docs/Phase4_Implementation_Plan.md).
 
@@ -45,7 +50,8 @@ information, recovery, invites, configuration, testing, and a checklist.
 > runtime for the same Wi-Fi/LAN with no Internet, joining by discovery or invite. Internet
 > play (Phase 4, M16 to M19) is built and tested in one process and in Docker; closing the
 > phase is the owner's call. Today a game can use TurnNet from Rust on a desktop. Not yet:
-> phones (the Android SDK is next), iOS, same room (Nearby, Wi-Fi Aware).
+> phone tests (the Android SDK and same room are built; their device tests are
+> pending), iOS.
 
 ## Building
 
@@ -54,6 +60,9 @@ Requires stable Rust (edition 2024) and `protoc` (protobuf compiler).
 ```bash
 cargo test --workspace
 ```
+
+The Kotlin SDK and Android library build with Gradle; see
+[platform/README.md](platform/README.md).
 
 ## Documentation
 

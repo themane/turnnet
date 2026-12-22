@@ -17,9 +17,10 @@ use turnnet_core::session::{
     SessionCore, SessionState,
 };
 
-use crate::conn::{LinkEvent, LinkLimits, LinkWriter, accept_control, open_control, start_link};
+use crate::conn::{LinkEvent, LinkLimits, Writer, accept_control, open_control, start_link};
 use crate::discovery::{LanDiscovery, LanEvent};
 use crate::handle::{PathKind, PeerPath, Request, RuntimeDiagnostic, SessionHandle, Snapshot};
+use crate::platform::Presence;
 use crate::route::IrohRoute;
 use crate::runtime::{Inner, close_code};
 use iroh::Watcher;
@@ -57,8 +58,7 @@ pub(crate) struct Driver {
     core: SessionCore,
     game: Box<dyn GameAdapter + Send>,
     clock: Clock,
-    links: BTreeMap<LinkId, LinkWriter>,
-    next_link: u64,
+    links: BTreeMap<LinkId, Writer>,
     link_tx: mpsc::Sender<LinkEvent>,
     link_rx: mpsc::Receiver<LinkEvent>,
     events: mpsc::UnboundedSender<turnnet_core::session::SessionEvent>,
@@ -84,6 +84,10 @@ pub(crate) struct Driver {
     /// Internet invites waiting for the home relay (P-2), and until when.
     held_invites: Vec<turnnet_core::invite::InviteOptions>,
     invite_deadline: Option<Instant>,
+    /// Same room: what the platform adapter should advertise and scan for,
+    /// and what it was last told (plan P-6).
+    presence: Presence,
+    presence_sent: Option<Presence>,
 }
 
 impl Driver {
@@ -101,7 +105,13 @@ impl Driver {
         let (snap_tx, snap_rx) = watch::channel(snapshot_of(&core));
         let (stop_tx, stop_rx) = watch::channel(false);
         let (route_tx, route_rx) = mpsc::channel(4);
-        tokio::spawn(watch_local_route(inner.clone(), route_tx));
+        match &inner.platform {
+            // Same room: the adapter reports route changes as link events.
+            Some(hub) => hub.attach(link_tx.clone()),
+            None => {
+                tokio::spawn(watch_local_route(inner.clone(), route_tx));
+            }
+        }
         let last_head = core.info().map(|i| i.commit_index.get());
         let lan = LanDiscovery::new(inner.lan.clone(), inner.endpoint.id());
         // The core got its route when the session was set up; give it the
@@ -119,7 +129,6 @@ impl Driver {
             game,
             clock,
             links: BTreeMap::new(),
-            next_link: 0,
             link_tx,
             link_rx,
             events: ev_tx,
@@ -137,6 +146,8 @@ impl Driver {
             relay_ready,
             held_invites: Vec::new(),
             invite_deadline: None,
+            presence: Presence::default(),
+            presence_sent: None,
         };
         tokio::spawn(driver.run(initial, req_rx, route_rx));
         SessionHandle {
@@ -195,6 +206,11 @@ impl Driver {
                 () = sleep_until(deadline), if deadline.is_some() => self.input(Input::Tick),
             }
         };
+        // Close the request channel before reporting "stopped": a command or
+        // blob request sent after `is_stopped()` must fail with
+        // `SessionClosed`, not sit unread in the queue. Pending blob requests
+        // are dropped here, so their callers get `SessionClosed` too.
+        drop(requests);
         let links = std::mem::take(&mut self.links);
         for (_, w) in links {
             if graceful {
@@ -212,6 +228,10 @@ impl Driver {
             for t in self.closing.drain(..) {
                 let _ = t.await;
             }
+        }
+        if let Some(hub) = &self.inner.platform {
+            hub.presence(Presence::default());
+            hub.detach();
         }
         self.inner.release();
         let _ = self.stopped.send(true);
@@ -339,6 +359,13 @@ impl Driver {
                 }
                 // No mDNS in the Internet profile: sessions are joined by
                 // invite. A discovery request is answered with a diagnostic.
+                // Same room: the platform adapter advertises and scans.
+                Output::Advertise(ad) if self.inner.platform.is_some() => {
+                    self.presence.advertise_session = ad.is_some();
+                }
+                Output::Discover(f) if self.inner.platform.is_some() => {
+                    self.presence.discover = f.is_some();
+                }
                 Output::Advertise(_) if self.inner.is_internet() => {}
                 Output::Discover(f) if self.inner.is_internet() => {
                     if f.is_some() {
@@ -367,12 +394,26 @@ impl Driver {
     }
 
     fn alloc_link(&mut self) -> LinkId {
-        let l = LinkId(self.next_link);
-        self.next_link += 1;
-        l
+        LinkId(
+            self.inner
+                .next_link
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst),
+        )
     }
 
     fn connect(&mut self, req: ConnectRequest) {
+        if let Some(hub) = self.inner.platform.clone() {
+            let link = self.alloc_link();
+            if let Err(error) = hub.dial(link.0, req.id, req.purpose, &req.route) {
+                self.out_diagnostics.push(RuntimeDiagnostic::DialFailed {
+                    purpose: req.purpose,
+                    error,
+                });
+                self.queued
+                    .push_back(Input::ConnectFailed { connect: req.id });
+            }
+            return;
+        }
         if req.purpose == ConnectPurpose::Probe {
             self.probe_connects.insert(req.id);
         }
@@ -478,6 +519,9 @@ impl Driver {
                     self.input(Input::LinkDown { link, reason });
                 }
             }
+            LinkEvent::Discovered(ev) => self.input(Input::Discovery(ev)),
+            // The core ignores a route equal to its current one.
+            LinkEvent::LocalRoute(route) => self.input(Input::LocalRouteChanged(route)),
         }
     }
 
@@ -545,6 +589,14 @@ impl Driver {
     }
 
     fn publish(&mut self) {
+        if let Some(hub) = &self.inner.platform {
+            self.presence.in_session =
+                self.core.my_peer_id().is_some() && self.core.state() != SessionState::Ended;
+            if self.presence_sent != Some(self.presence) {
+                self.presence_sent = Some(self.presence);
+                hub.presence(self.presence);
+            }
+        }
         let paths = self.paths();
         let head = self.core.info().map(|i| i.commit_index.get());
         let head_changed = head != self.last_head;

@@ -22,6 +22,10 @@ pub(super) struct Link {
     pub purpose: Option<ConnectPurpose>,
     pub route: Option<RouteDescriptor>,
     pub hello_ok: bool,
+    /// `host_capable` from the remote's `HELLO` (or `JOIN_REQUEST`)
+    /// `Capabilities`; copied to its `PeerState` when the link is bound, so
+    /// the host knows it before the first heartbeat (HM-020).
+    pub host_capable: Option<bool>,
     pub bound: Option<PeerId>,
     /// Unauthenticated links are dropped at this time.
     pub deadline: Option<Millis>,
@@ -84,6 +88,7 @@ impl SessionCore {
                 purpose,
                 route,
                 hello_ok: false,
+                host_capable: None,
                 bound: None,
                 deadline,
                 transfers: Default::default(),
@@ -401,6 +406,7 @@ impl SessionCore {
             );
         }
         l.hello_ok = true;
+        l.host_capable = hello.capabilities.as_ref().map(|c| c.host_capable);
         let (inbound, purpose) = (l.inbound, l.purpose);
         if inbound {
             self.send_hello(cx, link);

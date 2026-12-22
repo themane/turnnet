@@ -144,7 +144,7 @@ An invite is a `TurnNetInvite` protobuf message, encoded on its own (it is not a
 | `invite_id` | 16 bytes; names the invite for revocation, not secret |
 | `join_capability` | 32 random bytes; bearer material |
 | `host_display_metadata` | The host's display metadata |
-| `play_profile` | `1` Local LAN, `2` Internet; informational |
+| `play_profile` | `1` Local LAN, `2` Internet, `3` same room (Phase 6, additive); informational |
 
 The host stores only `join_capability_verifier` (§4.2), an optional expiry measured on the host's clock, an optional use limit, a use count and a revoked flag. Invites are host-local (C-16) and do not survive a host change.
 
@@ -167,7 +167,7 @@ A heartbeat from the suspected host calls off an election that has not reached a
 
 **Re-announcement.** After the first term, a host re-sends `HOST_ANNOUNCE` with its term's base, at most once per `heartbeat_interval` per member, when the member sends an older term, recovers from `Degraded`, or heartbeats without having confirmed it follows this host (`HOST_ACK` or `STATE_ACK` in this term). A receiver with `new_term` above its own reconciles (Plan §7.8): compatible or behind → follow; an orphan tail it authored and nobody ACKed → sync from the base, drop the tail, `OrphanTailDiscarded` (C-13); anything else → fence. Equal term from its own host → `STATE_ACK`; equal term from another host → fence (`SAME_TERM_DIFFERENT_HOST`).
 
-**Graceful transfer** (Plan §7.7). The leaving host sends `HOST_TRANSFER{base = its head, new_term = term + 1, candidate}` to the lowest-join-order connected, `host_capable`, migration-eligible member and stops committing (actions sent to it are dropped and re-sent by their senders after `HostChanged`). The successor syncs up to the base if behind, sends `HOST_ACK`, announces itself, and commits `MEMBER_LEAVE(old host)` as the first commit of the new term. With no successor the host sends `SESSION_END{NO_ELIGIBLE_HOST}`.
+**Graceful transfer** (Plan §7.7). The leaving host sends `HOST_TRANSFER{base = its head, new_term = term + 1, candidate}` to the lowest-join-order connected, `host_capable` (from the member's `HELLO` or `JOIN_REQUEST` `Capabilities`, then its heartbeats; HM-020), migration-eligible member and stops committing (actions sent to it are dropped and re-sent by their senders after `HostChanged`). The successor syncs up to the base if behind, sends `HOST_ACK`, announces itself, and commits `MEMBER_LEAVE(old host)` as the first commit of the new term. With no successor the host sends `SESSION_END{NO_ELIGIBLE_HOST}`.
 
 **Fencing** (Spec §30). Triggers: an announcement that does not reconcile; two hosts for one term; the same `commit_index` with different hashes in a `STATE_COMMIT`, sync response, election view or heartbeat (heartbeats only when the head's term is the current term); a member's head in the host's own term beyond the host's head. The device enters `AUTHORITY_CONFLICT`, rejects its pending actions (`SESSION_PAUSED`), stops advertising, and sends `AUTHORITY_CONFLICT{kind, local_head, remote_head, local_host, remote_host}` (metadata only) on every bound link; a member that receives one fences too. A fenced device processes only `HELLO` and `ERROR`. *(M8)* A fenced device sends its `AUTHORITY_CONFLICT` again on every bound link once per `heartbeat_interval`, instead of a `HEARTBEAT` (HM-017). A host that receives `STATE_SYNC_REQUEST` whose `local_head` names a commit index the host holds with a different hash fences (`SameIndexDifferentHash`, HM-018).
 
@@ -369,3 +369,75 @@ Any failure raises `Diagnostic::TransferFailed{link, detail}`. A graceful close 
 
 **Diagnostics, not failures (LAN-005).** `RuntimeDiagnostic::MdnsUnavailable` when mDNS cannot start; `LanIsolationSuspected { endpoints_seen, probes_timed_out }` when endpoints were seen but for 10 s every probe dial timed out with no answer at all (client isolation on the Wi-Fi, or a firewall that passes multicast but not QUIC). A refusal or a failed handshake counts as an answer. In both cases, join by invite (LAN-006).
 
+
+
+## 6. Platform links: the same-room profile (Phase 6, M24; plan P-6, P-7)
+
+Additive. A runtime of the `SAME_ROOM` profile (`play_profile` = 3 in invites and blobs) gets its links from a platform adapter (Google Nearby, Wi-Fi Aware) instead of Iroh. Everything inside a link, the frames, the messages and the state streams, is as in §2–§5.
+
+### 6.1 Platform routes
+
+For `TRANSPORT_KIND_NEARBY` (3) and `TRANSPORT_KIND_WIFI_AWARE` (4), a `RouteDescriptor` holds:
+
+| Field | Value |
+|---|---|
+| `transport_identity` | The runtime's **transport identity**: 16 random bytes picked at start. The adapter carries it in its advertisement and connection requests. A restarted process gets a new one (a route change, REC-004). |
+| `address_data` | An encoded `PlatformAddress`: `adapter_data`, the adapter's dialing hints, at most 256 bytes, possibly empty (Nearby dials by the identity it discovers). |
+
+A route of another kind, an identity that is not 16 bytes, address data that does not decode, or hints over 256 bytes are refused (`DialError::BadPlatformRoute`), and nothing is dialed. The identity proves nothing, unlike an Iroh endpoint id: anyone can claim one. Admission rests on the join rules, join capabilities and reconnect secrets (Spec §43), as on every transport.
+
+### 6.2 Link preamble
+
+The adapter moves bytes in order on each link. Before a link reaches the core, each end sends one 21-byte preamble on it: `"TNPL"`, the version byte `1`, then its 16-byte transport identity. A link is handed to the core (`Input::LinkUp` with that identity as `observed_identity`) only after the other end's preamble has arrived. The link is closed instead when:
+
+- the preamble is malformed;
+- a dialed link answers with another identity than the route named;
+- an inbound link claims this runtime's own identity;
+- the link is not open with both preambles through within the connect timeout (20 s by default; Nearby links over Bluetooth take seconds to set up).
+
+Bytes after the preamble are the link's frames. Bytes that arrive before the adapter reports an outbound link open are kept.
+
+### 6.3 State streams
+
+`Output::SendStream` becomes the adapter's stream send (Nearby: a `STREAM` payload) with the 16-byte `transfer_id`. The receiver delivers the whole frame with its `transfer_id`. One longer than `max_frame_bytes` + 4 drops the link. The rules of §5.5 apply unchanged.
+
+### 6.4 Presence
+
+The driver tells the adapter what to advertise and scan for: `advertise_session` (the core's `Advertise`, on the host), `discover` (the core's `Discover`), and `in_session` (this device is a member: it keeps advertising its identity, so other members can link to it, reconnect, and find a new host after migration; plan P-8). As on the LAN (§5.6), a discovered endpoint is probed with `SESSION_PROBE`. The session data a client shows comes only from the host's answer. Advertisements carry the identity and the adapter's own service scoping, nothing about the session (INV-006).
+
+### 6.5 Inside the adapters: Nearby and Wi-Fi Aware *(M25, M27)*
+
+These bytes are between two TurnNet adapters. The core never sees them; they carry the links of §6.2.
+
+**Service scope.** Nearby's service id and Wi-Fi Aware's service name are both `"turnnet-"` followed by the hex of the first 12 bytes of SHA-256(`app_id`). Devices of other games, or of a game version with another `app_id`, never see each other.
+
+**Advertised info** (Nearby endpoint info, Aware service-specific info), 20 bytes:
+
+| Bytes | Field |
+|---|---|
+| 0–1 | `"TN"` |
+| 2 | version `1` |
+| 3 | flags: bit 0 set while the device hosts a session |
+| 4–19 | the 16-byte transport identity |
+
+A device advertises while it is in a session (the host flag only while it hosts) and scans while the app discovers or while it must link to an identity it has not seen. Only hosts are reported to the core as found endpoints. There is nothing about the session in the info (INV-006).
+
+**Channels.** Nearby holds one connection per pair of devices, and Aware data paths are scarce, so one connection (Nearby) or data path (Aware) carries every TurnNet link between two devices as a *channel*. A channel is named by the link number of the side that opened it, plus a flag saying whether the sender opened it. Every message is:
+
+| Bytes | Field |
+|---|---|
+| 0–3 | sequence number (u32, big-endian), per connection and direction, from 0 |
+| 4 | type: `1` OPEN, `2` DATA, `3` CLOSE, `4` STREAM |
+| 5 | flags: bit 0 set when the sender opened the channel |
+| 6–13 | channel (u64, big-endian) |
+| 14– | body |
+
+- `OPEN` opens a channel; the receiver makes a new inbound link for it.
+- `DATA` carries link bytes. A link frame larger than the payload limit is split over several `DATA` messages, in order.
+- `CLOSE` ends a channel.
+- **Nearby:** each message is one BYTES payload. The receiver hands messages on in sequence order whatever order they arrive in, holding up to 4 096 early ones; a gap that never fills drops the connection. A state frame goes as a STREAM payload, announced by a `STREAM` message whose body is the 16-byte `transfer_id` and the STREAM payload's id (the same on both sides). Whichever of the two arrives first waits for the other, up to 4.
+- **Wi-Fi Aware:** messages go over a TCP socket on the data path, each preceded by its length (u32, big-endian; at most 17 MiB). The sequence number is 0, since TCP keeps the order. A `STREAM` message's body is the `transfer_id` followed by the whole state frame.
+
+**Wi-Fi Aware connect request.** To link to a device it has discovered, the dialer sends it a discovery message: `"TNAQ"`, the dialer's 16-byte identity, then a fresh random passphrase (24 hex characters). The receiver sets up the data path as responder and the dialer as initiator, both with that passphrase (WPA2-PSK on the path), then the dialer connects a TCP socket to the port the responder put in its network specifier. When two devices dial each other at once, the dial from the smaller identity wins, and the other side answers it instead of its own.
+
+**Connections accepted automatically** (plan Q-8): any TurnNet device's connection request is accepted. Membership is decided by the session: join rules, capabilities and reconnect secrets.

@@ -100,10 +100,7 @@ impl std::fmt::Debug for ResumedGame {
 }
 
 fn profile_to_pb(p: PlayProfile) -> u32 {
-    match p {
-        PlayProfile::LocalLan => 1,
-        PlayProfile::Internet => 2,
-    }
+    p.code()
 }
 
 impl SessionCore {
@@ -164,11 +161,7 @@ impl ResumedGame {
         if !(MIN_PLAYERS..=MAX_PLAYERS).contains(&b.max_players) {
             return Err(bad("max_players"));
         }
-        let play_profile = match b.play_profile {
-            1 => PlayProfile::LocalLan,
-            2 => PlayProfile::Internet,
-            _ => return Err(bad("play profile")),
-        };
+        let play_profile = PlayProfile::from_code(b.play_profile).ok_or(bad("play profile"))?;
         let previous_host = convert::peer(&b.previous_host_peer_id).map_err(|_| bad("host id"))?;
         let mut seats = Vec::with_capacity(b.seats.len());
         for seat in &b.seats {

@@ -11,7 +11,7 @@ audience:
 
 How to build a 2–8 player turn-based multiplayer game on TurnNet.
 
-> **Status: preview.** Phase 1 of TurnNet (M1 to M8) is complete: identities, protocol, commit chain, the session core with create, discover, join, member mesh, heartbeats, actions and commits, catch-up sync, leave/remove and invites, hidden-information replication policies, host migration, graceful host transfer, split-brain fencing, reconnect and redial, route rebinding, the recovery blob and lifecycle reports, all tested in the deterministic simulator (including a 1 000-seed randomized fault soak). **Phase 2 (M9 to M13) is complete:** `turnnet-iroh` runs sessions over Iroh QUIC on a local network with no Internet and no relay, and drives the core for you (§5.7). **Phase 3 (M14 to M15) is complete:** players on the same Wi-Fi find a game without an invite, and the whole Local LAN profile is tested with no Internet. **Phase 4 (M16 to M19) is built and tested:** Internet play with your game's relays, through NAT routers, relays and IPv6, with path changes, host death and restarts, in Docker and once through n0's public relays (§5.7, "Playing over the Internet"). The mobile SDKs (§6) and same-room transports come later. The session API in this guide follows [Session_API.md](Session_API.md). Names and signatures may change before release. Code marked *planned* will not compile yet.
+> **Status: preview.** Phase 1 of TurnNet (M1 to M8) is complete: identities, protocol, commit chain, the session core with create, discover, join, member mesh, heartbeats, actions and commits, catch-up sync, leave/remove and invites, hidden-information replication policies, host migration, graceful host transfer, split-brain fencing, reconnect and redial, route rebinding, the recovery blob and lifecycle reports, all tested in the deterministic simulator (including a 1 000-seed randomized fault soak). **Phase 2 (M9 to M13) is complete:** `turnnet-iroh` runs sessions over Iroh QUIC on a local network with no Internet and no relay, and drives the core for you (§5.7). **Phase 3 (M14 to M15) is complete:** players on the same Wi-Fi find a game without an invite, and the whole Local LAN profile is tested with no Internet. **Phase 4 (M16 to M19) is built and tested:** Internet play with your game's relays, through NAT routers, relays and IPv6, with path changes, host death and restarts, in Docker and once through n0's public relays (§5.7, "Playing over the Internet"). **Phases 5–6 for Android (M20 to M28) are built and tested on the desktop JVM and the Android emulator, not yet on phones:** the Kotlin SDK for Android and desktop JVM apps (§6), Android network and lifecycle helpers, and same-room play over Google Nearby with Wi-Fi Aware as fallback. iOS comes later. The session API in this guide follows [Session_API.md](Session_API.md). Names and signatures may change before release. Code marked *planned* will not compile yet.
 >
 > Sections 1–4 and the checklist (§16) describe how the library works and how to design your game. They don't depend on API details and are safe to follow now.
 
@@ -28,6 +28,8 @@ How to build a 2–8 player turn-based multiplayer game on TurnNet.
 | Iroh transport and runtime, `LOCAL_LAN`, join by invite (`turnnet-iroh`) | ✅ Phase 2 (M9–M13) |
 | `LOCAL_LAN` discovery (mDNS + session probe), offline LAN acceptance | ✅ Phase 3 (M14–M15) |
 | `INTERNET` profile: relay list, invites that wait for the relay, direct and relayed paths (`turnnet-iroh`) | ✅ M16 |
+| Kotlin SDK (`turnnet-kotlin`, desktop JVM too) and Android AAR (`turnnet-android`) | ✅ M20–M22 (JVM and emulator; phones pending) |
+| `SAME_ROOM` profile over platform links (Nearby, Wi-Fi Aware) | ✅ M24–M27 (JVM with fakes and emulator; phones pending) |
 | Resume a dropped game in a new session (`export_resume_blob`, §9.4) | ✅ M15 (RES-001) |
 | Iroh `INTERNET` over NATs and IPv6, path changes, host migration, acceptance | ✅ M17–M19, in Docker; not yet on real routers, mobile networks or phones |
 | Android (Kotlin) SDK, phone tests on LAN and Internet | Phase 5, Android plan (M20–M23) |
@@ -442,25 +444,81 @@ host.command(Command::CreateInvite(InviteOptions { ttl_ms: Some(15 * 60_000), ma
 
 ---
 
-## 6. Mobile SDKs (Phase 5, preview of shape)
+## 6. Kotlin and Android (Phases 5–6, M20–M28)
 
-The Kotlin and Swift facades will expose the same concepts with idiomatic async APIs. A conceptual Kotlin example:
+The Kotlin SDK has two parts (Phase 5–6 plan P-1):
+
+- **`turnnet-kotlin`** (plain JVM): the facade `dev.turnnet` (`TurnNetRuntime`, `Session`, `GameAdapter`, `ReplicationPolicy`, `TurnNet`) and the generated types in `dev.turnnet.ffi` (`SessionEvent`, `Snapshot`, `TurnNetException`...). Desktop Kotlin/Java apps on Linux, Windows and macOS use it as it is; its jar carries the native library of the machine that built it.
+- **`turnnet-android`** (AAR): the native libraries for `arm64-v8a` and `x86_64` (`minSdk` 26), the Android helpers (`dev.turnnet.android`), and the same-room adapters (`nearby/`, `wifiaware/`).
+
+Build commands: `platform/README.md`. **Status: tested on the desktop JVM and the Android emulator; not yet on phones** (see the Phase 5–6 plan's summaries).
+
+**Rules.** `validateAndApply` must be a pure function of its inputs (§3), quick, and must not call TurnNet. It runs on TurnNet's thread. An exception there rejects the action with `GameRules(0)` and raises `Diagnostic.CallbackFailed`; it never crashes the app. Read events with `session.events` (one collector) or `nextEvent(timeoutMs)`. Do not wrap `nextEvent()` in `withTimeout`: a `withTimeout` may drop a value that arrives just as it fires.
 
 ```kotlin
-val session = TurnNet.createSession(
-    CreateSessionOptions(
-        playProfile = PlayProfile.LOCAL_LAN,
-        maxPlayers = 4,
-        initialGameState = board.encode(),
-        joinPolicy = JoinPolicy.OPEN,
-    ),
-    game = myGameAdapter,
+class Board : GameAdapter {
+    override fun validateAndApply(actor: String, action: ByteArray, state: ByteArray): ActionResult {
+        val b = decode(state)
+        if (!b.isLegal(actor, action)) return ActionResult.Rejected(1u)
+        return ActionResult.Accepted(b.apply(actor, action).encode())
+    }
+    override fun onStateCommitted(visible: StateRepresentation, stateVersion: ULong, commitIndex: ULong) {
+        render(decode(visible.publicState))
+    }
+}
+
+// Local LAN (same Wi-Fi). Internet: TurnNet.internet(Relays.Custom(listOf("https://relay.example.com")))
+val rt = TurnNetRuntime.start(TurnNet.localLan())
+val session = rt.createSession(
+    CreateOptions(maxPlayers = 4u, initialGameState = Board().encode(), joinPolicy = JoinPolicy.OPEN,
+        appId = "my.game.v1".toByteArray(), displayMetadata = "Ana".toByteArray()),
+    Board(),
 )
-session.events.collect { event -> /* see §8 */ }
+session.createInvite()                       // arrives as SessionEvent.InviteCreated(invite, ...)
+scope.launch {
+    session.events.collect { e ->
+        when (e) {
+            is SessionEvent.InviteCreated -> share(e.invite)
+            is SessionEvent.ActionRejected -> showError(e.reason)
+            is SessionEvent.HostChanged -> showHost(e.host)
+            is SessionEvent.SessionEnded -> leaveScreen(e.reason)
+            else -> {}
+        }
+    }
+}
 session.submitAction(move.encode())
+
+// A joiner:
+val s = otherRt.joinInvite(ClientOptions("my.game.v1".toByteArray(), "Bo".toByteArray()), invite, Board())
 ```
 
-All SDK calls are non-blocking from the UI thread. Platform permissions are handled by helpers in the SDK: nearby devices, local network, and Wi-Fi Aware.
+**On Android**, add per runtime and per session:
+
+```kotlin
+val net = TurnNetAndroid.watchNetwork(context, rt, scope)        // network changes -> Iroh (IROH-010)
+val support = TurnNetAndroid.support(context, rt, session, scope) // multicast lock + background/foreground (REL-007)
+// ...
+support.close(); net.close(); session.close(); rt.shutdown()
+```
+
+Ask for `TurnNetPermissions.missing(context, profile)` first: Android 17 (API 37) has a runtime permission, `ACCESS_LOCAL_NETWORK`, for LAN devices. Save `session.exportRecoveryBlob()` after commits. After a process kill, `rt.restore(blob, Board())` brings the player back (§9).
+
+**Same room** (phone to phone, no router, no Internet; Decisions ROOM-001 to ROOM-006):
+
+```kotlin
+when (val c = SameRoom.choose(context)) {                       // Nearby first, then Wi-Fi Aware
+    is Choice.Use -> {
+        val adapter = SameRoom.adapter(context, c.kind, "my.game.v1".toByteArray())!!
+        val rt = TurnNetRuntime.startSameRoom(c.kind, adapter)
+        // then exactly as above: createSession / joinInvite / idleSession + startDiscovery
+    }
+    is Choice.None -> showError("No same-room play here: ${SameRoom.why(context, SameRoomKind.NEARBY)}")
+}
+```
+
+Same room needs the transport's runtime permissions (`TurnNetPermissions.requiredForSameRoom`). Declare them in your app's manifest; the library does not, so LAN-only games do not ask for Bluetooth or location (see the sample app's manifest). Nearby needs Google Play services. Wi-Fi Aware needs a phone with Wi-Fi Aware and Android 10 or newer. If Nearby fails to start a session, call `SameRoom.choose(context, nearbyFailed = true)` to fall back to Wi-Fi Aware.
+
+**Example:** the sample app (`platform/android/sample`) has a diagnostics screen and plays the counter game in every profile; `dev.turnnet.testing.CounterPeer` is its game loop.
 
 ---
 
@@ -614,6 +672,10 @@ With `turnnet-iroh`: `handle.export_resume_blob().await?`, then `Command::End`, 
 
 ---
 
+**Known limit at the end of a game** (Decisions HM-021):
+
+- A device that was re-linking when the host ended the game can get `SessionEnded(NoSurvivors)` instead of `Ended`. Its state is the final one, so decide "game over" from your game state, not from the end reason.
+
 ## 10. Invites (Internet play)
 
 Invites matter in sessions created with `JoinPolicy::RequireCapability`; an `Open` session admits anyone who can reach it.
@@ -719,7 +781,7 @@ Phases 2 and 3 ship three crates:
 - `turnnet-sim`, the deterministic simulator (not published);
 - `turnnet-iroh`, the runtime that plays sessions over Iroh QUIC on a local network (§5.7).
 
-There are no mobile SDKs yet (Phase 5), so today you can:
+Phases 5–6 add the Kotlin SDK and the Android library (§6): Kotlin and Java apps on the desktop and on Android use the same sessions, on Local LAN, the Internet and (Android) in the same room. They are tested on the desktop JVM and the Android emulator; phone tests are pending. Today you can also:
 
 - design your state and action formats with §3, and unit-test `validate_and_apply`;
 - test whole sessions, faults included, against `turnnet-sim` (§12);

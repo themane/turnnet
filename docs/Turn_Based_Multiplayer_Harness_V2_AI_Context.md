@@ -1227,3 +1227,21 @@ References:
 
 **NET-014 (2026-12-21): Internet heartbeat 5 s.** Owner decision to cut idle data: Internet `heartbeat_interval` 5 s (Iroh pings idle paths every 5 s itself), `peer_suspect_after` 21 s and `host_election_after` 23 s (amends NET-013's 18 s / 20 s after Docker paused play for up to 19.7 s), and a new public `SessionConfig::redial_interval_ms` (2 s on both profiles) that paces REC-009 redials and REC-013's late redial (five redial intervals). Measured at 8 players: about 98 KB/min per peer idle direct and 115 KB/min relayed (was 160 / 250), host handover 28.5 s (was 22.4 s); every Docker Internet suite passes. Tests: `sim/tests/internet_timers.rs`, `host_death_on_internet_timers_*` in `iroh/tests/internet_faults.rs`. No wire change.
 
+**Phases 5–6 for Android are built (M20–M28, 2026-12-22); phone tests are pending** (no phone was reachable while they were built). Details are in the plan's "as built" sections and its Phases 5–6 summary.
+
+- **Bindings:** `bindings/ffi` (`turnnet-ffi`, UniFFI) exposes the `turnnet-iroh` runtime. Kotlin adapters and policies cannot crash the process; events and diagnostics are numbered and redelivered, so a cancelled Kotlin read loses nothing.
+- **Kotlin SDK:** `platform/kotlin` (`turnnet-kotlin`, plain JVM, also for desktop Kotlin/Java apps) and `platform/android` (`turnnet-android` AAR: network watcher, multicast lock, lifecycle bridge, permissions including Android 17's `ACCESS_LOCAL_NETWORK`, the sample app, device scripts).
+- **The platform link seam (P-6):** `Profile::SameRoom(PlatformLinks)` runs the same driver over links a platform adapter supplies, with a 16-byte transport identity exchanged in a preamble (protocol.md §6). `PlayProfile::SameRoom` is wire code 3.
+- **Same-room adapters, in plain Kotlin over small API interfaces:**
+  - Google Nearby (`P2P_CLUSTER`): one connection per pair carrying the links as channels, sequence numbers, STREAM payloads;
+  - Wi-Fi Aware (Android 10+): one PSK data path per pair with a TCP socket;
+  - the fallback rule: Nearby, then Aware.
+- **Tests:** Rust in-process tests over a fake platform transport; JVM tests run whole games through the real adapters over fake Nearby and Wi-Fi Aware networks; tests on the API 37 emulator.
+- **HM-020 (implemented after M28):** every peer takes a member's `host_capable` from the `Capabilities` of the `HELLO` (or `JOIN_REQUEST`) its link opened with; heartbeats still update it. A host that leaves right after a join or a reconnect now hands over instead of ending the game (`NO_ELIGIBLE_HOST`). No wire change.
+
+Open items:
+
+- every phone row of the plan (the M23 matrix, the M25 Nearby spike, same room on phones, Android 17's permission on a phone);
+- HM-021 (accepted limitation): a member that misses `SESSION_END` while re-linking ends as `NoSurvivors`, with the final state;
+- iOS (ROAD-005);
+- Phase 7.
