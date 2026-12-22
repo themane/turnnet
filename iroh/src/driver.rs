@@ -206,6 +206,11 @@ impl Driver {
                 () = sleep_until(deadline), if deadline.is_some() => self.input(Input::Tick),
             }
         };
+        // Close the request channel before reporting "stopped": a command or
+        // blob request sent after `is_stopped()` must fail with
+        // `SessionClosed`, not sit unread in the queue. Pending blob requests
+        // are dropped here, so their callers get `SessionClosed` too.
+        drop(requests);
         let links = std::mem::take(&mut self.links);
         for (_, w) in links {
             if graceful {

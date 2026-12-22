@@ -56,6 +56,10 @@ jobs:
           distribution: temurin
           java-version: "21"
       - uses: android-actions/setup-android@v3
+        with:
+          # The default ("tools platform-tools") fails: newer cmdline-tools
+          # have no 'tools' package.
+          packages: platform-tools
       - name: Android NDK and platform
         run: sdkmanager --install "ndk;30.0.16248370" "platforms;android-37.0"
       - run: cargo install cargo-ndk --locked

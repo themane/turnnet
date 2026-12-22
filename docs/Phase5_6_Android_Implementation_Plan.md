@@ -637,3 +637,8 @@ Run on the M28 commit in a separate worktree; stopped early at the owner's reque
 This also covers the two suites skipped at the M28 checkpoint (`offline`, `internet`).
 
 **Still open:** items 1, 2 and 4–7 of the Phases 5–6 summary (every phone row, the Nearby mesh limit, Windows and macOS runs, Android 17's permission on a phone, HM-021 as accepted, iOS and Phase 7).
+
+**CI on the PR (first run of the Phase 5–6 jobs):** `rust-desktop` on Windows and macOS passed. Two fixes followed:
+
+- **A race in `turnnet-iroh` (since M20):** the driver reported "stopped" before closing its command channel. So a `command()` sent right after `is_stopped()` turned true could return `Ok` and be lost unread, instead of failing with `SessionClosed`. The driver now closes the channel first. Found by `control.rs::split_handle_commands_and_events` on the CI runner. Pinned to one CPU here, that test failed 40 of 40 runs before the fix and 0 of 40 after.
+- **The `kotlin-android` job's setup:** `android-actions/setup-android@v3` installs `tools platform-tools` by default, and current cmdline-tools have no `tools` package. It now installs `platform-tools` only.
