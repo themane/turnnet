@@ -478,3 +478,45 @@ Until it runs, the mesh-size limit of plan §6 stays open. Same-room games large
 - a radio that holds fewer connections than the game needs (cap 2, 4 players): the join past the limit fails cleanly (`Unreachable`/`Timeout`) instead of hanging.
 
 **Not tested in M26:** all of it on phones (`sameroom.sh host-death transfer reconnect restart no-router`); Nearby over Bluetooth only; the real reconnect times.
+
+## M27 as built (2026-12-22)
+
+**What exists**
+
+- **The Wi-Fi Aware adapter** (`dev.turnnet.sameroom.AwareLinks`, plain Kotlin) over a small `AwareApi` interface; the wire format is protocol.md §6.5.
+  - It publishes while in a session (with the host flag while hosting) and subscribes while discovering or while a link needs an identity not seen yet.
+  - It sends a connect request with a fresh passphrase over discovery. Then a PSK data path (the dialer initiates, the remote responds) and a TCP socket on it.
+  - **One data path per pair** carries every link as a channel, with length-prefixed frames.
+  - When both sides dial at once, the smaller identity's dial wins.
+  - A socket that cannot take a write drops its connection, so a reconnect can start.
+- **`AndroidAwareApi`** (`turnnet-android`): `AwareApi` over `WifiAwareManager`. Publish/subscribe and discovery messages, then a data path through `ConnectivityManager.requestNetwork` with a `WifiAwareNetworkSpecifier`: the responder listens on a server socket whose port goes in the specifier, and the initiator reads the peer's IPv6 address and port from `WifiAwareNetworkInfo` and connects.
+- **`TurnNetWifiAware`**: feature detection (`FEATURE_WIFI_AWARE`, `isAvailable`, permissions, free data paths from Android 12) as an `Unavailable` reason; the service name; the adapter.
+- **The fallback rule** (`dev.turnnet.sameroom.Fallback`, plain Kotlin, ROOM-003, MODE-005): Nearby first. Wi-Fi Aware when Nearby is unsupported, off, blocked by permissions or failed at session start. Otherwise `Choice.None` with a reason for each (ROOM-005). `SameRoom.choose(context, nearbyFailed)` applies it on a device, and `SameRoom.why` gives the reason in words.
+- **The fake Wi-Fi Aware network** (`dev.turnnet.testing.FakeAware`): discovery, messages, data paths that pair by passphrase, sockets with random chunking. Faults: a cap on data paths, broken paths, death.
+- Sample app: `tn_room=aware`. `sameroom.sh` with `TN_ROOM=aware`.
+
+**Deviations and findings**
+
+- **Wi-Fi Aware needs Android 10 (API 29) here**, though the library's `minSdk` is 26. The network specifier and the peer's address API that the data path uses start at 29. On older phones Aware reports `UNSUPPORTED` with that reason (ROOM-005); Nearby still works there.
+- **Aware pairing** (Spec §50.2) is not used: each link uses a fresh random passphrase, sent in the connect request. That request goes over Aware's discovery messages, which are not encrypted, so the passphrase protects against devices outside the game, not against a nearby listener. The link carries TurnNet frames whose integrity and admission rest on TurnNet itself (P-7). Pairing could replace this later on phones that support it.
+- **Bugs found and fixed while testing:** simultaneous dials set up two data paths, and each side then closed a different one, over and over (fixed by the tie-break); a broken socket was not noticed by its own side's adapter (fixed by dropping a connection whose socket refuses a write). The fake had to report a broken data path at both ends, as a phone does.
+- **A crash in the Kotlin facade, found on the emulator (there since M20):** closing a `Session` while its snapshot watcher was between two reads let the watcher call into the already-freed native session. On Android that uncaught exception kills the app; on the JVM it was only printed. The watcher now stops quietly on close, and `close()` is idempotent.
+
+**Tested (JVM, the real adapter on the fake Aware):**
+
+- play at 2, 4 and 8, one data path per pair;
+- 1 MiB states;
+- joining by discovery;
+- every data path of a member broken: all come back, the mesh is whole and play goes on;
+- host death at 3, 4 and 8;
+- a member restarting from its blob;
+- a data-path cap of 1: a join past it fails cleanly (`Unreachable`/`Timeout`);
+- the fallback rule for every combination of reasons.
+
+- **Emulator** (API 37, no Wi-Fi Aware hardware), 9 instrumented tests pass:
+  - the 8 of M22;
+  - `TurnNetWifiAware.status` is `UNSUPPORTED`, `SameRoom.why` names it, and there is no Aware adapter; all at once.
+  
+  The sample app with `tn_room=aware` logs `FAIL same room unavailable: this device has no Wi-Fi Aware (or runs Android below 10)` at once (ROOM-005). With `tn_room=nearby` it hosts. Logcat shows Play services' Nearby advertising TurnNet's 20-byte endpoint info under the derived service id (with only one emulator, there is nothing to connect to).
+
+**Not tested in M27:** `AndroidAwareApi` on a phone (no phones reachable). Availability detection and the real data-path limits on the owner's phones are in `sameroom.sh` and the README checklist. The emulator has no Wi-Fi Aware.

@@ -127,4 +127,21 @@ class HelpersTest {
             assertTrue(missing.isEmpty())
         }
     }
+
+    /** ROOM-005: a device without Wi-Fi Aware (the emulator) gets a clear reason at once, never a hang. */
+    @Test
+    fun sameRoomUnavailabilityIsReportedQuickly() {
+        val t0 = System.currentTimeMillis()
+        val aware = dev.turnnet.android.wifiaware.TurnNetWifiAware.status(ctx)
+        val why = SameRoom.why(ctx, dev.turnnet.ffi.SameRoomKind.WIFI_AWARE)
+        val choice = SameRoom.choose(ctx)
+        assertTrue(System.currentTimeMillis() - t0 < 2_000, "answered at once")
+        if (!ctx.packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_WIFI_AWARE)) {
+            assertEquals(dev.turnnet.sameroom.Unavailable.UNSUPPORTED, aware)
+            assertTrue(why!!.contains("Wi-Fi Aware"), why)
+            assertEquals(null, SameRoom.adapter(ctx, dev.turnnet.ffi.SameRoomKind.WIFI_AWARE, app))
+        }
+        // Either Nearby is usable here, or the choice names a reason for both.
+        assertTrue(choice is dev.turnnet.sameroom.Choice.Use || choice is dev.turnnet.sameroom.Choice.None, "$choice")
+    }
 }

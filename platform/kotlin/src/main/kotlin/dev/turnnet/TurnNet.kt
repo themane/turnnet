@@ -48,6 +48,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 
@@ -285,13 +286,24 @@ class Session internal constructor(private val native: NativeSession) : AutoClos
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val snap = MutableStateFlow(native.snapshot())
 
+    private val closed = java.util.concurrent.atomic.AtomicBoolean(false)
+
     init {
+        // Follows the native snapshots until the session stops or is closed.
+        // After close() the native object is gone: the loop must stop quietly
+        // (an uncaught exception here would kill an Android app).
         scope.launch {
-            while (true) {
-                val s = native.nextSnapshot() ?: break
-                snap.value = s
+            try {
+                while (isActive && !closed.get()) {
+                    val s = native.nextSnapshot() ?: break
+                    snap.value = s
+                }
+                if (!closed.get()) snap.value = native.snapshot()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: IllegalStateException) {
+                // closed while reading
             }
-            snap.value = native.snapshot()
         }
     }
 
@@ -387,7 +399,9 @@ class Session internal constructor(private val native: NativeSession) : AutoClos
     /** Stops like a process death (no goodbye) and waits for it. */
     suspend fun abort() = native.abort()
 
+    /** Frees the session (without [leave]: like a process death). Idempotent. */
     override fun close() {
+        if (!closed.compareAndSet(false, true)) return
         scope.cancel()
         native.close()
     }

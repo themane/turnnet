@@ -405,13 +405,13 @@ Bytes after the preamble are the link's frames. Bytes that arrive before the ada
 
 The driver tells the adapter what to advertise and scan for: `advertise_session` (the core's `Advertise`, on the host), `discover` (the core's `Discover`), and `in_session` (this device is a member: it keeps advertising its identity, so other members can link to it, reconnect, and find a new host after migration; plan P-8). As on the LAN (§5.6), a discovered endpoint is probed with `SESSION_PROBE`. The session data a client shows comes only from the host's answer. Advertisements carry the identity and the adapter's own service scoping, nothing about the session (INV-006).
 
-### 6.5 Inside the adapters: Nearby *(M25)*
+### 6.5 Inside the adapters: Nearby and Wi-Fi Aware *(M25, M27)*
 
 These bytes are between two TurnNet adapters. The core never sees them; they carry the links of §6.2.
 
-**Service scope.** Nearby's service id is `"turnnet-"` followed by the hex of the first 12 bytes of SHA-256(`app_id`). Devices of other games, or of a game version with another `app_id`, never see each other.
+**Service scope.** Nearby's service id and Wi-Fi Aware's service name are both `"turnnet-"` followed by the hex of the first 12 bytes of SHA-256(`app_id`). Devices of other games, or of a game version with another `app_id`, never see each other.
 
-**Advertised info** (Nearby endpoint info), 20 bytes:
+**Advertised info** (Nearby endpoint info, Aware service-specific info), 20 bytes:
 
 | Bytes | Field |
 |---|---|
@@ -422,7 +422,7 @@ These bytes are between two TurnNet adapters. The core never sees them; they car
 
 A device advertises while it is in a session (the host flag only while it hosts) and scans while the app discovers or while it must link to an identity it has not seen. Only hosts are reported to the core as found endpoints. There is nothing about the session in the info (INV-006).
 
-**Channels.** Nearby holds one connection per pair of devices, so one connection carries every TurnNet link between two devices as a *channel*. A channel is named by the link number of the side that opened it, plus a flag saying whether the sender opened it. Every message is:
+**Channels.** Nearby holds one connection per pair of devices, and Aware data paths are scarce, so one connection (Nearby) or data path (Aware) carries every TurnNet link between two devices as a *channel*. A channel is named by the link number of the side that opened it, plus a flag saying whether the sender opened it. Every message is:
 
 | Bytes | Field |
 |---|---|
@@ -436,5 +436,8 @@ A device advertises while it is in a session (the host flag only while it hosts)
 - `DATA` carries link bytes. A link frame larger than the payload limit is split over several `DATA` messages, in order.
 - `CLOSE` ends a channel.
 - **Nearby:** each message is one BYTES payload. The receiver hands messages on in sequence order whatever order they arrive in, holding up to 4 096 early ones; a gap that never fills drops the connection. A state frame goes as a STREAM payload, announced by a `STREAM` message whose body is the 16-byte `transfer_id` and the STREAM payload's id (the same on both sides). Whichever of the two arrives first waits for the other, up to 4.
+- **Wi-Fi Aware:** messages go over a TCP socket on the data path, each preceded by its length (u32, big-endian; at most 17 MiB). The sequence number is 0, since TCP keeps the order. A `STREAM` message's body is the `transfer_id` followed by the whole state frame.
+
+**Wi-Fi Aware connect request.** To link to a device it has discovered, the dialer sends it a discovery message: `"TNAQ"`, the dialer's 16-byte identity, then a fresh random passphrase (24 hex characters). The receiver sets up the data path as responder and the dialer as initiator, both with that passphrase (WPA2-PSK on the path), then the dialer connects a TCP socket to the port the responder put in its network specifier. When two devices dial each other at once, the dial from the smaller identity wins, and the other side answers it instead of its own.
 
 **Connections accepted automatically** (plan Q-8): any TurnNet device's connection request is accepted. Membership is decided by the session: join rules, capabilities and reconnect secrets.
