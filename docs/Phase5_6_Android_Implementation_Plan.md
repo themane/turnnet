@@ -233,3 +233,35 @@ Built on branch `phase5-6-android` (one branch for M20–M28, as the owner asked
 - `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`: pass. `cargo test --workspace`: 400 passed; with `unredacted-debug`: 397 passed.
 
 **Not tested in M20:** the Windows and macOS jobs (they run on GitHub, not here); a JVM app on Windows or macOS; phones; the Internet profile from Kotlin (M21).
+
+## M21 as built (2026-12-22)
+
+No Rust change in M21: the facade of M20 already covered every runtime call, so M21 is its test suite and the Internet test setup. No wire change.
+
+**What exists**
+
+- The Kotlin/JVM suite of `turnnet-kotlin` (`platform/kotlin/src/test`), 32 tests, all in one JVM over real QUIC on loopback.
+- The Internet tests start the official relay server (`iroh-relay` 1.7.0, `server` feature, plain HTTP on a free loopback port) as a separate process. Gradle installs it into `target/iroh-relay` (as the Docker suites do) and passes its path to the tests.
+- Test helpers (`TestKit.kt`): a counter game, `act()` (one move, then wait until every player holds the new state), shortened timers for failure paths.
+
+**Tested (Kotlin on the desktop JVM)**
+
+- Play: create, join, full mesh and a move by every player at every count 2–8 (`PlayTest`, 8 tests).
+- Invites and refusals (`SessionApiTest`): `RequireCapability`; a one-use invite admits one player and is then refused (`CAPABILITY_INVALID`); a revoked invite (`CAPABILITY_INVALID`); another app (`APP_MISMATCH`); not joinable (`NOT_JOINABLE`), then joinable again; a full session (`SESSION_FULL`); a member's `createInvite` is refused as `Diagnostic.Core(CommandRejected, NotHost)`; `decodeInvite` reads profile, session id and host metadata.
+- Actions: rule rejection `GameRules(7)`, `PayloadTooLarge` over `maxActionPayload`, an app-chosen action id reported back in `ActionSubmitted` and `ActionCommitted`, bad ids (`InvalidId`).
+- Limits (SCOPE-010): 1 MiB states reach every member; one byte over is refused as `GameRules(0)` with `GameStateTooLarge`; **16 MiB states at 3 players** with the session limits raised to the hard cap; options over the cap are refused (`InvalidOptions`).
+- Leave, remove, end: `SessionEnded(LEFT)` and `PeerLeft(VOLUNTARY)`; `SessionEnded(REMOVED)`; a member's `end` refused; the host's `end` ends everyone (`ENDED`), sessions stop, commands then fail with `SessionClosed`, the event stream ends.
+- Runtime refusals: bad bind address, bad relay lists (`ftp://`, nine relays), bad invites, 0/1/9 players, empty app id, 257-byte metadata, `Busy` (including `restore` while a session runs), `ProfileMismatch` (a LAN invite in an Internet runtime, nothing started), `RestoreFailed` for a bad blob (the runtime stays free), shutdown twice, `ShutDown` afterwards.
+- Idle and discovery commands: `IDLE` → `DISCOVERING` → `IDLE`; `joinDiscovered` with an unknown id (`UnknownSession`); no recovery blob before joining.
+- Callbacks: an adapter that throws → `GameRules(0)` and `CallbackFailed(VALIDATE_AND_APPLY, "IllegalStateException: bad move")`; a 300 ms slow adapter still commits; `onStateCommitted` that throws is reported and play goes on.
+- Migration (`MigrationTest`): host death at 3, 4 and 8 → one new host, the dead one removed, nothing lost, play goes on; two players → the survivor is `INTERRUPTED`, the host restarts from its recovery blob with a new endpoint and both carry on; a member restarts from its blob at 2, 4 and 8 (same peer id, catches up, plays).
+- **Hidden state written in Kotlin** (`HiddenCards`, policy id 42, `PUBLIC_PRIVATE`), at 2, 4 and 8: members see only the 8-byte public part; only the two "heirs" hold the secret deck as recovery material; on host death an heir becomes host, rebuilds the whole state with the deck, and the next move uses it; with 2 players the heir is `INTERRUPTED` (HM-011). A joiner with the trusted policy is refused (`POLICY_MISMATCH`); a policy that throws for one state fails that commit (`GameRules(0)`, `CallbackFailed(BUILD_REPRESENTATION)`), the head stays, the next move commits.
+- Resume blob (RES-001): only the host has one; decoding it gives 3 seats and the old session id; a new session starts at the same state; under another policy or garbage it is refused (`InvalidResumeBlob`).
+- **Internet from Kotlin** (`InternetTest`): play at 2, 4 and 8 through the local relay; with the host on IPv4 and the members on IPv6, every host link is `RELAYED` and the member–member link `DIRECT`.
+
+**Deviations and findings**
+
+- **Discovery is not tested from Kotlin.** The JVM has no in-memory LAN (that test hook is private to `turnnet-iroh`), and real mDNS on the dev machine is not deterministic. LAN discovery stays covered by the Rust and Docker suites; from Kotlin only the commands and their refusals are tested. On phones it is in the M23 checklist.
+- **Two test-side mistakes found and fixed** while writing the suite: a move made before the mover had seen the previous commit is refused as `StaleContext` (C-8, correct behaviour), so the tests wait for every player between moves, as the Rust tests do; and a `restore` on a runtime that holds a session is `Busy` (correct).
+
+**Not tested in M21:** Kotlin on Windows and macOS (CI), Kotlin discovery over real mDNS, phones.

@@ -95,7 +95,22 @@ dependencies {
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2")
 }
 
+// The official relay server of the locked Iroh version, for the Internet
+// tests (as the Docker suites build it; Decisions TEST-012).
+val relayRoot = File(repoRoot, "target/iroh-relay")
+val relayBin = File(relayRoot, "bin/" + if (osName.contains("windows")) "iroh-relay.exe" else "iroh-relay")
+val installTestRelay = tasks.register<Exec>("installTestRelay") {
+    description = "Installs iroh-relay 1.7.0 into target/iroh-relay for the Internet tests."
+    workingDir = repoRoot
+    onlyIf { !relayBin.exists() }
+    commandLine(cargo, "install", "-q", "iroh-relay", "--version", "1.7.0", "--features", "server",
+        "--locked", "--root", relayRoot.path)
+    outputs.file(relayBin)
+}
+
 tasks.test {
+    dependsOn(installTestRelay)
+    systemProperty("turnnet.testRelay", relayBin.path)
     useJUnitPlatform()
     // Several runtimes per test, real QUIC on loopback: run test classes one
     // after another, and show what failed.

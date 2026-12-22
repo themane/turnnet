@@ -15,16 +15,8 @@ class PlayTest {
         var expected = 0L
         for ((i, p) in peers.withIndex()) {
             val add = (i + 1).toByte()
-            p.s.submitAction(byteArrayOf(add))
-            p.s.expect("ActionCommitted") {
-                when (it) {
-                    is SessionEvent.ActionCommitted -> Unit
-                    is SessionEvent.ActionRejected -> error("rejected: ${it.reason}")
-                    else -> null
-                }
-            }
             expected += add
-            for (q in peers) q.s.awaitSnapshot { counterOf(it) == expected }
+            act(p, add, peers, expected)
         }
         for (p in peers) {
             assertEquals(expected, p.game.committed, "onStateCommitted saw the last state")

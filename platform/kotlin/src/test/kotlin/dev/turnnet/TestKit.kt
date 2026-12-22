@@ -105,6 +105,19 @@ suspend fun session(settings: RuntimeSettings, n: Int): List<Peer> {
     return peers
 }
 
+/** [p] acts with [add]; waits until the action commits and every one of [peers] holds [expected]. */
+suspend fun act(p: Peer, add: Byte, peers: List<Peer>, expected: Long, timeoutMs: Long = WAIT_MS) {
+    p.s.submitAction(byteArrayOf(add))
+    p.s.expect("ActionCommitted", timeoutMs) {
+        when (it) {
+            is SessionEvent.ActionCommitted -> Unit
+            is SessionEvent.ActionRejected -> error("action rejected: ${it.reason}")
+            else -> null
+        }
+    }
+    for (q in peers) q.s.awaitSnapshot(timeoutMs) { counterOf(it) == expected }
+}
+
 suspend fun shutdown(peers: List<Peer>) {
     for (p in peers) {
         p.s.close()
