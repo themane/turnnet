@@ -57,15 +57,16 @@ fun clientOptions(meta: ByteArray = ByteArray(0)) = ClientOptions(APP, meta)
 class Peer(val rt: TurnNetRuntime, val s: Session, val game: CounterGame)
 
 /** Waits for the first event [f] accepts, skipping others. */
-suspend fun <T> Session.expect(what: String, timeoutMs: Long = WAIT_MS, f: (SessionEvent) -> T?): T =
-    withTimeout(timeoutMs) {
-        while (true) {
-            val e = nextEvent() ?: error("session stopped while waiting for $what")
-            f(e)?.let { return@withTimeout it }
+suspend fun <T> Session.expect(what: String, timeoutMs: Long = WAIT_MS, f: (SessionEvent) -> T?): T {
+    val deadline = System.currentTimeMillis() + timeoutMs
+    while (true) {
+        when (val n = nextEvent(maxOf(1, deadline - System.currentTimeMillis()))) {
+            is Next.Item -> f(n.value)?.let { return it }
+            Next.TimedOut -> error("timed out waiting for $what")
+            Next.Stopped -> error("session stopped while waiting for $what")
         }
-        @Suppress("UNREACHABLE_CODE")
-        error("unreachable")
     }
+}
 
 suspend fun Session.invite(settings: InviteSettings = InviteSettings(null, null)): ByteArray {
     createInvite(settings)

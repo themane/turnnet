@@ -2,6 +2,7 @@ package dev.turnnet.android
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import dev.turnnet.GameAdapter
+import dev.turnnet.Next
 import dev.turnnet.TurnNet
 import dev.turnnet.TurnNetRuntime
 import dev.turnnet.Session
@@ -17,7 +18,6 @@ import dev.turnnet.ffi.StateRepresentation
 import java.nio.ByteBuffer
 import kotlin.test.assertEquals
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withTimeout
 import org.junit.Test
 import org.junit.runner.RunWith
 
@@ -34,10 +34,13 @@ class EmulatorPlayTest {
             ActionResult.Accepted(enc(dec(state) + action[0]))
     }
 
-    private suspend fun <T> Session.expect(f: (SessionEvent) -> T?): T = withTimeout(30_000) {
-        var r: T? = null
-        while (r == null) r = f(nextEvent() ?: error("session stopped"))
-        r
+    private suspend fun <T> Session.expect(f: (SessionEvent) -> T?): T {
+        while (true) {
+            when (val n = nextEvent(30_000)) {
+                is Next.Item -> f(n.value)?.let { return it }
+                else -> error("no event: $n")
+            }
+        }
     }
 
     private fun mesh(s: Snapshot, n: Int) = s.info?.activePlayers == n.toUInt() &&

@@ -108,8 +108,19 @@ val installTestRelay = tasks.register<Exec>("installTestRelay") {
     outputs.file(relayBin)
 }
 
+// The Rust test peer, for the Kotlin <-> Rust interop tests (plan P-10).
+val peerBin = File(repoRoot, "target/debug/" + if (osName.contains("windows")) "turnnet-peer.exe" else "turnnet-peer")
+val buildTestPeer = tasks.register<Exec>("buildTestPeer") {
+    description = "Builds turnnet-peer for the interop tests."
+    workingDir = repoRoot
+    commandLine(cargo, "build", "-q", "-p", "turnnet-peer")
+    outputs.file(peerBin)
+    outputs.upToDateWhen { false }
+}
+
 tasks.test {
-    dependsOn(installTestRelay)
+    dependsOn(installTestRelay, buildTestPeer)
+    systemProperty("turnnet.testPeer", peerBin.path)
     systemProperty("turnnet.testRelay", relayBin.path)
     useJUnitPlatform()
     // Several runtimes per test, real QUIC on loopback: run test classes one

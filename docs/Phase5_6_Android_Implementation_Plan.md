@@ -265,3 +265,50 @@ No Rust change in M21: the facade of M20 already covered every runtime call, so 
 - **Two test-side mistakes found and fixed** while writing the suite: a move made before the mover had seen the previous commit is refused as `StaleContext` (C-8, correct behaviour), so the tests wait for every player between moves, as the Rust tests do; and a `restore` on a runtime that holds a session is `Busy` (correct).
 
 **Not tested in M21:** Kotlin on Windows and macOS (CI), Kotlin discovery over real mDNS, phones.
+
+## M22 as built (2026-12-22)
+
+**What exists**
+
+- **`TurnNetRuntime::network_changed()`** (`turnnet-iroh`, additive, P-4): calls Iroh's `Endpoint::network_change()`; harmless when nothing changed. Exposed as `NativeRuntime.networkChanged()` and `TurnNetRuntime.networkChanged()` in Kotlin.
+- **`turnnet-android` helpers** (`dev.turnnet.android`):
+  - `NetworkWatcher` (`TurnNetAndroid.watchNetwork`): a default-network callback; every change of the default network, its addresses or capabilities becomes one `networkChanged()` call, debounced by 300 ms. Shows the current transport (`wifi`, `cellular`, ...) and how many changes it passed on.
+  - `MulticastLockKeeper` (`keepMulticast`): holds a Wi-Fi multicast lock only while mDNS runs. The rule: Local LAN, and the session is `DISCOVERING` or this device is the host (Ended and Leaving excepted). The rule is a pure function, unit-tested on the JVM.
+  - `LifecycleBridge` (`followLifecycle`): `ProcessLifecycleOwner` start/stop → `setLifecycle(FOREGROUND/BACKGROUND)` (P-5). It reports the current state when attached and ignores a session that has ended. No foreground service.
+  - `TurnNetPermissions`: the runtime permissions a profile needs. Install-time permissions come with the library's manifest.
+  - `TurnNetAndroid.support(...)`: multicast and lifecycle for one session, in one `AutoCloseable`.
+- **Android 17's local-network permission** (checked in M22, as P-4 asked): API 37 has `android.permission.ACCESS_LOCAL_NETWORK`, protection level `dangerous` (a runtime permission). The library's manifest declares it, `TurnNetPermissions.required()` lists it from API 37 for both profiles (on the Internet profile only direct paths to players on the same network need it), and the sample app asks for it.
+- **The sample and test app** (`platform/android/sample`, `dev.turnnet.sample`, `targetSdk` 37): one screen with Host, Join (invite hex), Restore and Stop, and a diagnostics view (Spec §62.1) refreshed twice a second. It shows the TurnNet and Android version, the run, missing permissions, the network transport and the changes passed on, the endpoint prefix and the path counts, and the last 80 lines of the log. Started by adb with intent extras (`tn_role`, `tn_players`, `tn_moves`, `tn_invite`, `tn_relays`, `tn_move_delay`, `tn_remove_after`, `tn_pad`, `tn_port`, `tn_timeout`), it plays that game at once and logs every line to logcat (tag `TurnNetPeer`). It saves the recovery blob on every commit, for restore after a process kill.
+- **`dev.turnnet.testing.CounterPeer`** (in `turnnet-kotlin`, test tooling): the Kotlin twin of the Rust `turnnet-peer`. It uses the same app id, the same counter rules and state encoding (`turnnet_sim::Rules::Counter`), the same turn order, the same host rules (remove a member out of touch, wait for every ack, then end) and the same output lines. So the sample app on phones, JVM processes and desktop `turnnet-peer` processes can play one game.
+- **Device-test helpers** (`platform/android/device-tests/lib.sh`): install the APK and grant permissions; start a role on a phone; read and wait for its lines; start desktop peers; `tn_game N MOVES player...` (phones by serial, desktop peers as `peer:I`, with one same-hash check); network and lifecycle actions (Wi-Fi, data, airplane mode, home and back, force-stop).
+
+**Deviations and findings**
+
+- **Bug found and fixed: an event could be lost across the FFI.** The Kotlin↔Rust interop test caught it. When a Kotlin coroutine read an event inside `withTimeout`, the timeout could fire just as the event arrived, and `kotlinx.coroutines` then drops the value. The event had already left Rust, so it was gone (seen as a `SessionEnded` that never arrived). M20's note that these waits are "cancel-safe" was true only inside Rust. Fix (an FFI change, additive for Kotlin users):
+  - events and diagnostics are numbered; native keeps the last one and sends it again until a later read names it as seen, so a cancelled read loses nothing;
+  - the wait with a timeout runs in Rust: `nextEvent(timeoutMs)` and `nextDiagnostic(timeoutMs)` return `Next.Item`, `Next.TimedOut` or `Next.Stopped`, so apps do not need `withTimeout` around a read.
+  
+  `nextEvent()` with no timeout and the `events` Flow stay. Tested in Rust (unconfirmed → same item; confirmed → next; a read cancelled from outside loses nothing; a zero timeout takes what is waiting; `Stopped` after the end) and by the interop test, which failed before the fix.
+- **A test-tool bug found on the way:** my first `CounterPeer` used `tryNextEvent()` to check for "stopped" and threw away the event it took.
+- **Android 17 local network on the emulator:** a game between a desktop host and the emulator also worked with `ACCESS_LOCAL_NETWORK` revoked. Either this emulator image does not enforce it, or its NAT hides that the desktop is on the local network. Not settled; it is on the phone checklist (M23).
+- **The emulator cannot host for a desktop peer:** it sits behind its own NAT (10.0.2.x), which the desktop cannot dial. Emulator↔desktop tests therefore have the desktop host. Phone hosting is in the M23 scripts.
+- **Lifecycle on the session side** (REL-007) is tested from Kotlin on the JVM, not only through the Android bridge: the bridge only maps Android's process lifecycle onto `setLifecycle`.
+- `androidx.lifecycle` 2.11.0.
+
+**Tested**
+
+- Rust: `network_changed()` called on every runtime three times mid-game at 2, 4 and 8: no link lost, no host change, play goes on (`iroh/tests/control.rs`). FFI event redelivery (`bindings/ffi/tests/ffi.rs`).
+- Kotlin/JVM, 41 tests (the 32 of M21 plus):
+  - **Kotlin ↔ Rust interop** (`InteropTest`): the Kotlin `CounterPeer` hosts and `turnnet-peer` processes join, and the other way round, at 2, 4 and 8. Every player ends on the same commit hash.
+  - **Background and election** (`LifecycleTest`, REL-007): at 3, 4 and 8 the member that would be elected next is sent to the background. When the host dies, the next foreground member is elected instead, and play goes on after it returns to the foreground.
+- Android JVM unit tests (2): the multicast-lock rule for every state and both profiles; the permission list by API level.
+- **Emulator** (x86_64, API 37), 8 instrumented tests, all pass:
+  - the M20 play tests;
+  - `LifecycleBridge` maps CREATED/RESUMED/STARTED to background/foreground, stops after close and ignores an ended session;
+  - the multicast lock is held by the LAN host, not by a member, and is released on close;
+  - `NetworkWatcher` passes on a change when Wi-Fi and mobile data are switched off, and sees the network come back;
+  - the permission helper agrees with the package manager.
+- **Emulator ↔ desktop:** a desktop `turnnet-peer` hosts a 2-player LAN game and the sample app on the emulator joins through `lib.sh` (`tn_game`). Both report `DONE` with the same hash, the path is direct, and the game also worked with the permission revoked.
+- `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`: pass. `cargo test --workspace`: 402 passed; with `unredacted-debug`: 399 passed.
+
+**Not tested in M22:** a phone hosting for a desktop peer and joining one (the M22 exit check on a phone; no phones were reachable, see the owner instructions above); real Wi-Fi ↔ mobile data switches; Android 17's permission on a phone.

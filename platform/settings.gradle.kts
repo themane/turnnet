@@ -30,4 +30,6 @@ project(":turnnet-kotlin").projectDir = file("kotlin")
 if (!providers.gradleProperty("jvmOnly").isPresent) {
     include(":turnnet-android")
     project(":turnnet-android").projectDir = file("android")
+    include(":turnnet-sample")
+    project(":turnnet-sample").projectDir = file("android/sample")
 }

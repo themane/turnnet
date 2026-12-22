@@ -25,12 +25,15 @@ import dev.turnnet.ffi.Relays
 import dev.turnnet.ffi.RepresentationKind
 import dev.turnnet.ffi.ResumedGame
 import dev.turnnet.ffi.RuntimeSettings
+import dev.turnnet.ffi.NextItem
+import dev.turnnet.ffi.SequencedItem
 import dev.turnnet.ffi.SessionEvent
 import dev.turnnet.ffi.SessionSettings
 import dev.turnnet.ffi.SessionState
 import dev.turnnet.ffi.Snapshot
 import dev.turnnet.ffi.StateRepresentation
 import dev.turnnet.ffi.TurnNetException
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -100,6 +103,17 @@ internal class PolicyBridge(private val p: ReplicationPolicy) : dev.turnnet.ffi.
 }
 
 private fun ReplicationPolicy?.bridge(): dev.turnnet.ffi.ReplicationPolicy? = this?.let { PolicyBridge(it) }
+
+/** What a wait for the next event or diagnostic gave. */
+sealed interface Next<out T> {
+    data class Item<T>(val value: T) : Next<T>
+
+    /** Nothing came within the timeout; the session goes on. */
+    data object TimedOut : Next<Nothing>
+
+    /** The session has stopped and every item was read. */
+    data object Stopped : Next<Nothing>
+}
 
 /** Library-wide helpers. */
 object TurnNet {
@@ -181,6 +195,13 @@ class TurnNetRuntime private constructor(private val native: NativeRuntime) : Au
     suspend fun restore(blob: ByteArray, game: GameAdapter, policy: ReplicationPolicy? = null): Session =
         Session(native.restore(blob, GameBridge(game), policy.bridge()))
 
+    /**
+     * Tells TurnNet the device's network may have changed (plan P-4). On
+     * Android, `TurnNetAndroid.watchNetwork` calls it for you. Harmless when
+     * nothing changed.
+     */
+    suspend fun networkChanged() = native.networkChanged()
+
     /** Closes every connection and the endpoint; running sessions stop. */
     suspend fun shutdown() = native.shutdown()
 
@@ -213,23 +234,61 @@ class Session internal constructor(private val native: NativeSession) : AutoClos
     /** The session as of the driver's last step. */
     fun snapshot(): Snapshot = native.snapshot()
 
+    // The number of the last event and diagnostic this object handed out.
+    // Native keeps an item until a later read names it, so a read cancelled
+    // on its way across the FFI is delivered again by the next one.
+    private val eventsSeen = AtomicLong(0)
+    private val diagnosticsSeen = AtomicLong(0)
+
     /**
      * Every event in order, until the session stops. Collect it from one
      * place only: two collectors would split the events between them.
      */
     val events: Flow<SessionEvent> = flow {
-        while (true) emit(native.nextEvent() ?: break)
+        while (true) emit(nextEvent() ?: break)
     }
 
     /** Diagnostics, including contained callback failures. One collector. */
     val diagnostics: Flow<Diagnostic> = flow {
-        while (true) emit(native.nextDiagnostic() ?: break)
+        while (true) emit(nextDiagnostic() ?: break)
     }
 
-    /** The next event, or `null` once the session has stopped. */
-    suspend fun nextEvent(): SessionEvent? = native.nextEvent()
-    suspend fun tryNextEvent(): SessionEvent? = native.tryNextEvent()
-    suspend fun nextDiagnostic(): Diagnostic? = native.nextDiagnostic()
+    /** The next event, or `null` once the session has stopped and every event was read. */
+    suspend fun nextEvent(): SessionEvent? = when (val n = nextEvent(null)) {
+        is Next.Item -> n.value
+        else -> null
+    }
+
+    /**
+     * The next event within [timeoutMs] (`null`: no limit). Use this rather
+     * than wrapping [nextEvent] in `withTimeout`: kotlinx may drop a value
+     * that arrives just as its timeout fires, and that event would be lost.
+     */
+    suspend fun nextEvent(timeoutMs: Long?): Next<SessionEvent> =
+        read(native.nextEvent(eventsSeen.get().toULong(), timeoutMs?.toULong()), eventsSeen) {
+            (it as SequencedItem.Event).v1
+        }
+
+    /** An event if one is waiting, without waiting. */
+    suspend fun tryNextEvent(): SessionEvent? = (nextEvent(0) as? Next.Item)?.value
+
+    /** The next diagnostic, or `null` once the session has stopped. */
+    suspend fun nextDiagnostic(): Diagnostic? = (nextDiagnostic(null) as? Next.Item)?.value
+
+    /** The next diagnostic within [timeoutMs], as [nextEvent]. */
+    suspend fun nextDiagnostic(timeoutMs: Long?): Next<Diagnostic> =
+        read(native.nextDiagnostic(diagnosticsSeen.get().toULong(), timeoutMs?.toULong()), diagnosticsSeen) {
+            (it as SequencedItem.Diagnostic).v1
+        }
+
+    private inline fun <T> read(n: NextItem, seen: AtomicLong, f: (SequencedItem) -> T): Next<T> = when (n) {
+        is NextItem.Item -> {
+            seen.set(n.value.seq.toLong())
+            Next.Item(f(n.value.item))
+        }
+        NextItem.TimedOut -> Next.TimedOut
+        NextItem.Stopped -> Next.Stopped
+    }
 
     /** Waits until a snapshot satisfies [predicate]; throws on timeout. */
     suspend fun awaitSnapshot(timeoutMs: Long = 30_000, predicate: (Snapshot) -> Boolean): Snapshot =

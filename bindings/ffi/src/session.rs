@@ -239,6 +239,19 @@ impl NativeRuntime {
         .await
     }
 
+    /// Tells the runtime the device's network may have changed (plan P-4):
+    /// call it from the platform's network callback. Harmless when nothing
+    /// changed or after `shutdown`.
+    pub async fn network_changed(&self) {
+        let inner = self.inner.clone();
+        on_rt(async move {
+            if let Some(rt) = inner.read().await.as_ref() {
+                rt.network_changed().await;
+            }
+        })
+        .await;
+    }
+
     /// Closes every connection and the endpoint; running sessions stop.
     /// Later calls fail with `ShutDown`. Idempotent.
     pub async fn shutdown(&self) {
@@ -253,12 +266,84 @@ impl NativeRuntime {
     }
 }
 
+/// An event or a diagnostic with its number in its stream (1, 2, ...).
+#[derive(Clone, PartialEq, Eq, Debug, uniffi::Record)]
+pub struct Sequenced {
+    pub seq: u64,
+    pub item: SequencedItem,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, uniffi::Enum)]
+pub enum SequencedItem {
+    Event(SessionEvent),
+    Diagnostic(Diagnostic),
+}
+
+/// The result of waiting for the next event or diagnostic.
+#[derive(Clone, PartialEq, Eq, Debug, uniffi::Enum)]
+pub enum NextItem {
+    Item {
+        value: Sequenced,
+    },
+    /// Nothing came within the timeout.
+    TimedOut,
+    /// The session has stopped and every item was read.
+    Stopped,
+}
+
+/// `f`, or `None` after `timeout_ms`. Runs on the bindings' runtime.
+async fn wait<T>(timeout_ms: Option<u64>, f: impl Future<Output = T>) -> Option<T> {
+    match timeout_ms {
+        None => Some(f.await),
+        Some(ms) => tokio::time::timeout(std::time::Duration::from_millis(ms), f)
+            .await
+            .ok(),
+    }
+}
+
+/// A stream whose last item is kept until the reader has seen it, so a
+/// cancelled read across the FFI can be repeated without loss.
+#[derive(Debug)]
+struct Redeliver<S, T> {
+    source: S,
+    last: Option<Sequenced>,
+    seq: u64,
+    _item: std::marker::PhantomData<T>,
+}
+
+impl<S, T> Redeliver<S, T> {
+    fn new(source: S) -> Self {
+        Self {
+            source,
+            last: None,
+            seq: 0,
+            _item: std::marker::PhantomData,
+        }
+    }
+
+    /// The last item again, if the reader has not seen it (`after` is older).
+    fn again(&self, after: u64) -> Option<Sequenced> {
+        self.last.as_ref().filter(|l| l.seq > after).cloned()
+    }
+
+    fn deliver(&mut self, item: SequencedItem) -> Sequenced {
+        self.seq += 1;
+        let s = Sequenced {
+            seq: self.seq,
+            item,
+        };
+        self.last = Some(s.clone());
+        s
+    }
+}
+
 /// A running session. Commands return at once; results arrive as events.
 #[derive(Debug, uniffi::Object)]
 pub struct NativeSession {
     control: SessionControl,
-    events: Mutex<SessionEvents>,
-    diagnostics: Mutex<(SessionDiagnostics, mpsc::UnboundedReceiver<Diagnostic>)>,
+    events: Mutex<Redeliver<SessionEvents, SessionEvent>>,
+    diagnostics:
+        Mutex<Redeliver<(SessionDiagnostics, mpsc::UnboundedReceiver<Diagnostic>), Diagnostic>>,
     snapshots: Mutex<watch::Receiver<turnnet_iroh::Snapshot>>,
     /// The latest `SessionDiscovered` of each session, for `joinDiscovered`.
     discovered: StdMutex<HashMap<String, cs::DiscoveredSession>>,
@@ -271,8 +356,8 @@ impl NativeSession {
         snapshots.mark_changed();
         Self {
             control,
-            events: Mutex::new(events),
-            diagnostics: Mutex::new((diags, failures)),
+            events: Mutex::new(Redeliver::new(events)),
+            diagnostics: Mutex::new(Redeliver::new((diags, failures))),
             snapshots: Mutex::new(snapshots),
             discovered: StdMutex::new(HashMap::new()),
         }
@@ -314,32 +399,62 @@ impl NativeSession {
         Some((&*s).into())
     }
 
-    /// The next event, in order. `None` once the session has stopped and
-    /// every event was read. Cancel-safe: a cancelled wait loses nothing.
-    pub async fn next_event(&self) -> Option<SessionEvent> {
-        let e = self.events.lock().await.next().await?;
-        Some(self.convert_event(&e))
+    /// The event after number `after` (0 for the first), in order, with its
+    /// number; waits at most `timeout_ms` (`None`: until one comes).
+    /// `Stopped` once the session has stopped and every event was read.
+    ///
+    /// Safe to cancel: an event goes out again until a later call names it
+    /// in `after`, so a read cancelled on its way across the FFI loses
+    /// nothing (M22 finding). Use the timeout here rather than a Kotlin
+    /// `withTimeout`, which may drop a value that arrives as it fires.
+    pub async fn next_event(self: Arc<Self>, after: u64, timeout_ms: Option<u64>) -> NextItem {
+        on_rt(async move {
+            let mut g = self.events.lock().await;
+            if let Some(e) = g.again(after) {
+                return NextItem::Item { value: e };
+            }
+            match wait(timeout_ms, g.source.next()).await {
+                None => NextItem::TimedOut,
+                Some(None) => NextItem::Stopped,
+                Some(Some(e)) => {
+                    let e = self.convert_event(&e);
+                    NextItem::Item {
+                        value: g.deliver(SequencedItem::Event(e)),
+                    }
+                }
+            }
+        })
+        .await
     }
 
-    /// An event if one is waiting.
-    pub async fn try_next_event(&self) -> Option<SessionEvent> {
-        let e = self.events.lock().await.try_next()?;
-        Some(self.convert_event(&e))
-    }
-
-    /// The next diagnostic (the runtime's, or a contained callback failure).
-    /// `None` once the session has stopped and every diagnostic was read.
-    pub async fn next_diagnostic(&self) -> Option<Diagnostic> {
-        let mut g = self.diagnostics.lock().await;
-        let (runtime, failures) = &mut *g;
-        tokio::select! {
-            biased;
-            Some(f) = failures.recv() => Some(f),
-            d = runtime.next() => match d {
-                Some(d) => Some((&d).into()),
-                None => failures.try_recv().ok(),
-            },
-        }
+    /// The diagnostic after number `after` (the runtime's, or a contained
+    /// callback failure), as `nextEvent`.
+    pub async fn next_diagnostic(self: Arc<Self>, after: u64, timeout_ms: Option<u64>) -> NextItem {
+        on_rt(async move {
+            let mut g = self.diagnostics.lock().await;
+            if let Some(d) = g.again(after) {
+                return NextItem::Item { value: d };
+            }
+            let (runtime, failures) = &mut g.source;
+            let next = async {
+                tokio::select! {
+                    biased;
+                    Some(f) = failures.recv() => Some(f),
+                    d = runtime.next() => match d {
+                        Some(d) => Some((&d).into()),
+                        None => failures.try_recv().ok(),
+                    },
+                }
+            };
+            match wait(timeout_ms, next).await {
+                None => NextItem::TimedOut,
+                Some(None) => NextItem::Stopped,
+                Some(Some(d)) => NextItem::Item {
+                    value: g.deliver(SequencedItem::Diagnostic(d)),
+                },
+            }
+        })
+        .await
     }
 
     pub fn start_discovery(&self, app_id: Option<Vec<u8>>) -> Result<(), TurnNetError> {

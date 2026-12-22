@@ -19,7 +19,9 @@ mod types;
 
 pub use callbacks::{GameCallbacks, ReplicationPolicy};
 pub use error::{CallbackError, TurnNetError};
-pub use session::{NativeRuntime, NativeSession, start_runtime};
+pub use session::{
+    NativeRuntime, NativeSession, NextItem, Sequenced, SequencedItem, start_runtime,
+};
 pub use types::*;
 
 uniffi::setup_scaffolding!();

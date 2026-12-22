@@ -446,6 +446,16 @@ impl TurnNetRuntime {
         self.inner.endpoint.bound_sockets()
     }
 
+    /// Tells Iroh that the device's network may have changed (Phase 5–6 plan
+    /// P-4, Decisions IROH-010): Android does not let native code watch the
+    /// network, so the app's network callback calls this. Iroh then re-reads
+    /// its interfaces and addresses at once; a changed address reaches the
+    /// session as a route update, as when Iroh notices it itself (REC-012).
+    /// Harmless when nothing changed, and on a shut-down runtime.
+    pub async fn network_changed(&self) {
+        self.inner.endpoint.network_change().await;
+    }
+
     /// Whether a session currently holds this runtime.
     pub fn has_session(&self) -> bool {
         self.inner.active.load(Ordering::SeqCst)

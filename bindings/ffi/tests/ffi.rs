@@ -82,16 +82,19 @@ fn client() -> ClientOptions {
 }
 
 async fn expect<T>(
-    s: &NativeSession,
+    s: &Arc<NativeSession>,
     what: &str,
     mut f: impl FnMut(&SessionEvent) -> Option<T>,
 ) -> T {
     tokio::time::timeout(WAIT, async {
         loop {
-            let e = s
-                .next_event()
-                .await
-                .unwrap_or_else(|| panic!("stopped waiting for {what}"));
+            // `u64::MAX`: every earlier event counts as seen (no cancellation here).
+            let NextItem::Item { value } = s.clone().next_event(u64::MAX, None).await else {
+                panic!("stopped waiting for {what}")
+            };
+            let SequencedItem::Event(e) = value.item else {
+                panic!("not an event")
+            };
             if let Some(t) = f(&e) {
                 return t;
             }
@@ -133,7 +136,7 @@ struct Peer {
     game: Arc<Counter>,
 }
 
-async fn invite(s: &NativeSession) -> Vec<u8> {
+async fn invite(s: &Arc<NativeSession>) -> Vec<u8> {
     s.create_invite(InviteSettings::default()).unwrap();
     expect(s, "InviteCreated", |e| match e {
         SessionEvent::InviteCreated { invite, .. } => Some(invite.clone()),
@@ -226,10 +229,16 @@ async fn failing_adapter_is_contained() {
     assert_eq!(reason, ActionRejectReason::GameRules { code: 0 });
     let d = tokio::time::timeout(WAIT, async {
         loop {
-            match peers[0].s.next_diagnostic().await {
-                Some(d @ Diagnostic::CallbackFailed { .. }) => return d,
-                Some(_) => {}
-                None => panic!("stopped"),
+            match peers[0].s.clone().next_diagnostic(u64::MAX, None).await {
+                NextItem::Item {
+                    value:
+                        Sequenced {
+                            item: SequencedItem::Diagnostic(d @ Diagnostic::CallbackFailed { .. }),
+                            ..
+                        },
+                } => return d,
+                NextItem::Item { .. } | NextItem::TimedOut => {}
+                NextItem::Stopped => panic!("stopped"),
             }
         }
     })
@@ -326,6 +335,78 @@ async fn refusals_are_typed() {
         rt.create_session(create(2), game, None).await,
         Err(TurnNetError::ShutDown)
     ));
+}
+
+/// M22: an event goes out again until the reader confirms it, so a read
+/// cancelled on its way across the FFI loses nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn events_are_redelivered_until_seen() {
+    let rt = start_runtime(lan()).await.unwrap();
+    let s = rt
+        .create_session(create(2), Arc::new(Counter::default()), None)
+        .await
+        .unwrap();
+    s.create_invite(InviteSettings::default()).unwrap();
+    s.create_invite(InviteSettings::default()).unwrap();
+    let item = |n: NextItem| match n {
+        NextItem::Item { value } => value,
+        other => panic!("expected an item, got {other:?}"),
+    };
+    let first = item(s.clone().next_event(0, Some(30_000)).await);
+    assert_eq!(first.seq, 1);
+    // Not confirmed (a cancelled read): the same event again.
+    assert_eq!(item(s.clone().next_event(0, Some(30_000)).await), first);
+    // A zero timeout takes what is waiting without waiting.
+    assert_eq!(item(s.clone().next_event(0, Some(0)).await), first);
+    // Confirmed: the next one.
+    let second = item(s.clone().next_event(1, Some(30_000)).await);
+    assert_eq!(second.seq, 2);
+    assert_ne!(second.item, first.item);
+    // Take what else is waiting (the initial commit's events), then a
+    // timeout is not the end.
+    let mut after = 2;
+    while let NextItem::Item { value } = s.clone().next_event(after, Some(0)).await {
+        after = value.seq;
+    }
+    assert_eq!(
+        s.clone().next_event(after, Some(50)).await,
+        NextItem::TimedOut
+    );
+    // A read cancelled from outside loses nothing either.
+    s.create_invite(InviteSettings::default()).unwrap();
+    let cancelled =
+        tokio::time::timeout(Duration::from_millis(1), s.clone().next_event(after, None)).await;
+    let next = item(s.clone().next_event(after, Some(30_000)).await);
+    assert_eq!(next.seq, after + 1, "cancelled read: {cancelled:?}");
+    assert!(matches!(
+        next.item,
+        SequencedItem::Event(SessionEvent::InviteCreated { .. })
+    ));
+    let after = next.seq;
+    // Diagnostics are numbered on their own.
+    s.revoke_invite("00".repeat(16)).unwrap();
+    s.revoke_invite("11".repeat(16)).unwrap();
+    let d = item(s.clone().next_diagnostic(0, Some(30_000)).await);
+    assert_eq!(d.seq, 1);
+    assert!(
+        matches!(&d.item, SequencedItem::Diagnostic(Diagnostic::Core { name, .. }) if name == "CommandRejected")
+    );
+    assert_eq!(item(s.clone().next_diagnostic(0, Some(30_000)).await), d);
+    assert_eq!(
+        item(s.clone().next_diagnostic(1, Some(30_000)).await).seq,
+        2
+    );
+    // After the session stops, `Stopped` once everything was read.
+    s.abort().await;
+    let mut after = after;
+    loop {
+        match s.clone().next_event(after, Some(30_000)).await {
+            NextItem::Item { value } => after = value.seq,
+            NextItem::Stopped => break,
+            NextItem::TimedOut => panic!("a stopped session timed out"),
+        }
+    }
+    rt.shutdown().await;
 }
 
 #[test]

@@ -73,3 +73,41 @@ async fn dropping_all_parts_stops_the_session() {
     shutdown(peers).await;
     client.rt.shutdown().await;
 }
+
+/// M22 (plan P-4): `network_changed()`, which Android's network callback
+/// calls, re-reads the network without disturbing a game: no link drops, no
+/// host change, play goes on, at 2, 4 and 8.
+#[tokio::test(flavor = "multi_thread")]
+async fn network_changed_mid_game_disturbs_nothing() {
+    for n in [2u32, 4, 8] {
+        let mut peers = session(config(), n).await;
+        let host = peers[0].h.snapshot().host;
+        for round in 0..3u64 {
+            for p in &peers {
+                p.rt.network_changed().await;
+            }
+            let i = (round as usize) % peers.len();
+            peers[i]
+                .h
+                .command(Command::SubmitAction {
+                    payload: vec![1],
+                    action_id: None,
+                })
+                .unwrap();
+            for p in &mut peers {
+                wait_until(&mut p.h, "move committed", |s| counter(s) == round + 1).await;
+            }
+        }
+        for p in &mut peers {
+            assert_eq!(p.h.snapshot().host, host, "no host change");
+            assert!(mesh_complete(&p.h.snapshot(), n), "every link still up");
+            while let Some(d) = p.h.try_next_diagnostic() {
+                assert!(
+                    !matches!(d, turnnet_iroh::RuntimeDiagnostic::LinkLost { .. }),
+                    "no link lost: {d:?}"
+                );
+            }
+        }
+        shutdown(peers).await;
+    }
+}

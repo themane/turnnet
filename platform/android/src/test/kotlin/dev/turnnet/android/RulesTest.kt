@@ -1,0 +1,42 @@
+package dev.turnnet.android
+
+import dev.turnnet.ffi.PlayProfile
+import dev.turnnet.ffi.SessionState
+import dev.turnnet.ffi.Snapshot
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+import org.junit.Test
+
+/** JVM unit tests of the Android helpers' rules (no device needed). */
+class RulesTest {
+    private fun snap(state: SessionState, host: String?, me: String?) =
+        Snapshot(state, null, emptyList(), host, me, null, emptyList())
+
+    @Test
+    fun multicastOnlyWhileDiscoveringOrHostingOnTheLan() {
+        val lan = PlayProfile.LOCAL_LAN
+        assertTrue(MulticastLockKeeper.needsMulticast(lan, snap(SessionState.DISCOVERING, null, null)))
+        assertTrue(MulticastLockKeeper.needsMulticast(lan, snap(SessionState.HOSTING, "a", "a")))
+        assertTrue(MulticastLockKeeper.needsMulticast(lan, snap(SessionState.CONNECTED_HOST, "a", "a")))
+        // A host that became host by migration advertises too.
+        assertTrue(MulticastLockKeeper.needsMulticast(lan, snap(SessionState.HOST_SUSPECTED, "a", "a")))
+        assertFalse(MulticastLockKeeper.needsMulticast(lan, snap(SessionState.CONNECTED_CLIENT, "a", "b")))
+        assertFalse(MulticastLockKeeper.needsMulticast(lan, snap(SessionState.JOINING, null, null)))
+        assertFalse(MulticastLockKeeper.needsMulticast(lan, snap(SessionState.IDLE, null, null)))
+        assertFalse(MulticastLockKeeper.needsMulticast(lan, snap(SessionState.ENDED, "a", "a")))
+        assertFalse(MulticastLockKeeper.needsMulticast(lan, snap(SessionState.LEAVING, "a", "a")))
+        // Never on the Internet profile (no mDNS there).
+        assertFalse(MulticastLockKeeper.needsMulticast(PlayProfile.INTERNET, snap(SessionState.DISCOVERING, null, null)))
+        assertFalse(MulticastLockKeeper.needsMulticast(PlayProfile.INTERNET, snap(SessionState.HOSTING, "a", "a")))
+    }
+
+    @Test
+    fun localNetworkPermissionFromAndroid17() {
+        for (p in PlayProfile.entries) {
+            assertEquals(emptyList(), TurnNetPermissions.required(p, 36))
+            assertEquals(listOf(TurnNetPermissions.ACCESS_LOCAL_NETWORK), TurnNetPermissions.required(p, 37))
+        }
+        assertEquals(emptyList(), TurnNetPermissions.required(PlayProfile.LOCAL_LAN, 26))
+    }
+}
