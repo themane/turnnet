@@ -1241,6 +1241,7 @@ References:
 Open items:
 
 - every phone row of the plan (the M23 matrix, the M25 Nearby spike, same room on phones, Android 17's permission on a phone);
-- the core finding of M26: a host that leaves before its members' first heartbeat finds no eligible successor;
+- HM-020 (approved, not implemented): a host learns `host_capable` from the join or reconnect `Capabilities`, so a host leaving right after a join still finds a successor;
+- HM-021 (accepted limitation): a member that misses `SESSION_END` while re-linking ends as `NoSurvivors`, with the final state;
 - iOS (ROAD-005);
 - Phase 7.

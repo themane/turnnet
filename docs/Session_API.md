@@ -307,6 +307,8 @@ Followers verify everything a host sends: hash chain, roster hash, representatio
 
 - Invites are host-local and stop working after a host change (C-16).
 - `ActionOutcome::Accepted.event` is not delivered (D1).
+- A member that is not linked to the host when the host ends the game never receives `SESSION_END`. Its game state is the final one, but it ends with `SessionEndReason::NoSurvivors` once the others are gone, instead of `Ended`. Accepted as a limitation (Decisions HM-021): tell a finished game by its game state.
+- Until HM-020 is implemented: a host that leaves (`Command::Leave`) within one heartbeat interval of a member joining may find no eligible successor and end the session for everyone (`NoEligibleHost`).
 - Recovery material and the recovery blob are not encrypted by the core (D4, REC-003).
 - A peer that holds a commit no reachable member had at election time fences when it returns (C-13). Correct, but harsh; see Plan §11.
 - There is no input for a running process whose own route changes (`Env::local_route` is fixed). In Phase 1 a new transport identity means a restart through `restore`. Iroh's route watcher is Phase 2.

@@ -104,7 +104,7 @@ Milestones continue the numbering: **M20–M28**.
 | Q-3 | **Approved.** The owner installs the tools from a list given before the milestone that needs them; Gradle and its libraries download on the first build. | TOOL-001, PLAN-P56-001 |
 | Q-4 | **(a):** one Kotlin/JVM and Android cross-build job, plus Windows and macOS `cargo test` jobs. | PLAN-P56-001 |
 | Q-5 | **`minSdk` 26, latest `targetSdk`; `arm64-v8a` and `x86_64`.** | PLAN-P56-001 |
-| Q-6 | **Partly:** the owner has Android phones and tablets, an iPhone and a Mac. How many Android devices, which models and Android versions, and which support Wi-Fi Aware: still needed before M22. Tablets count as same-room devices. | TEST-015 |
+| Q-6 | **Partly:** the owner has Android phones and tablets, an iPhone and a Mac. **Devices (2026-12-22): Samsung Galaxy S26 Ultra, Samsung Galaxy S21, a OnePlus phone, Samsung Galaxy Tab S8 Ultra** (4 Android devices: same room testable on devices at 2–4 players; 5–8 not reachable). Android versions and Wi-Fi Aware support: the device scripts report them. Tablets count as same-room devices. | TEST-015 |
 | Q-7 | **(a):** the Rust driver runs same-room sessions; Kotlin supplies the links. | PLAN-P56-001 |
 | Q-8 | **(a):** Nearby connections are accepted automatically; TurnNet's join rules and reconnect secrets decide membership. | PLAN-P56-001 |
 | Plan | **Approved as written:** proposals P-1 to P-10, milestones M20 to M28. | PLAN-P56-001 |
@@ -583,12 +583,12 @@ Recorded as an open end-of-game edge for the owner (Phase 7 hardening): a member
 
 **Not done or not tested (open for the owner)**
 
-1. **Every phone row of §4.** No phone was reachable. Run `platform/android/device-tests/` in order: `matrix.sh lan`, `matrix.sh internet`, `faults.sh`, `measure.sh`, then `nearby-spike.sh` and `sameroom.sh` (Nearby, then `TN_ROOM=aware`). The README there says what each run must show. Still to send: the phone list (Q-6: models, Android versions, Wi-Fi Aware).
+1. **Every phone row of §4.** No phone was reachable. The owner's devices (Q-6): Galaxy S26 Ultra, Galaxy S21, a OnePlus phone, Galaxy Tab S8 Ultra. Run `platform/android/device-tests/` in order: `matrix.sh lan`, `matrix.sh internet`, `faults.sh`, `measure.sh`, then `nearby-spike.sh` and `sameroom.sh` (Nearby, then `TN_ROOM=aware`). The README there says what each run must show. The scripts report each device's Android version and Wi-Fi Aware support.
 2. **The Nearby mesh limit (plan §6)**: unknown until `nearby-spike.sh` runs. If phones hold fewer than (players − 1) connections, the options (for example host-only links in same room, or `P2P_STAR`) are an architecture decision for the owner.
-3. **The core finding of M26:** a host that leaves before its members' first heartbeat finds no eligible successor and ends the session for everyone. Proposed fix: set a member's `host_capable` from its join `Capabilities`. A core behaviour change, so the owner decides.
+3. **The core finding of M26:** a host that leaves before its members' first heartbeat finds no eligible successor and ends the session for everyone. **Owner decision (2026-12-22): fix it** by taking `host_capable` from the join or reconnect `Capabilities` (Decisions HM-020). Not implemented in this branch; it is the next session's first task.
 4. **Windows and macOS:** the new CI jobs run when the PR opens; nothing has run on the owner's Windows machine or Mac.
 5. **Android 17's local-network permission on a phone** (the emulator did not block LAN play without it).
-6. **An end-of-game edge seen once in the M26 soak:** a member that misses `SESSION_END` while re-linking ends as `NoSurvivors`, with the right final state, rather than `Ended`. It did not come back in 3 re-runs of the seed.
+6. **An end-of-game edge seen once in the M26 soak:** a member that misses `SESSION_END` while re-linking ends as `NoSurvivors`, with the right final state, rather than `Ended`. It did not come back in 3 re-runs of the seed. **Owner decision (2026-12-22): accepted as a documented limitation** (Decisions HM-021); the Docker offline soak may still flag it rarely.
 7. **iOS** (Swift facade, iOS Iroh, Android↔iOS same room) comes next per ROAD-005, and needs the owner's Mac and iPhone. Then **Phase 7** (hardening; the wire and hash freeze, Phase 4 Q-5, is still open).
 
 ### M28 checkpoint: the slow suites
