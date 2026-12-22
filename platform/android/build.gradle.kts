@@ -4,7 +4,11 @@
 // same-room adapters.
 plugins {
     id("com.android.library")
+    `maven-publish`
 }
+
+group = "dev.turnnet"
+version = providers.gradleProperty("turnnetVersion").get()
 
 val repoRoot: File = rootDir.parentFile
 val jniOut = layout.buildDirectory.dir("rustJniLibs")
@@ -22,6 +26,12 @@ android {
         minSdk = 26
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += abis }
+        // R8 rules for apps that shrink their release builds: JNA and the
+        // UniFFI bindings are reached by reflection and from native code.
+        consumerProguardFiles("consumer-rules.pro")
+    }
+    publishing {
+        singleVariant("release") { withSourcesJar() }
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -69,6 +79,25 @@ val copyJniLibs = tasks.register<Sync>("copyJniLibs") {
 }
 
 tasks.named("preBuild") { dependsOn(copyJniLibs) }
+
+// `./gradlew publishToMavenLocal` (platform/README.md): dev.turnnet:turnnet-android.
+afterEvaluate {
+    publishing {
+        publications {
+            create<MavenPublication>("release") {
+                artifactId = "turnnet-android"
+                from(components["release"])
+                pom {
+                    name.set("turnnet-android")
+                    description.set("TurnNet Android SDK: Local LAN, Internet and same-room play for turn-based games of 2-8 players.")
+                    licenses {
+                        license { name.set("MIT OR Apache-2.0") }
+                    }
+                }
+            }
+        }
+    }
+}
 
 dependencies {
     api(project(":turnnet-kotlin")) {

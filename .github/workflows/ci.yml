@@ -69,3 +69,7 @@ jobs:
           ./gradlew --console=plain :turnnet-kotlin:test :turnnet-android:assembleDebug
           :turnnet-android:testDebugUnitTest :turnnet-sample:assembleDebug
           :turnnet-android:assembleDebugAndroidTest
+      # PKG-001: publish to Maven local; a separate build uses only the
+      # published SDK (desktop app plays a game; Android release APK with R8).
+      - name: SDK packaging (consumer check)
+        run: platform/consumer-check/check.sh

@@ -6,10 +6,11 @@ import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 plugins {
     kotlin("jvm")
     `java-library`
+    `maven-publish`
 }
 
 group = "dev.turnnet"
-version = "0.1.0"
+version = providers.gradleProperty("turnnetVersion").get()
 
 val repoRoot: File = rootDir.parentFile
 val generatedDir = layout.buildDirectory.dir("generated/uniffi")
@@ -20,8 +21,10 @@ val libFile = when {
     else -> "libturnnet_ffi.so"
 }
 // Debug native library for the tests, release one for the jar
-// (`-PnativeProfile=release`).
-val nativeProfile: String = providers.gradleProperty("nativeProfile").getOrElse("debug")
+// (`-PnativeProfile=release`). A publish always takes the release one.
+val publishRun = gradle.startParameter.taskNames.any { it.contains("publish", ignoreCase = true) }
+val nativeProfile: String = providers.gradleProperty("nativeProfile")
+    .getOrElse(if (publishRun) "release" else "debug")
 val nativeDir = File(repoRoot, "target/$nativeProfile")
 val cargo: String = providers.environmentVariable("CARGO").getOrElse("cargo")
 
@@ -62,9 +65,29 @@ kotlin {
 java {
     sourceCompatibility = JavaVersion.VERSION_17
     targetCompatibility = JavaVersion.VERSION_17
+    withSourcesJar()
+}
+
+// `./gradlew publishToMavenLocal` (platform/README.md): dev.turnnet:turnnet-kotlin.
+// The jar carries the native library of the machine that published it only.
+publishing {
+    publications {
+        create<MavenPublication>("maven") {
+            artifactId = "turnnet-kotlin"
+            from(components["java"])
+            pom {
+                name.set("turnnet-kotlin")
+                description.set("TurnNet Kotlin/JVM SDK: sessions for turn-based games of 2-8 players.")
+                licenses {
+                    license { name.set("MIT OR Apache-2.0") }
+                }
+            }
+        }
+    }
 }
 
 tasks.named("compileKotlin") { dependsOn(generateBindings) }
+tasks.named("sourcesJar") { dependsOn(generateBindings) }
 
 // The host's native library goes into the jar where JNA looks for it
 // (`<os>-<arch>/`), so a desktop JVM app needs nothing else on this system.

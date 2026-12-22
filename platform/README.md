@@ -40,3 +40,72 @@ cd platform
 `-PnativeProfile=release` builds the desktop library in release mode (for a
 jar to ship); the Android library is built in release mode unless
 `-PnativeProfile=debug`.
+
+## Use it in a game (Decisions PKG-001 to PKG-003)
+
+A game in its own project gets the SDK from Maven local. Publish it from
+here, and again after every TurnNet change:
+
+```bash
+cd platform
+./gradlew publishToMavenLocal          # dev.turnnet:turnnet-kotlin and turnnet-android, 0.1.0-SNAPSHOT
+./gradlew -PjvmOnly publishToMavenLocal # turnnet-kotlin only, without the Android SDK
+```
+
+A publish always builds the native libraries in release mode. The version
+is `turnnetVersion` in `gradle.properties`: `0.1.0-SNAPSHOT` until the wire
+and hash freeze (Phase 4 Q-5), then `0.1.0`.
+
+In the game's `settings.gradle.kts`:
+
+```kotlin
+dependencyResolutionManagement {
+    repositories {
+        mavenLocal { content { includeGroup("dev.turnnet") } }
+        google()
+        mavenCentral()
+    }
+}
+```
+
+**Android game** (`app/build.gradle.kts`):
+
+```kotlin
+android {
+    defaultConfig { minSdk = 26 }   // or higher; ABIs: arm64-v8a, x86_64
+    packaging {
+        // turnnet-kotlin's jar carries a desktop library for JNA; drop it from the APK.
+        resources.excludes += listOf("linux-*/**", "darwin-*/**", "win32-*/**")
+    }
+}
+dependencies {
+    implementation("dev.turnnet:turnnet-android:0.1.0-SNAPSHOT")
+}
+```
+
+The library's manifest already asks for `INTERNET`, `ACCESS_NETWORK_STATE`,
+`CHANGE_WIFI_MULTICAST_STATE` and `ACCESS_LOCAL_NETWORK`. Same room needs
+the game to declare more (the sample app's manifest shows them). Release
+builds may shrink with R8 (`isMinifyEnabled = true`): the AAR brings the
+rules that keep JNA and the bindings. Without those rules a shrunk app fails
+at its first TurnNet call (`UnsatisfiedLinkError` in `com.sun.jna.Pointer`).
+
+**Desktop JVM game:** `implementation("dev.turnnet:turnnet-kotlin:0.1.0-SNAPSHOT")`.
+The jar carries the native library of the machine that published it only.
+For Windows or macOS, publish on that machine. On JDK 24 and newer, run with
+`--enable-native-access=ALL-UNNAMED` to silence JNA's warning.
+
+**The proof:** `consumer-check/` is a separate Gradle build that sees TurnNet
+only through Maven local.
+
+```bash
+platform/consumer-check/check.sh                 # publish, desktop game, Android release APK with R8
+TN_JVM_ONLY=1 platform/consumer-check/check.sh   # publish and the desktop game only
+```
+
+It publishes, then a desktop app plays a two-runtime Local LAN game over
+loopback. Then the Android app builds as a release with R8, and the script
+checks that the APK holds TurnNet's and JNA's native code for both ABIs and
+no desktop libraries. If a phone or emulator is attached (`adb`), that APK
+plays the same game on it and logs `TURNNET_CONSUMER OK android`. CI runs it
+without a device.
