@@ -340,3 +340,67 @@ No Rust change in M21: the facade of M20 already covered every runtime call, so 
 - Windows and macOS: built and tested only in the new CI jobs, which have not run yet (they run on GitHub when the PR is opened); never run on the owner's Windows machine or Mac.
 - A JVM desktop app outside the test suite (packaging the jar for another machine).
 - iOS (after this plan, ROAD-005).
+
+## M23 checkpoint: the slow suites (2026-12-22)
+
+Run on the M23 commit, in a separate git worktree so that later work could not leak into the Docker images. **All passed:**
+
+| Suite | Result |
+|---|---|
+| `iroh/offline-test.sh` (only loopback, no network) | 120 passed, 0 failed |
+| `docker/play.sh` (2, 4, 8) | 16 checks ok |
+| `docker/faults.sh` | 19 checks ok |
+| `docker/discover.sh` | 54 checks ok |
+| `docker/offline.sh` (control, accept at 2–8, 12-round fault soak) | 73 checks ok |
+| `docker/internet.sh` (control, smoke, direct, relayed, mixed at 2, 4, 8) | 23 checks ok |
+| Emulator (API 37, x86_64) | the 8 instrumented tests of M22 (same Android code as M23): all pass |
+
+The emulator run is the one made at the end of M22: M23 changed no Android code.
+
+## M24 as built (2026-12-22)
+
+**What exists**
+
+- **`turnnet-core` (additive):** `PlayProfile::SameRoom`, wire code 3 in invites, recovery and resume blobs, with `PlayProfile::code()`/`from_code()`; same-room sessions use the LAN timers (`SessionConfig::for_profile`) until the M25 measurements. `turnnet.proto`: the `PlatformAddress` message (P-7). protocol.md §6 describes the platform routes, the link preamble, the streams and the presence.
+- **The platform seam in `turnnet-iroh` (P-6):**
+  - `platform::PlatformTransport` is the adapter's side: `start(identity, sink)`, `local_address`, `presence`, `connect(link, identity, address)`, `send`, `send_stream`, `close`, `stop`.
+  - `platform::PlatformSink` is where the adapter reports: `link_opened`, `connect_failed`, `incoming` (returns the link's number), `received`, `stream_received`, `link_closed`, `endpoint_found`/`endpoint_lost`, `local_address_changed`.
+  - `Profile::SameRoom(PlatformLinks)` carries the adapter and the route kind, `Nearby` or `WifiAware`. `TurnNetRuntime::platform_identity()` is new. `DialError::BadPlatformRoute` is a new variant.
+- **One driver for both kinds of link:** the driver's per-link writer is now an Iroh or a platform writer behind one internal type. A per-runtime hub owns the adapter, exchanges the link preamble (protocol.md §6.2) and hands finished links to the session's driver. Platform discovery and route changes reach the driver through the same link-event channel as Iroh's links. Dials, advertise and discover go to the adapter. Iroh-only parts (mDNS, relay readiness, endpoint route watching) are skipped for same room. Link numbers now come from one counter per runtime, shared with the adapter's inbound links.
+- **`turnnet-ffi` (additive):** `startSameRoomRuntime(kind, adapter, session)`, the Kotlin-implemented `PlatformAdapter` (every method's exception contained), the `PlatformEvents` sink object, `PlatformPresence`, `SameRoomKind`, `PlayProfile.SAME_ROOM`, `NativeRuntime.platformIdentity()`.
+- **Kotlin:** `TurnNetRuntime.startSameRoom(kind, adapter, session)`, the `PlatformLinkAdapter` interface (an exception thrown in `send` drops that link; elsewhere it is ignored) and `platformIdentity`.
+- **Fakes for tests:**
+  - `turnnet_iroh::platform::fake::FakeRoom` (Rust) has faults: delay with jitter (order kept), random chunking, duplicated whole frames, cut links, partitions, device death.
+  - `dev.turnnet.testing.MemoryRoom` (Kotlin) supplies the same links through the FFI, with cut links, partitions, device death and a throwing `send`.
+
+**Deviations and findings**
+
+- **A same-room runtime still binds an Iroh endpoint, on loopback only, which carries no traffic.** That keeps `endpoint_id()` and the rest of the public desktop API unchanged (P-10, additions only). It costs one loopback UDP socket per same-room runtime.
+- **The transport identity is exchanged in a 21-byte preamble on every new link, in Rust,** rather than by each adapter. Every adapter gets the same check for free, and an adapter's only job is to move bytes. The identity is still not a proof (P-7).
+- **A race fixed in the hub before it showed up on a device:** an adapter may deliver the remote's preamble before it reports an outbound link open. The hub now keeps those early bytes. The Kotlin `MemoryRoom` can produce that order.
+- **No new dependency:** the Rust fake uses a small inline xorshift generator rather than adding `rand_chacha` to `turnnet-iroh`.
+- **Platform links get 20 s to open, not the 5 s of an Iroh dial** (`PlatformLinks::connect_timeout`, `connectTimeoutMs` in Kotlin). Nearby connections over Bluetooth often take seconds. The core still redials on its own schedule.
+- **"Loss" in the fault set means lost links (cuts, partitions, death), not lost bytes.** Nearby's and Wi-Fi Aware's links are reliable, ordered streams; a lossy link is not a fault they have.
+
+**Tested**
+
+- Rust, `iroh/tests/same_room.rs` (12 tests, fake platform transport), all pass:
+  - play at every count 2–8, one link per pair, every path direct;
+  - delay (5 ms + up to 25 ms jitter), chunking and 25 % duplicated frames, at 2, 4 and 8 over five seeds; the core saw and dropped the copies (`DuplicateMessage`);
+  - invites name a 16-byte Nearby route and survive encoding; profile mismatches in both directions;
+  - joining by discovery through the adapter at 2 and 4;
+  - host death with hidden state (`PublicPrivatePolicy`, two backups) at 3, 4 and 8: a backup becomes host and the next move builds on every hand;
+  - cut links that come back at 2, 4 and 8, nobody removed;
+  - a member cut off by a partition while the others play, then healed: it catches up;
+  - a member restarting from its blob with a new platform identity at 2, 4 and 8;
+  - 1 MiB states on platform streams with chunking;
+  - a join to a dead host fails (`Unreachable`/`Timeout`) with a reported dial failure, and the runtime is free again.
+- Unit tests: platform routes round-trip; bad kind, identity length, address data and oversized hints are refused; the preamble layout.
+- Kotlin/JVM, `SameRoomTest` (8 tests, `MemoryRoom` across the FFI), all pass:
+  - play at 2, 4 and 8;
+  - host death at 3, 4 and 8;
+  - cut links that come back;
+  - a restart from the blob with a new identity;
+  - joining by discovery;
+  - an adapter whose `send` throws: that link drops (`LinkOverflow`), the process lives, the link and the pending move come back.
+- The Iroh suites ran unchanged and passed. `cargo fmt --all --check` and `cargo clippy --workspace --all-targets -- -D warnings`: pass. `cargo test --workspace`: 416 passed; with `unredacted-debug`: 413 passed.

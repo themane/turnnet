@@ -82,7 +82,7 @@ class HelpersTest {
         var invite: ByteArray? = null
         while (invite == null) invite = ((host.nextEvent(10_000) as Next.Item).value as? SessionEvent.InviteCreated)?.invite
         val memberRt = TurnNetRuntime.start(TurnNet.localLan(bind = "127.0.0.1:0"))
-        val member = memberRt.joinInvite(ClientOptions(app, ByteArray(0)), invite!!, Accept)
+        val member = memberRt.joinInvite(ClientOptions(app, ByteArray(0)), invite, Accept)
         val keepMember = TurnNetAndroid.keepMulticast(ctx, memberRt, member, scope)
         member.awaitSnapshot { it.info != null }
         delay(200)

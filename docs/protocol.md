@@ -144,7 +144,7 @@ An invite is a `TurnNetInvite` protobuf message, encoded on its own (it is not a
 | `invite_id` | 16 bytes; names the invite for revocation, not secret |
 | `join_capability` | 32 random bytes; bearer material |
 | `host_display_metadata` | The host's display metadata |
-| `play_profile` | `1` Local LAN, `2` Internet; informational |
+| `play_profile` | `1` Local LAN, `2` Internet, `3` same room (Phase 6, additive); informational |
 
 The host stores only `join_capability_verifier` (§4.2), an optional expiry measured on the host's clock, an optional use limit, a use count and a revoked flag. Invites are host-local (C-16) and do not survive a host change.
 
@@ -368,4 +368,40 @@ Any failure raises `Diagnostic::TransferFailed{link, detail}`. A graceful close 
 **Not used for dialing.** mDNS is not the endpoint's address resolver (LAN-008): joins and every later dial use the addresses in routes, which change only through `PEER_ROUTE_UPDATE` and reconnects.
 
 **Diagnostics, not failures (LAN-005).** `RuntimeDiagnostic::MdnsUnavailable` when mDNS cannot start; `LanIsolationSuspected { endpoints_seen, probes_timed_out }` when endpoints were seen but for 10 s every probe dial timed out with no answer at all (client isolation on the Wi-Fi, or a firewall that passes multicast but not QUIC). A refusal or a failed handshake counts as an answer. In both cases, join by invite (LAN-006).
+
+
+
+## 6. Platform links: the same-room profile (Phase 6, M24; plan P-6, P-7)
+
+Additive. A runtime of the `SAME_ROOM` profile (`play_profile` = 3 in invites and blobs) gets its links from a platform adapter (Google Nearby, Wi-Fi Aware) instead of Iroh. Everything inside a link, the frames, the messages and the state streams, is as in §2–§5.
+
+### 6.1 Platform routes
+
+For `TRANSPORT_KIND_NEARBY` (3) and `TRANSPORT_KIND_WIFI_AWARE` (4), a `RouteDescriptor` holds:
+
+| Field | Value |
+|---|---|
+| `transport_identity` | The runtime's **transport identity**: 16 random bytes picked at start. The adapter carries it in its advertisement and connection requests. A restarted process gets a new one (a route change, REC-004). |
+| `address_data` | An encoded `PlatformAddress`: `adapter_data`, the adapter's dialing hints, at most 256 bytes, possibly empty (Nearby dials by the identity it discovers). |
+
+A route of another kind, an identity that is not 16 bytes, address data that does not decode, or hints over 256 bytes are refused (`DialError::BadPlatformRoute`), and nothing is dialed. The identity proves nothing, unlike an Iroh endpoint id: anyone can claim one. Admission rests on the join rules, join capabilities and reconnect secrets (Spec §43), as on every transport.
+
+### 6.2 Link preamble
+
+The adapter moves bytes in order on each link. Before a link reaches the core, each end sends one 21-byte preamble on it: `"TNPL"`, the version byte `1`, then its 16-byte transport identity. A link is handed to the core (`Input::LinkUp` with that identity as `observed_identity`) only after the other end's preamble has arrived. The link is closed instead when:
+
+- the preamble is malformed;
+- a dialed link answers with another identity than the route named;
+- an inbound link claims this runtime's own identity;
+- the link is not open with both preambles through within the connect timeout (20 s by default; Nearby links over Bluetooth take seconds to set up).
+
+Bytes after the preamble are the link's frames. Bytes that arrive before the adapter reports an outbound link open are kept.
+
+### 6.3 State streams
+
+`Output::SendStream` becomes the adapter's stream send (Nearby: a `STREAM` payload) with the 16-byte `transfer_id`. The receiver delivers the whole frame with its `transfer_id`. One longer than `max_frame_bytes` + 4 drops the link. The rules of §5.5 apply unchanged.
+
+### 6.4 Presence
+
+The driver tells the adapter what to advertise and scan for: `advertise_session` (the core's `Advertise`, on the host), `discover` (the core's `Discover`), and `in_session` (this device is a member: it keeps advertising its identity, so other members can link to it, reconnect, and find a new host after migration; plan P-8). As on the LAN (§5.6), a discovered endpoint is probed with `SESSION_PROBE`. The session data a client shows comes only from the host's answer. Advertisements carry the identity and the adapter's own service scoping, nothing about the session (INV-006).
 

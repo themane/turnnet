@@ -14,11 +14,15 @@ use std::sync::LazyLock;
 
 mod callbacks;
 mod error;
+mod platform;
 mod session;
 mod types;
 
 pub use callbacks::{GameCallbacks, ReplicationPolicy};
 pub use error::{CallbackError, TurnNetError};
+pub use platform::{
+    PlatformAdapter, PlatformEvents, PlatformPresence, SameRoomKind, start_same_room_runtime,
+};
 pub use session::{
     NativeRuntime, NativeSession, NextItem, Sequenced, SequencedItem, start_runtime,
 };

@@ -20,11 +20,15 @@ import dev.turnnet.ffi.NativeRuntime
 import dev.turnnet.ffi.NativeSession
 import dev.turnnet.ffi.NetworkProfile
 import dev.turnnet.ffi.PeerRepresentation
+import dev.turnnet.ffi.PlatformAdapter
+import dev.turnnet.ffi.PlatformEvents
+import dev.turnnet.ffi.PlatformPresence
 import dev.turnnet.ffi.PlayProfile
 import dev.turnnet.ffi.Relays
 import dev.turnnet.ffi.RepresentationKind
 import dev.turnnet.ffi.ResumedGame
 import dev.turnnet.ffi.RuntimeSettings
+import dev.turnnet.ffi.SameRoomKind
 import dev.turnnet.ffi.NextItem
 import dev.turnnet.ffi.SequencedItem
 import dev.turnnet.ffi.SessionEvent
@@ -104,6 +108,52 @@ internal class PolicyBridge(private val p: ReplicationPolicy) : dev.turnnet.ffi.
 
 private fun ReplicationPolicy?.bridge(): dev.turnnet.ffi.ReplicationPolicy? = this?.let { PolicyBridge(it) }
 
+/**
+ * A same-room link adapter (plan P-6): supplies the links of a
+ * `SAME_ROOM` runtime over a platform transport (Nearby, Wi-Fi Aware). The
+ * Rust driver runs the session; the adapter only moves bytes in order.
+ * TurnNet calls it on its own threads: return quickly (queue the work).
+ * An exception is contained: in [send] it drops that link, elsewhere it is
+ * ignored. Report through the [PlatformEvents] given to [start].
+ */
+interface PlatformLinkAdapter {
+    /** Once: this runtime's 16-byte identity (advertise it) and where to report. */
+    fun start(identity: ByteArray, events: PlatformEvents)
+
+    /** This device's dialing hints for others (at most 256 bytes). */
+    fun localAddress(): ByteArray = ByteArray(0)
+
+    /** What to advertise and scan for now. */
+    fun presence(presence: PlatformPresence)
+
+    /** Open link [link] to the device advertising [identity]; report `linkOpened` or `connectFailed`. */
+    fun connect(link: ULong, identity: ByteArray, address: ByteArray)
+
+    /** Send bytes in order; `false` when the link is gone or its queue is full. */
+    fun send(link: ULong, bytes: ByteArray): Boolean
+
+    /** Send one whole state frame on its own stream; delivered as `streamReceived`. */
+    fun sendStream(link: ULong, transferId: ByteArray, bytes: ByteArray): Boolean
+
+    /** Close after what was sent went out. */
+    fun close(link: ULong)
+
+    /** The runtime shut down. */
+    fun stop()
+}
+
+internal class AdapterBridge(private val a: PlatformLinkAdapter) : PlatformAdapter {
+    override fun start(identity: ByteArray, events: PlatformEvents) = guard { a.start(identity, events) }
+    override fun localAddress(): ByteArray = guard { a.localAddress() }
+    override fun presence(presence: PlatformPresence) = guard { a.presence(presence) }
+    override fun connect(link: ULong, identity: ByteArray, address: ByteArray) = guard { a.connect(link, identity, address) }
+    override fun send(link: ULong, bytes: ByteArray): Boolean = guard { a.send(link, bytes) }
+    override fun sendStream(link: ULong, transferId: ByteArray, bytes: ByteArray): Boolean =
+        guard { a.sendStream(link, transferId, bytes) }
+    override fun close(link: ULong) = guard { a.close(link) }
+    override fun stop() = guard { a.stop() }
+}
+
 /** What a wait for the next event or diagnostic gave. */
 sealed interface Next<out T> {
     data class Item<T>(val value: T) : Next<T>
@@ -161,11 +211,28 @@ class TurnNetRuntime private constructor(private val native: NativeRuntime) : Au
         /** Binds the endpoint. Throws [TurnNetException] (bad bind address, relay list). */
         suspend fun start(settings: RuntimeSettings): TurnNetRuntime =
             TurnNetRuntime(dev.turnnet.ffi.startRuntime(settings))
+
+        /**
+         * A same-room runtime (`PlayProfile.SAME_ROOM`) whose links [adapter]
+         * supplies (plan P-6). [session]: `null` for the profile's defaults.
+         * [connectTimeoutMs]: how long a link may take to open (`null`: 20 s).
+         */
+        suspend fun startSameRoom(
+            kind: SameRoomKind,
+            adapter: PlatformLinkAdapter,
+            session: SessionSettings? = null,
+            connectTimeoutMs: Long? = null,
+        ): TurnNetRuntime = TurnNetRuntime(
+            dev.turnnet.ffi.startSameRoomRuntime(kind, AdapterBridge(adapter), session, connectTimeoutMs?.toULong()),
+        )
     }
 
     /** This runtime's transport identity; not a peer id. */
     val endpointId: String get() = native.endpointId()
     val playProfile: PlayProfile get() = native.playProfile()
+
+    /** Same room: the identity the adapter advertises (hex); `null` otherwise. */
+    val platformIdentity: String? get() = native.platformIdentity()
 
     suspend fun hasSession(): Boolean = native.hasSession()
 

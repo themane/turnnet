@@ -63,6 +63,9 @@ pub(crate) fn peer_hex(p: &PeerId) -> String {
 pub enum PlayProfile {
     LocalLan,
     Internet,
+    /// Same room over a platform adapter (Nearby, Wi-Fi Aware). Start such
+    /// a runtime with `startSameRoomRuntime`.
+    SameRoom,
 }
 
 impl From<CorePlayProfile> for PlayProfile {
@@ -70,6 +73,7 @@ impl From<CorePlayProfile> for PlayProfile {
         match p {
             CorePlayProfile::LocalLan => Self::LocalLan,
             CorePlayProfile::Internet => Self::Internet,
+            CorePlayProfile::SameRoom => Self::SameRoom,
         }
     }
 }
@@ -79,6 +83,7 @@ impl From<PlayProfile> for CorePlayProfile {
         match p {
             PlayProfile::LocalLan => Self::LocalLan,
             PlayProfile::Internet => Self::Internet,
+            PlayProfile::SameRoom => Self::SameRoom,
         }
     }
 }

@@ -138,6 +138,17 @@ message IrohAddress {
   optional string relay_url = 2;
 }
 
+// `RouteDescriptor.address_data` for TRANSPORT_KIND_NEARBY and
+// TRANSPORT_KIND_WIFI_AWARE (Phase 6, plan P-7). `transport_identity` holds
+// the runtime's random 16-byte transport identity, which the platform adapter
+// also carries in its advertisement. Not a cryptographic proof: admission
+// rests on the join rules and reconnect secrets (Spec §43).
+message PlatformAddress {
+  // Opaque dialing hints of the platform adapter, at most 256 bytes; may be
+  // empty (Nearby dials by the identity it discovers).
+  bytes adapter_data = 1;
+}
+
 message SocketAddress {
   // 4 bytes (IPv4) or 16 bytes (IPv6), network order.
   bytes ip = 1;
@@ -435,7 +446,7 @@ message TurnNetInvite {
   // 32 bytes.
   bytes join_capability = 8;
   bytes host_display_metadata = 9;
-  // Internet (2) or Local LAN (1); informational.
+  // Local LAN (1), Internet (2) or same room (3, Phase 6); informational.
   uint32 play_profile = 10;
 }
 
@@ -527,7 +538,7 @@ message RecoveryBlobV1 {
   repeated PendingActionRecord pending_actions = 15;
   uint32 policy_id = 16;
   bytes display_metadata = 17;
-  // 1 = local LAN, 2 = Internet (as in TurnNetInvite).
+  // 1 = local LAN, 2 = Internet, 3 = same room (as in TurnNetInvite).
   uint32 play_profile = 18;
   // Highest commit another peer acknowledged (C-13 orphan-tail rule).
   optional uint64 acked_through = 19;
@@ -554,7 +565,7 @@ message ResumeBlobV1 {
   bytes app_id = 4;
   uint32 max_players = 5;
   bool requires_capability = 6;
-  // 1 = local LAN, 2 = Internet (as in TurnNetInvite).
+  // 1 = local LAN, 2 = Internet, 3 = same room (as in TurnNetInvite).
   uint32 play_profile = 7;
   uint32 policy_id = 8;
   // The head commit the state belongs to.

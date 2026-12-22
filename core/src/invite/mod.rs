@@ -72,10 +72,7 @@ impl TurnNetInvite {
             invite_id: self.invite_id.as_bytes().to_vec(),
             join_capability: self.capability.expose().to_vec(),
             host_display_metadata: self.host_display_metadata.clone(),
-            play_profile: match self.play_profile {
-                PlayProfile::LocalLan => 1,
-                PlayProfile::Internet => 2,
-            },
+            play_profile: self.play_profile.code(),
         }
         .encode_to_vec()
     }
@@ -106,11 +103,7 @@ impl TurnNetInvite {
             capability: JoinCapability::try_from_slice(&p.join_capability)
                 .map_err(|_| field("join_capability"))?,
             host_display_metadata: p.host_display_metadata,
-            play_profile: match p.play_profile {
-                1 => PlayProfile::LocalLan,
-                2 => PlayProfile::Internet,
-                _ => return Err(field("play_profile")),
-            },
+            play_profile: PlayProfile::from_code(p.play_profile).ok_or(field("play_profile"))?,
         })
     }
 }

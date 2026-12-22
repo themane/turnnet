@@ -25,6 +25,8 @@ object TurnNetPermissions {
     fun required(profile: PlayProfile, sdk: Int = Build.VERSION.SDK_INT): List<String> = when (profile) {
         PlayProfile.LOCAL_LAN, PlayProfile.INTERNET ->
             if (sdk >= LOCAL_NETWORK_SDK) listOf(ACCESS_LOCAL_NETWORK) else emptyList()
+        // Same room: the transport's own permissions (M25).
+        PlayProfile.SAME_ROOM -> emptyList()
     }
 
     /** The ones of [required] not granted yet. */

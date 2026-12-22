@@ -33,10 +33,11 @@ class RulesTest {
 
     @Test
     fun localNetworkPermissionFromAndroid17() {
-        for (p in PlayProfile.entries) {
+        for (p in listOf(PlayProfile.LOCAL_LAN, PlayProfile.INTERNET)) {
             assertEquals(emptyList(), TurnNetPermissions.required(p, 36))
             assertEquals(listOf(TurnNetPermissions.ACCESS_LOCAL_NETWORK), TurnNetPermissions.required(p, 37))
         }
         assertEquals(emptyList(), TurnNetPermissions.required(PlayProfile.LOCAL_LAN, 26))
+        assertEquals(emptyList(), TurnNetPermissions.required(PlayProfile.SAME_ROOM, 37))
     }
 }

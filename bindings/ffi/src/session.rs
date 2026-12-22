@@ -67,17 +67,7 @@ fn runtime_config(s: RuntimeSettings) -> Result<RuntimeConfig, TurnNetError> {
 #[uniffi::export]
 pub async fn start_runtime(settings: RuntimeSettings) -> Result<Arc<NativeRuntime>, TurnNetError> {
     let cfg = runtime_config(settings)?;
-    on_rt(async move {
-        let rt = turnnet_iroh::TurnNetRuntime::start(cfg).await?;
-        let profile = rt.profile().play_profile();
-        let endpoint_id = rt.endpoint_id().to_string();
-        Ok(Arc::new(NativeRuntime {
-            inner: Arc::new(RwLock::new(Some(rt))),
-            profile,
-            endpoint_id,
-        }))
-    })
-    .await
+    on_rt(async move { NativeRuntime::start_config(cfg).await }).await
 }
 
 /// One TurnNet runtime: one endpoint, at most one session at a time.
@@ -86,6 +76,23 @@ pub struct NativeRuntime {
     inner: Arc<RwLock<Option<turnnet_iroh::TurnNetRuntime>>>,
     profile: CorePlayProfile,
     endpoint_id: String,
+    platform_identity: Option<String>,
+}
+
+impl NativeRuntime {
+    /// Starts a runtime from a full configuration. Runs on the bindings' runtime.
+    pub(crate) async fn start_config(cfg: RuntimeConfig) -> Result<Arc<Self>, TurnNetError> {
+        let rt = turnnet_iroh::TurnNetRuntime::start(cfg).await?;
+        let profile = rt.profile().play_profile();
+        let endpoint_id = rt.endpoint_id().to_string();
+        let platform_identity = rt.platform_identity().map(|i| hex(&i));
+        Ok(Arc::new(NativeRuntime {
+            inner: Arc::new(RwLock::new(Some(rt))),
+            profile,
+            endpoint_id,
+            platform_identity,
+        }))
+    }
 }
 
 type Game = Arc<dyn GameCallbacks>;
@@ -141,6 +148,12 @@ impl NativeRuntime {
 
     pub fn play_profile(&self) -> PlayProfile {
         self.profile.into()
+    }
+
+    /// Same room: the 16-byte identity the platform adapter advertises, as
+    /// hex. `None` in the other profiles.
+    pub fn platform_identity(&self) -> Option<String> {
+        self.platform_identity.clone()
     }
 
     /// Whether a session holds this runtime.
