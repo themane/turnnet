@@ -23,6 +23,7 @@ Reference for the sans-IO `SessionCore`. The tutorial view is the [Game Integrat
 | Non-trivial `StateReplicationPolicy`, eligibility rules, policy check at join | **M5, built** |
 | Election, host transfer, `HostChanged`, conflict fencing, `End` | **M6, built** |
 | Reconnect and redial, route rebinding, `restore`, `export_recovery_blob`, `SetLifecycle`, grace periods | **M7, built** |
+| `PlayProfile::SameRoom` (wire code 3), `PlayProfile::code`/`from_code` | **M24, built** |
 
 ---
 
@@ -310,3 +311,13 @@ Followers verify everything a host sends: hash chain, roster hash, representatio
 - A peer that holds a commit no reachable member had at election time fences when it returns (C-13). Correct, but harsh; see Plan §11.
 - There is no input for a running process whose own route changes (`Env::local_route` is fixed). In Phase 1 a new transport identity means a restart through `restore`. Iroh's route watcher is Phase 2.
 - Only the simulated transport exists. Real-network timing, Nearby and Wi-Fi Aware are not tested.
+
+## 11. Runtime additions for the mobile SDKs (Phase 5–6, `turnnet-iroh`)
+
+All additive (Phase 5–6 plan P-10):
+
+- `SessionHandle::into_parts() -> (SessionControl, SessionEvents, SessionDiagnostics)` (M20): the command side (cloneable) apart from the two streams, so one task waits for events while another sends commands.
+- `TurnNetRuntime::network_changed()` (M22): tell Iroh the device's network may have changed (Android's network callback; IROH-010).
+- `Profile::SameRoom(PlatformLinks)` (M24): a runtime whose links a platform adapter supplies through `platform::PlatformTransport` / `PlatformSink`, with `TurnNetRuntime::platform_identity()` and `DialError::BadPlatformRoute`. Wire details: [protocol.md](protocol.md) §6. `platform::fake::FakeRoom` is a faulty in-memory transport for tests.
+
+Kotlin reaches all of it through `turnnet-ffi` and the facade in `platform/kotlin` ([Game_Integration_Guide.md](Game_Integration_Guide.md) §6).

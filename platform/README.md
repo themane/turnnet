@@ -5,7 +5,14 @@ Gradle build for the Kotlin side of TurnNet (Phase 5–6 plan P-1):
 | Module | What it is |
 |---|---|
 | `kotlin/` (`turnnet-kotlin`) | The Kotlin facade (`dev.turnnet`) and the bindings UniFFI generates (`dev.turnnet.ffi`) over the Rust crate `bindings/ffi` (`turnnet-ffi`). Plain JVM: desktop Kotlin/Java apps use it on Linux, Windows and macOS (Decisions PLAT-001). Its jar carries the native library of the machine that built it. |
-| `android/` (`turnnet-android`) | The Android library (AAR): the native library for `arm64-v8a` and `x86_64`, `minSdk` 26 (plan Q-5), and the Android helpers. |
+| `android/` (`turnnet-android`) | The Android library (AAR): the native library for `arm64-v8a` and `x86_64`, `minSdk` 26 (plan Q-5), the Android helpers (network, multicast lock, lifecycle, permissions), and the same-room adapters' Android sides (`GmsNearbyApi`, `AndroidAwareApi`, `SameRoom`). |
+| `android/sample/` (`turnnet-sample`) | The sample and test app: a diagnostics screen, and an adb automation mode for the device tests. |
+| `android/device-tests/` | adb scripts for phones: LAN and Internet matrix, faults, measurements, Nearby spike, same room (see its README). |
+
+The same-room adapters' logic is plain Kotlin in `turnnet-kotlin`
+(`dev.turnnet.sameroom`: `NearbyLinks`, `AwareLinks`, `Fallback`), behind small
+API interfaces. The JVM tests run whole games through them over fake Nearby and
+Wi-Fi Aware networks (`dev.turnnet.testing`).
 
 ## Tools (Decisions TOOL-001: the owner installs them)
 

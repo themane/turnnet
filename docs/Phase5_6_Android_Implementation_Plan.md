@@ -520,3 +520,86 @@ Until it runs, the mesh-size limit of plan §6 stays open. Same-room games large
   The sample app with `tn_room=aware` logs `FAIL same room unavailable: this device has no Wi-Fi Aware (or runs Android below 10)` at once (ROOM-005). With `tn_room=nearby` it hosts. Logcat shows Play services' Nearby advertising TurnNet's 20-byte endpoint info under the derived service id (with only one emulator, there is nothing to connect to).
 
 **Not tested in M27:** `AndroidAwareApi` on a phone (no phones reachable). Availability detection and the real data-path limits on the owner's phones are in `sameroom.sh` and the README checklist. The emulator has no Wi-Fi Aware.
+
+## M26 checkpoint: the slow suites (2026-12-22)
+
+Run on the M26 commit in a separate worktree. The Rust code is the M24 code: nothing in Rust changed in M25 and M26.
+
+| Suite | Result |
+|---|---|
+| `iroh/offline-test.sh` | 134 passed, 0 failed (the 14 new same-room and platform tests included) |
+| `docker/play.sh` | 16 checks ok |
+| `docker/faults.sh` | 19 checks ok |
+| `docker/discover.sh` | 54 checks ok |
+| `docker/offline.sh` | 72 checks ok, **1 failed**: soak round 9 (see below) |
+| `docker/internet.sh` | 23 checks ok |
+| Emulator (API 37) | the 8 instrumented tests pass; the sample app on the emulator joins a desktop-hosted LAN game (same hash) |
+
+**The failed soak round** (seed 1797928452: 8 players, mDNS joins, one member changes address):
+
+- **The state was right:** every peer, the one that failed included, ended on the same final head.
+- **It did not end cleanly:** that one member ended with `NoSurvivors` instead of `Ended`. It was most likely re-linking after its address change just as the host ended the game, and `SESSION_END` goes only to members linked at that moment.
+- **Not reproducible:** the same seed passed 3 of 3 re-runs.
+- **Not a Phase 5–6 change:** the Iroh link path behaves as before M24, since the driver's changes only add the platform case.
+
+Recorded as an open end-of-game edge for the owner (Phase 7 hardening): a member that misses `SESSION_END` should still end as `Ended` when the host it follows ends.
+
+## M28 as built (2026-12-22)
+
+**What exists**
+
+- **The docs sync.** The Game Integration Guide §6 is now the real Kotlin and Android API (LAN, Internet, same room; the rules for callbacks and reads). Also updated: the README, the AI Context, the Implementation Spec (as-built note), the Session API (§11: the runtime additions), `platform/README.md` and protocol.md §6.
+- **One adapter fix from the acceptance review:** a Wi-Fi Aware data path whose last link has closed is now released after 10 s (`AwareLinks.idleReleaseMs`), as Nearby connections are. Before, a discovery probe left a data path open for good, and phones have few (plan §6). Test: `AwareTest.idleDataPathsAreReleased` (released, and a later dial opens a new one).
+- CI: the `kotlin-android` job also runs the Android unit tests and builds the sample app.
+
+### Spec §65 "Same Room" (Android only)
+
+| Item | State | Evidence |
+|---|---|---|
+| Nearby works without shared Wi-Fi/Internet where supported | ⚠️ built, **not tested on phones** | The adapter's real code plays whole games over a fake Nearby on the JVM (M25, M26). On the emulator, Play services' Nearby advertises TurnNet's endpoint info (M27). The phone check is `sameroom.sh no-router`. |
+| `P2P_CLUSTER` is the default | ⚠️ in code, **not shown on a device** | `GmsNearbyApi` advertises and discovers with `Strategy.P2P_CLUSTER` only; no other strategy is offered (ROOM-002). |
+| Wi-Fi Aware fallback is feature-detected and graceful | ✅ on the emulator and the JVM; ⚠️ not on an Aware phone | The fallback rule is tested for every reason. On the emulator (no Aware): `UNSUPPORTED`, a clear reason at once, no adapter, the sample app reports it and does not hang. The Aware adapter plays whole games over a fake Aware. |
+| Host migration works through the native transport family | ⚠️ JVM and in-process only, **not on phones** | Host death at 3, 4 and 8 and transfer at 2, 4 and 8 over the real Nearby adapter; host death at 3, 4 and 8 over the real Aware adapter; hidden-state migration over the Rust platform seam at 3, 4 and 8. |
+
+### Phases 5–6 Android summary (M20–M28)
+
+**Built**
+
+- **Bindings:** `turnnet-ffi` (UniFFI). The runtime for Kotlin: typed errors, contained callbacks, numbered and redelivered events.
+- **Kotlin SDK:** `turnnet-kotlin`, for Android and desktop JVM apps; and `turnnet-android`, the AAR with `arm64-v8a` and `x86_64` and `minSdk` 26. It covers both Iroh profiles and same room.
+- **Android integration:** the network callback passed to Iroh; a multicast lock only while mDNS runs; foreground and background to the session; runtime permissions, Android 17's `ACCESS_LOCAL_NETWORK` included.
+- **The same-room profile:** one driver over a platform link seam (`Profile::SameRoom`, wire code 3, `PlatformAddress`, a link preamble).
+  - the Google Nearby adapter (`P2P_CLUSTER`, links as channels on one connection per pair, sequence numbers, STREAM payloads);
+  - the Wi-Fi Aware adapter (Android 10+, one PSK data path per pair);
+  - the Nearby-then-Aware fallback with clear reasons.
+- **The sample app** with a diagnostics screen; **adb device scripts** for every phone row of §4, with a checklist.
+
+**Tested here**
+
+- Rust: `cargo test --workspace` and `unredacted-debug` (see the commits), including 12 same-room tests over the fake platform transport. The Iroh suites ran unchanged and passed.
+- Kotlin/JVM: 80 tests at 2–8 players: LAN, Internet through a local relay, Kotlin↔Rust interop games, migration, hidden-state policies, blobs, limits up to 16 MiB, same room across the FFI, and the real Nearby and Wi-Fi Aware adapters on fake networks.
+- Android JVM unit tests: 3. Emulator (API 37): 9 instrumented tests; a desktop-hosted LAN game joined from the emulator; the same-room unavailability path.
+- The slow suites at M23 and M26, and again for M28 (below): `offline-test.sh` and the Docker `play`, `faults`, `discover`, `offline` and `internet` suites.
+
+**Not done or not tested (open for the owner)**
+
+1. **Every phone row of §4.** No phone was reachable. Run `platform/android/device-tests/` in order: `matrix.sh lan`, `matrix.sh internet`, `faults.sh`, `measure.sh`, then `nearby-spike.sh` and `sameroom.sh` (Nearby, then `TN_ROOM=aware`). The README there says what each run must show. Still to send: the phone list (Q-6: models, Android versions, Wi-Fi Aware).
+2. **The Nearby mesh limit (plan §6)**: unknown until `nearby-spike.sh` runs. If phones hold fewer than (players − 1) connections, the options (for example host-only links in same room, or `P2P_STAR`) are an architecture decision for the owner.
+3. **The core finding of M26:** a host that leaves before its members' first heartbeat finds no eligible successor and ends the session for everyone. Proposed fix: set a member's `host_capable` from its join `Capabilities`. A core behaviour change, so the owner decides.
+4. **Windows and macOS:** the new CI jobs run when the PR opens; nothing has run on the owner's Windows machine or Mac.
+5. **Android 17's local-network permission on a phone** (the emulator did not block LAN play without it).
+6. **An end-of-game edge seen once in the M26 soak:** a member that misses `SESSION_END` while re-linking ends as `NoSurvivors`, with the right final state, rather than `Ended`. It did not come back in 3 re-runs of the seed.
+7. **iOS** (Swift facade, iOS Iroh, Android↔iOS same room) comes next per ROAD-005, and needs the owner's Mac and iPhone. Then **Phase 7** (hardening; the wire and hash freeze, Phase 4 Q-5, is still open).
+
+### M28 checkpoint: the slow suites
+
+Run on the M28 commit in a separate worktree; stopped early at the owner's request (2026-12-22) to finish the session.
+
+| Suite | Result |
+|---|---|
+| `iroh/offline-test.sh` | 134 passed, 0 failed |
+| `docker/play.sh` | 16 checks ok |
+| `docker/faults.sh` | 19 checks ok |
+| `docker/discover.sh` | 54 checks ok |
+| `docker/offline.sh`, `docker/internet.sh` | **not run at M28** (stopped); both ran at M26 on the same Rust code |
+| Emulator (API 37) | 9 instrumented tests and 3 Android unit tests pass |

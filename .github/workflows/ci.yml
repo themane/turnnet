@@ -59,6 +59,9 @@ jobs:
       - name: Android NDK and platform
         run: sdkmanager --install "ndk;30.0.16248370" "platforms;android-37.0"
       - run: cargo install cargo-ndk --locked
-      - name: Kotlin/JVM tests, AAR and instrumented-test APK
+      - name: Kotlin/JVM tests, AAR, Android unit tests, sample app and instrumented-test APK
         working-directory: platform
-        run: ./gradlew --console=plain :turnnet-kotlin:test :turnnet-android:assembleDebug :turnnet-android:assembleDebugAndroidTest
+        run: >-
+          ./gradlew --console=plain :turnnet-kotlin:test :turnnet-android:assembleDebug
+          :turnnet-android:testDebugUnitTest :turnnet-sample:assembleDebug
+          :turnnet-android:assembleDebugAndroidTest

@@ -24,6 +24,8 @@ import java.security.SecureRandom
 class AwareLinks(
     private val api: AwareApi,
     private val maxQueuedBytes: Long = 8L * 1024 * 1024,
+    /** A data path with no link left is released after this long (phones have few). */
+    private val idleReleaseMs: Long = 10_000,
 ) : PlatformLinkAdapter, AwareListener {
     private data class Key(val channel: Long, val openedByMe: Boolean)
     private data class Ref(val conn: Conn, val key: Key)
@@ -34,6 +36,7 @@ class AwareLinks(
         val channels = HashMap<Key, ULong>()
         val pending = mutableListOf<ULong>()
         var closed = false
+        var idle: java.util.concurrent.ScheduledFuture<*>? = null
         // The frame being read: its 4-byte length, then its body.
         val head = ByteArray(4)
         var headFill = 0
@@ -54,6 +57,9 @@ class AwareLinks(
     private val conns = HashMap<String, Conn>()
     private val links = HashMap<ULong, Ref>()
     private val waiting = HashMap<String, MutableList<ULong>>()
+    private val timers = java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "turnnet-aware-idle").apply { isDaemon = true }
+    }
 
     init {
         api.setListener(this)
@@ -127,7 +133,24 @@ class AwareLinks(
             val ref = links.remove(link) ?: return
             ref.conn.channels.remove(ref.key)
             ref.conn.socket?.let { frame(it, NearbyWire.CLOSE, ref.key, ByteArray(0)) }
+            idleCheck(ref.conn)
         }
+    }
+
+    /** Releases a data path once no link has used it for [idleReleaseMs]. */
+    private fun idleCheck(c: Conn) {
+        if (c.channels.isNotEmpty() || c.pending.isNotEmpty() || c.socket == null) return
+        c.idle?.cancel(false)
+        c.idle = runCatching {
+            timers.schedule({
+                synchronized(lock) {
+                    if (conns[c.id] === c && c.channels.isEmpty() && c.pending.isEmpty()) {
+                        c.socket?.close()
+                        drop(c.id, c, false)
+                    }
+                }
+            }, idleReleaseMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+        }.getOrNull()
     }
 
     override fun stop() {
@@ -135,6 +158,7 @@ class AwareLinks(
             api.stopAll()
             for (c in conns.values) c.socket?.close()
             conns.clear()
+            timers.shutdownNow()
             links.clear()
             waiting.clear()
             peers.clear()
@@ -229,6 +253,7 @@ class AwareLinks(
     }
 
     private fun openChannel(c: Conn, link: ULong) {
+        c.idle?.cancel(false)
         val key = Key(link.toLong(), openedByMe = true)
         c.channels[key] = link
         links[link] = Ref(c, key)
@@ -282,12 +307,14 @@ class AwareLinks(
                 val link = sink?.incoming() ?: return
                 c.channels[key] = link
                 links[link] = Ref(c, key)
+                c.idle?.cancel(false)
             }
             NearbyWire.DATA -> c.channels[key]?.let { sink?.received(it, m.body) }
             NearbyWire.CLOSE -> {
                 val link = c.channels.remove(key) ?: return
                 links.remove(link)
                 sink?.linkClosed(link, false)
+                idleCheck(c)
             }
             NearbyWire.STREAM -> {
                 if (m.body.size < 16) return
