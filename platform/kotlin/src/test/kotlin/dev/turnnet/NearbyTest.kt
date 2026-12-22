@@ -130,6 +130,39 @@ class NearbyTest {
         a.stop(); h.stop(); m.stop()
     }
 
+    /** Nearby never answers a connection request: when TurnNet gives up, a later dial starts afresh. */
+    @Test
+    fun aConnectionThatNeverCompletesDoesNotBlockLaterDials() {
+        val net = FakeNearby(seed = 6)
+        val ra = Rec()
+        val rb = Rec()
+        val a = NearbyLinks(net.device())
+        val bDev = net.device()
+        val b = NearbyLinks(bDev)
+        a.startWith(idA, ra)
+        b.startWith(idB, rb)
+        b.presence(present())
+        a.presence(present())
+        // B is found but does not answer: stop its listener for a moment.
+        bDev.setListener(object : dev.turnnet.sameroom.NearbyListener {
+            override fun onEndpointFound(endpointId: String, endpointInfo: ByteArray) {}
+            override fun onEndpointLost(endpointId: String) {}
+            override fun onConnectionInitiated(endpointId: String, endpointInfo: ByteArray, incoming: Boolean) {}
+            override fun onConnectionResult(endpointId: String, connected: Boolean) {}
+            override fun onDisconnected(endpointId: String) {}
+            override fun onBytes(endpointId: String, bytes: ByteArray) {}
+            override fun onStream(endpointId: String, payloadId: Long, data: ByteArray) {}
+        })
+        a.connect(1u, idB, ByteArray(0))
+        Thread.sleep(300)
+        assertTrue(1uL !in ra.opened)
+        a.close(1u) // TurnNet's connect timeout
+        bDev.setListener(b)
+        a.connect(2u, idB, ByteArray(0))
+        until("the second dial opens") { 2uL in ra.opened }
+        a.stop(); b.stop()
+    }
+
     @Test
     fun connectionCapFailsTheDial() {
         val net = FakeNearby(seed = 5).apply { maxConnections = 1 }
@@ -148,9 +181,9 @@ class NearbyTest {
     class NearbyPeer(val idx: Int, val links: NearbyLinks, val rt: TurnNetRuntime, val s: Session, val game: CounterGame)
 
     companion object {
-        suspend fun nearbyRuntime(net: FakeNearby, fast: Boolean): Triple<Int, NearbyLinks, TurnNetRuntime> {
+        suspend fun nearbyRuntime(net: FakeNearby, fast: Boolean, trace: ((String) -> Unit)? = null): Triple<Int, NearbyLinks, TurnNetRuntime> {
             val dev = net.device()
-            val links = NearbyLinks(dev, idleDisconnectMs = 2_000)
+            val links = NearbyLinks(dev, idleDisconnectMs = 2_000, trace = trace)
             val s = if (fast) fastSettings(PlayProfile.SAME_ROOM) else TurnNet.defaultSessionSettings(PlayProfile.SAME_ROOM)
             return Triple(dev.index, links, TurnNetRuntime.startSameRoom(SameRoomKind.NEARBY, links, s))
         }

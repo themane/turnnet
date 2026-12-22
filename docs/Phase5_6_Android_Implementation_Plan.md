@@ -453,3 +453,28 @@ Until it runs, the mesh-size limit of plan §6 stays open. Same-room games large
 - whole games: play at 2, 4 and 8 with 1 KiB payloads and 20 % reordering, one Nearby connection per pair; 1 MiB states as STREAM payloads.
 
 **Not tested in M25:** `GmsNearbyApi` on a phone; the spike; Nearby over Bluetooth only; real `MAX_BYTES_DATA_SIZE` and connection limits; phones without Play services.
+
+## M26 as built (2026-12-22)
+
+**What exists:** tests of host migration and reconnects over the Nearby adapter, and the adapter fixes they led to. No Rust change.
+
+**Bugs found and fixed in the Nearby adapter**
+
+- **A Nearby endpoint id does not last.** A device that advertises again gets a new one. Before the fix, the adapter kept dialing a stale id for an identity it knew. Now a failed dial and a dropped connection forget the endpoint, so the next dial to that identity discovers it afresh.
+- **A connection that Nearby never finished could block every later dial to that device.** When TurnNet gives up on such a dial (its connect timeout closes the link), the adapter now drops the half-open connection.
+- **A connection that comes up after the adapter gave up on it is hung up.** Otherwise Nearby holds a connection the adapter does not know, and refuses every later request as "already connected".
+
+**Finding in the core (not changed; proposed to the owner):** a host that leaves right after the session forms may find **no eligible successor**, and the session then ends for everyone (`NO_ELIGIBLE_HOST`). This is the same on Local LAN. The host learns that a member can take over only from that member's heartbeats, and before the first one it assumes "not host-capable". The join handshake already carries the member's `Capabilities`; using it at admission would close the gap. That is a core behaviour change, so it is left for the owner to decide (P-10, PROC-001). The tests wait one heartbeat round before the host leaves.
+
+**Fake-network corrections** (test tooling, not the adapter): the reorder fault no longer holds a payload forever when no other payload follows, and endpoint ids change only when a device advertises again after a stop, as on Nearby.
+
+**Tested (JVM, the real adapter on the fake Nearby, 2 KiB payloads, 15 % reordering, fast timers):**
+
+- host death at 3, 4 and 8: one new host, the dead one removed, nothing lost, play goes on;
+- intentional host transfer (the host leaves) at 2, 4 and 8: `HostChanged` to the next member, nothing lost, play goes on;
+- a member's Nearby connections dropped at 2, 4 and 8: every connection comes back, one per pair, nobody removed;
+- a member off the air, dropped, and back with a new endpoint id: the others find it again by identity, and every device ends connected to the new id;
+- a member's process death and restart from its blob with a new endpoint id and a new identity, at 2, 4 and 8;
+- a radio that holds fewer connections than the game needs (cap 2, 4 players): the join past the limit fails cleanly (`Unreachable`/`Timeout`) instead of hanging.
+
+**Not tested in M26:** all of it on phones (`sameroom.sh host-death transfer reconnect restart no-router`); Nearby over Bluetooth only; the real reconnect times.

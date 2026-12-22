@@ -31,6 +31,8 @@ class NearbyLinks(
     /** Bytes sent but not yet out, per connection, before `send` says "full". */
     private val maxQueuedBytes: Long = 8L * 1024 * 1024,
     private val idleDisconnectMs: Long = 10_000,
+    /** Debugging: a line per adapter step (`null`: off). */
+    private val trace: ((String) -> Unit)? = null,
 ) : PlatformLinkAdapter, NearbyListener {
     private data class Key(val channel: Long, val openedByMe: Boolean)
     private data class Ref(val ep: String, val key: Key)
@@ -94,6 +96,7 @@ class NearbyLinks(
 
     override fun connect(link: ULong, identity: ByteArray, address: ByteArray) = synchronized(lock) {
         val id = hex(identity)
+        trace?.invoke("connect $link to ${id.take(8)} conns=${conns.keys} found=${found.mapValues { hex(it.value.identity).take(8) }}")
         // An existing connection to that device: a new channel on it.
         conns.entries.firstOrNull { it.value.identity?.let(::hex) == id }?.let { (ep, c) ->
             if (c.connected) openChannel(ep, c, link) else c.pending += link
@@ -136,9 +139,18 @@ class NearbyLinks(
     }
 
     override fun close(link: ULong) = synchronized(lock) {
+        trace?.invoke("close $link")
         for (l in waiting.values) l.remove(link)
         waiting.values.removeAll { it.isEmpty() }
-        conns.values.forEach { it.pending.remove(link) }
+        // A dial TurnNet gave up on: a connection Nearby never finished
+        // setting up must not hold later dials to that device.
+        for ((ep, c) in conns.entries.toList()) {
+            if (c.pending.remove(link) && !c.connected && c.pending.isEmpty() && c.channels.isEmpty()) {
+                conns.remove(ep)
+                found.remove(ep)
+                api.disconnect(ep)
+            }
+        }
         val ref = links.remove(link) ?: return
         val c = conns[ref.ep] ?: return
         c.channels.remove(ref.key)
@@ -163,6 +175,7 @@ class NearbyLinks(
 
     override fun onEndpointFound(endpointId: String, endpointInfo: ByteArray) = synchronized(lock) {
         val info = NearbyWire.parseInfo(endpointInfo) ?: return
+        trace?.invoke("found $endpointId ${hex(info.identity).take(8)} waiting=${waiting.keys.map { it.take(8) }}")
         if (identity?.contentEquals(info.identity) == true) return
         found[endpointId] = info
         waiting.remove(hex(info.identity))?.forEach { dial(endpointId, info.identity, it) }
@@ -176,6 +189,7 @@ class NearbyLinks(
     }
 
     override fun onConnectionInitiated(endpointId: String, endpointInfo: ByteArray, incoming: Boolean) = synchronized(lock) {
+        trace?.invoke("initiated $endpointId incoming=$incoming")
         // Only other TurnNet devices; their membership is TurnNet's to decide (Q-8).
         val info = NearbyWire.parseInfo(endpointInfo) ?: return
         val c = conns.getOrPut(endpointId) { Conn(info.identity) }
@@ -184,10 +198,21 @@ class NearbyLinks(
     }
 
     override fun onConnectionResult(endpointId: String, connected: Boolean) = synchronized(lock) {
-        val c = conns[endpointId] ?: return
+        trace?.invoke("result $endpointId $connected known=${endpointId in conns}")
+        val c = conns[endpointId] ?: run {
+            // A connection this side gave up on came up anyway: hang it up,
+            // so Nearby does not keep a connection the adapter does not know
+            // (it would refuse every later request as already connected).
+            if (connected) api.disconnect(endpointId)
+            return
+        }
         if (c.connected) return // a second result (both sides dialed at once)
         if (!connected) {
             conns.remove(endpointId)
+            // Nearby endpoint ids do not last (a device that advertises again
+            // gets a new one): forget this one, so the next dial to that
+            // identity discovers it afresh.
+            found.remove(endpointId)
             c.pending.forEach { sink?.connectFailed(it) }
             return
         }
@@ -311,6 +336,7 @@ class NearbyLinks(
 
     private fun dropConn(ep: String) {
         val c = conns.remove(ep) ?: return
+        found.remove(ep)
         c.idle?.cancel(false)
         for (link in c.channels.values) {
             links.remove(link)

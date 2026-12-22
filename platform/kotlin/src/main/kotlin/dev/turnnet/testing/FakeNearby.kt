@@ -37,13 +37,14 @@ class FakeNearby(
     @Synchronized
     fun device(): Device = Device(this, devices.size).also { devices += it }
 
-
+    @Synchronized
+    fun deviceAt(i: Int): Device = devices[i]
 
     @Synchronized
     internal fun chance(p: Double) = p > 0 && rnd.nextDouble() < p
 
     @Synchronized
-    internal fun byEndpoint(id: String) = devices.firstOrNull { it.endpointId == id && it.alive }
+    internal fun byEndpoint(id: String) = devices.firstOrNull { it.endpointId == id && it.alive && !it.offAir }
 
     @Synchronized
     internal fun all() = devices.toList()
@@ -56,6 +57,17 @@ class FakeNearby(
         if (db.peers.remove(da.endpointId) != null) db.post { db.listener?.onDisconnected(da.endpointId) }
     }
 
+    /** Device [i] off the air (or back): no connections to or from it, not discovered. */
+    fun offline(i: Int, off: Boolean) {
+        devices[i].offAir = off
+        if (!off) discoverAll()
+    }
+
+    /** Drops every connection of device [i]; both sides of each see it drop. */
+    fun cut(i: Int) {
+        for (other in devices[i].peers.values.toList()) drop(i, other.index)
+    }
+
     /** Device [i] dies: its connections drop at the other ends, it stops advertising. */
     fun kill(i: Int) {
         val d = devices[i]
@@ -66,6 +78,11 @@ class FakeNearby(
             other.post { other.listener?.onDisconnected(d.endpointId) }
         }
         d.peers.clear()
+    }
+
+    /** For debugging tests: each device's endpoint id, advertising, discovery and peers. */
+    fun describe(): String = all().joinToString("; ") {
+        "${it.index}:${it.endpointId} alive=${it.alive} adv=${it.advertising != null} disc=${it.discovering} peers=${it.peers.keys}"
     }
 
     /** Connections now, counted once per pair. */
@@ -92,6 +109,7 @@ class FakeNearby(
         @Volatile internal var advertising: ByteArray? = null
         @Volatile internal var discovering = false
         @Volatile internal var alive = true
+        @Volatile internal var offAir = false
         /** Connected peers by their endpoint id. */
         internal val peers = ConcurrentHashMap<String, Device>()
         /** Connection setup: endpoints this side accepted, and the far side's. */
@@ -111,13 +129,32 @@ class FakeNearby(
             this.listener = listener
         }
 
+        private var everAdvertised = false
+
         override fun startAdvertising(endpointInfo: ByteArray) {
             if (!alive) return
-            if (net.newEndpointIdOnRestart && peers.isEmpty() && advertising == null) {
+            // Advertising again after a stop, with no connection: a new id
+            // (never on the first advertisement, which may come while a
+            // connection this device asked for is being set up).
+            if (net.newEndpointIdOnRestart && everAdvertised && peers.isEmpty() && advertising == null) {
                 restarts++
                 endpointId = "ep$index-$restarts"
             }
+            everAdvertised = true
             advertising = endpointInfo
+            net.discoverAll()
+        }
+
+        /** The endpoint ids this device is connected to. */
+        fun connectedTo(): Set<String> = peers.keys.toSet()
+
+        /** Advertises again as Nearby would after a restart: with a new endpoint id when not connected. */
+        fun readvertise() {
+            val info = advertising ?: return
+            stopAdvertising()
+            restarts++
+            if (peers.isEmpty()) endpointId = "ep$index-$restarts"
+            advertising = info
             net.discoverAll()
         }
 
@@ -138,9 +175,10 @@ class FakeNearby(
 
         internal fun rescan() {
             if (!alive || !discovering) return
+            if (offAir) return
             for (d in net.all()) {
                 val info = d.advertising ?: continue
-                if (d === this || !d.alive) continue
+                if (d === this || !d.alive || d.offAir) continue
                 if (seen.add(d.endpointId)) {
                     val id = d.endpointId
                     post { listener?.onEndpointFound(id, info) }
@@ -158,7 +196,7 @@ class FakeNearby(
         override fun requestConnection(endpointInfo: ByteArray, endpointId: String) {
             val target = net.byEndpoint(endpointId)
             val me = this.endpointId
-            if (target == null || !alive || target.peers.size >= net.maxConnections || peers.size >= net.maxConnections ||
+            if (target == null || !alive || offAir || target.peers.size >= net.maxConnections || peers.size >= net.maxConnections ||
                 peers.containsKey(endpointId)
             ) {
                 post { listener?.onConnectionResult(endpointId, false) }

@@ -59,11 +59,17 @@ class Peer(val rt: TurnNetRuntime, val s: Session, val game: CounterGame)
 /** Waits for the first event [f] accepts, skipping others. */
 suspend fun <T> Session.expect(what: String, timeoutMs: Long = WAIT_MS, f: (SessionEvent) -> T?): T {
     val deadline = System.currentTimeMillis() + timeoutMs
+    val skipped = ArrayDeque<SessionEvent>()
+    fun seen() = skipped.filter { it !is SessionEvent.StateCommitted }.joinToString()
     while (true) {
         when (val n = nextEvent(maxOf(1, deadline - System.currentTimeMillis()))) {
-            is Next.Item -> f(n.value)?.let { return it }
-            Next.TimedOut -> error("timed out waiting for $what")
-            Next.Stopped -> error("session stopped while waiting for $what")
+            is Next.Item -> {
+                f(n.value)?.let { return it }
+                skipped.addLast(n.value)
+                if (skipped.size > 40) skipped.removeFirst()
+            }
+            Next.TimedOut -> error("timed out waiting for $what (state ${snapshot().state}; skipped: ${seen()})")
+            Next.Stopped -> error("session stopped while waiting for $what (skipped: ${seen()})")
         }
     }
 }
