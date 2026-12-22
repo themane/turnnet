@@ -1,7 +1,7 @@
 # TurnNet (working name)
 
 Engine-agnostic multiplayer networking/session library for casual, low-bandwidth,
-turn-based games (2–8 players) on Android and iOS.
+turn-based games (2–8 players) on desktop and Android, with iOS later.
 
 > **TurnNet** is a placeholder name.
 
@@ -23,7 +23,10 @@ turn-based games (2–8 players) on Android and iOS.
   the phase): the `INTERNET` profile with the game's relays, play through NAT
   routers, relays and IPv6 in Docker, path changes, host death and restarts
   over the Internet, a fault soak, 8-player mesh measurements, and one run
-  through n0's public relays. Then the Android SDK. See
+  through n0's public relays. Then Android: the Kotlin SDK, phone tests, and same-room
+  play over Nearby and Wi-Fi Aware, in one plan (approved:
+  [docs/Phase5_6_Android_Implementation_Plan.md](docs/Phase5_6_Android_Implementation_Plan.md));
+  iOS after it. Desktop apps stay supported throughout. See
   [docs/Phase2_3_Implementation_Plan.md](docs/Phase2_3_Implementation_Plan.md) and
   [docs/Phase4_Implementation_Plan.md](docs/Phase4_Implementation_Plan.md).
 

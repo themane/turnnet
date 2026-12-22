@@ -30,8 +30,9 @@ How to build a 2–8 player turn-based multiplayer game on TurnNet.
 | `INTERNET` profile: relay list, invites that wait for the relay, direct and relayed paths (`turnnet-iroh`) | ✅ M16 |
 | Resume a dropped game in a new session (`export_resume_blob`, §9.4) | ✅ M15 (RES-001) |
 | Iroh `INTERNET` over NATs and IPv6, path changes, host migration, acceptance | ✅ M17–M19, in Docker; not yet on real routers, mobile networks or phones |
-| Android (Kotlin) / iOS (Swift) SDKs | Phase 5 |
-| Same-room (Google Nearby, Wi-Fi Aware) | Phase 6 |
+| Android (Kotlin) SDK, phone tests on LAN and Internet | Phase 5, Android plan (M20–M23) |
+| Same-room (Google Nearby, Wi-Fi Aware) on Android | Phase 6, Android plan (M24–M28) |
+| iOS (Swift) SDK, same room on iOS | after the Android plan |
 
 ---
 

@@ -2086,6 +2086,8 @@ Implement in this order.
 > **Phase 4 step 27 and part of step 29 built in M16 (2026-12-21):** the `INTERNET` runtime profile with an injected relay list (NET-009), invites that wait for the home relay (IROH-011), dials that try every relay of the game (NET-010), tested in one process with HTTP test relays. As built: Phase 4 Plan, "M16 as built".
 >
 > **Steps 28–29 built in M17 (2026-12-21):** direct (hole-punched) and relayed play at 2, 4, 8 behind Docker NAT routers with the official relay; `InternetConfig::relay_root_certs` for relays on a private CA (NET-012). Relays must run QUIC address discovery for hole punching. As built: Phase 4 Plan, "M17 as built".
+>
+> **Order amended again (2026-12-22, Decisions ROAD-005, PLAT-001):** Phases 5 and 6 are planned together for Android in `Phase5_6_Android_Implementation_Plan.md` (M20–M28): steps 33, 34 and the Android parts of 36–37, then the Android parts of 38–41. iOS (step 35, the iOS parts of 36–37 and 38–41) follows, then Phase 7. Desktop apps (Linux, Windows, macOS; Rust and Kotlin/JVM) stay supported: mobile work only adds to `turnnet-core` and `turnnet-iroh`. Plan approved (PLAN-P56-001): UniFFI bindings, Android `minSdk` 26.
 
 ## Phase 2 - Iroh core transport
 
