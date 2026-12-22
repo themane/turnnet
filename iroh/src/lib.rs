@@ -14,7 +14,8 @@ pub mod route;
 pub mod runtime;
 
 pub use handle::{
-    LinkLoss, PathKind, PeerPath, RuntimeDiagnostic, SessionClosed, SessionHandle, Snapshot,
+    LinkLoss, PathKind, PeerPath, RuntimeDiagnostic, SessionClosed, SessionControl,
+    SessionDiagnostics, SessionEvents, SessionHandle, Snapshot,
 };
 pub use route::{IrohRoute, RouteError};
 pub use runtime::{

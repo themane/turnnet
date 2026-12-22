@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["core", "sim", "iroh", "peer"]
+members = ["core", "sim", "iroh", "peer", "bindings/ffi"]
 
 [workspace.package]
 version = "0.1.0"

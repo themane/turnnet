@@ -184,3 +184,52 @@ Each milestone ends with an "as built: deviations" section here.
 - **Google Play services** is needed for Nearby. Phones without it fall back to Wi-Fi Aware, if they support it.
 - **Testing reach.** Same room at 8 needs 8 Android devices (phones or tablets). With fewer, 8-player same-room play is not proven on devices, and every summary says so.
 - **Windows and macOS are tested on the owner's machines, not this one.** The dev machine runs Linux; the Docker suites stay Linux-only. Runs there are done by the owner from commands given here, or by CI.
+
+---
+
+## Owner instructions for building M20–M28 (2026-12-22)
+
+- **All of M20–M28 in one session, one commit per milestone, one PR for all of them.**
+- **No phones are reachable from the dev machine during this work** (owner's answer, 2026-12-22). Everything is built, and tested on the desktop (JVM and in-process Rust) and on the `x86_64` emulator. The phone rows of §4 (the M23 matrix, the M25 Nearby spike, Wi-Fi Aware on devices, the §65 same-room acceptance) are delivered as device scripts and checklists, and marked **not tested** until the owner runs them.
+- **The slow suites run at M23, M26 and M28 only** (owner's answer, 2026-12-22): `iroh/offline-test.sh`, the Docker LAN suites (`play`, `faults`, `discover`, `offline`), the Docker Internet suite (`internet.sh`) and the emulator runs. The four cargo checks and the Kotlin/JVM tests run at every milestone. This narrows P-10's "every milestone runs the Docker suites" for this build.
+
+## M20 as built (2026-12-22)
+
+Built on branch `phase5-6-android` (one branch for M20–M28, as the owner asked). No wire change, no core change.
+
+**What exists**
+
+- **`turnnet-ffi`** (`bindings/ffi/`, workspace member): UniFFI 0.33 proc-macro bindings over `turnnet-iroh`, built as a `cdylib` (and an `rlib` for its Rust tests). A `uniffi-bindgen` binary (feature `bindgen`) generates the Kotlin layer from the built library. Exposed:
+  - `startRuntime(settings)` → `NativeRuntime`: `endpointId`, `playProfile`, `hasSession`, `createSession`, `joinInvite` (encoded invite bytes), `idleSession`, `restore` (recovery blob), `shutdown` (idempotent; later calls fail with `ShutDown`).
+  - `NativeSession`: `snapshot`, `nextSnapshot` (current one first, then each change), `nextEvent`/`tryNextEvent`, `nextDiagnostic`, every command (`startDiscovery`, `stopDiscovery`, `joinDiscovered(sessionId)`, `setJoinable`, `createInvite`, `revokeInvite`, `submitAction`, `removePeer`, `leave`, `end`, `setLifecycle`), `exportRecoveryBlob`, `exportResumeBlob`, `isStopped`, `waitStopped`, `abort`.
+  - Free functions: `defaultSessionSettings(profile)`, `decodeInvite`, `decodeResumeBlob`, `playerLimits`, `turnnetVersion`.
+  - Kotlin-implemented interfaces: `GameCallbacks` (`validateAndApply`, `onStateCommitted`) and `ReplicationPolicy` (`policyId`, `representationKind`, `buildRepresentation`, `migrationCapable`, `reconstruct`). `null` policy = trusted full replication, built in.
+  - Typed errors: `TurnNetException.{BadBindAddress, BindFailed, BadRelayConfig, Busy, ShutDown, InvalidOptions, CreateFailed, RestoreFailed, ProfileMismatch, InvalidInvite, InvalidResumeBlob, InvalidId, UnknownSession, SessionClosed}`.
+- **One Tokio runtime per process** with two worker threads named `turnnet`, created on first use (P-3). Async calls run on it; waits on events, snapshots and diagnostics are cancel-safe (a cancelled Kotlin coroutine loses no event).
+- **App callbacks never crash the process (P-2).** The Kotlin facade turns any exception into a contained failure, reported as `Diagnostic.CallbackFailed(callback, message)`: in `validateAndApply` the action is rejected with `GameRules(code = 0)`; in `buildRepresentation` the representation gets the wrong kind on purpose, so the host's commit check refuses it and the commit fails (a state sync built from it is refused by its receiver); `migrationCapable` counts as `false`; `reconstruct` as "not enough". The policy's id and kind are fixed values given when the policy object is made, so they cannot throw.
+- **`turnnet-kotlin`** (`platform/kotlin`, Gradle): package `dev.turnnet` with `TurnNetRuntime` (`start`, `createSession`, `joinInvite`, `idleSession`, `restore`, `shutdown`), `Session` (`events: Flow`, `diagnostics: Flow`, `snapshots: StateFlow`, `awaitSnapshot(predicate)`, commands, blobs, `abort`, `close`), `GameAdapter`, `ReplicationPolicy` (abstract class with `policyId` and `kind`), and `TurnNet` helpers (`localLan()`, `internet(relays)`, `defaultSessionSettings`, `decodeInvite`, `decodeResumeBlob`, `MIN_PLAYERS`/`MAX_PLAYERS`, `version`). The Gradle build runs `cargo build -p turnnet-ffi` and the bindings generator itself. Its jar carries the building machine's native library under JNA's `<os>-<arch>/` folder, so a desktop JVM app needs nothing else.
+- **`turnnet-android`** (`platform/android`): an AAR with `libturnnet_ffi.so` for `arm64-v8a` and `x86_64` (cargo-ndk, `--platform 26`, release, stripped by AGP: 12 MB AAR), JNA's AAR, the manifest permissions of P-4, `minSdk` 26, `compileSdk` 37.
+- **`turnnet-iroh` addition (additive, P-10):** `SessionHandle::into_parts() -> (SessionControl, SessionEvents, SessionDiagnostics)`, so one task can wait for events while another sends commands. `SessionControl` is `Clone`; the session still stops like a process death when every part is dropped.
+- **CI (Q-4):** jobs `rust-desktop` (`cargo test --workspace` on `windows-latest` and `macos-latest`) and `kotlin-android` (Kotlin/JVM tests, the AAR and the instrumented-test APK; no emulator).
+- `platform/README.md`: tools and build commands.
+
+**Deviations and findings**
+
+- **Kotlin types live in two packages.** The facade classes are in `dev.turnnet`; the records, enums and errors are the generated ones in `dev.turnnet.ffi` (`SessionEvent`, `Snapshot`, `TurnNetException`...). Kotlin type aliases cannot reach the nested classes of a sealed class (`SessionEvent.InviteCreated`), so re-exporting them was not possible. Rust `u32`/`u64` are Kotlin `UInt`/`ULong`.
+- **Ids cross as 32-character lowercase hex strings** (full ids, as the app needs them to name peers; not for logs). Invites cross as their encoded bytes. A discovered session is joined by its session id: the bindings remember the latest `SessionDiscovered` of each session.
+- **Not exposed:** `GameAdapter::on_session_event` (the app reads the event stream instead, so each event crosses the FFI once) and the adapter's `event` payload (not delivered anywhere yet, Phase 1 D1). Core diagnostics arrive as `Diagnostic.Core(name, detail)` with the variant name and its redacted text, not as one Kotlin type per variant.
+- **`unsafe_code = "deny"`, not `allow`, in `turnnet-ffi`:** the workspace's `forbid` cannot be relaxed per crate, so the crate restates the workspace lints. UniFFI's generated code builds under `deny`; hand-written `unsafe` would fail the build (PLAN-P56-001).
+- **A session object must be closed.** Its snapshot watcher keeps it alive, so a running `Session` is not garbage-collected on its own; `close()` (without `leave()`) stops it like a process death.
+- **Versions:** UniFFI 0.33, Gradle 9.9.1 (wrapper), Android Gradle Plugin 9.5.1 (its built-in Kotlin, made to use Kotlin 2.4.21 by declaring the plugins at the root), JNA 5.17.0, kotlinx-coroutines 1.10.2, NDK 30.0.16248370, JVM target 17. `targetSdk` is an app setting; the sample app sets the latest (37) in M22.
+- **cargo-ndk's `-o` copied unrelated dylibs** found in the target directory into the AAR; the build copies only `libturnnet_ffi.so` instead.
+- **Disk:** the dev machine ran out of space during M20 (the Rust `target/` had reached 67 GB over earlier phases); `cargo clean` freed it. Android release builds add about 1 GB.
+
+**Tested**
+
+- Kotlin/JVM (`platform/kotlin`, `PlayTest`): create, join by invite, full mesh and every player acting once, at **every count 2–8** in one JVM; every device ends on the same head and `onStateCommitted` saw the last state. 8 tests, all pass.
+- Rust (`bindings/ffi/tests/ffi.rs`, driving the bindings as Kotlin does): play at 2, 4, 8; a throwing adapter → `GameRules(0)` plus `CallbackFailed`, then a rule rejection (code 7) and a good action still commit; typed refusals (bad bind address, empty relay list, bad invite, 0/1/9 players, a second session `Busy`, bad id, unknown discovered session, commands after abort `SessionClosed`, calls after shutdown `ShutDown`, shutdown twice); profile defaults. Unit tests: hex ids, settings round trip.
+- `iroh/tests/control.rs`: commands through `SessionControl` while another task waits on events; blobs through the control; abort seen by every clone; dropping every part stops the session.
+- **Emulator** (`x86_64`, Android 17 / API 37, `EmulatorPlayTest`): the native library loads; play over loopback in one app at 2, 4 and 8. 4 tests, all pass. (Run once in M20 to check the base; the full emulator runs come at M23, M26, M28.)
+- `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`: pass. `cargo test --workspace`: 400 passed; with `unredacted-debug`: 397 passed.
+
+**Not tested in M20:** the Windows and macOS jobs (they run on GitHub, not here); a JVM app on Windows or macOS; phones; the Internet profile from Kotlin (M21).

@@ -1,0 +1,109 @@
+// turnnet-kotlin: the Kotlin facade over the Rust runtime (plan P-1, P-2).
+// Plain JVM, no Android dependency: desktop JVM apps use it as it is
+// (Decisions PLAT-001); turnnet-android adds the Android parts.
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+
+plugins {
+    kotlin("jvm")
+    `java-library`
+}
+
+group = "dev.turnnet"
+version = "0.1.0"
+
+val repoRoot: File = rootDir.parentFile
+val generatedDir = layout.buildDirectory.dir("generated/uniffi")
+val osName: String = System.getProperty("os.name").lowercase()
+val libFile = when {
+    osName.contains("windows") -> "turnnet_ffi.dll"
+    osName.contains("mac") -> "libturnnet_ffi.dylib"
+    else -> "libturnnet_ffi.so"
+}
+// Debug native library for the tests, release one for the jar
+// (`-PnativeProfile=release`).
+val nativeProfile: String = providers.gradleProperty("nativeProfile").getOrElse("debug")
+val nativeDir = File(repoRoot, "target/$nativeProfile")
+val cargo: String = providers.environmentVariable("CARGO").getOrElse("cargo")
+
+val cargoBuild = tasks.register<Exec>("cargoBuild") {
+    description = "Builds the turnnet-ffi native library for this machine."
+    workingDir = repoRoot
+    val args = mutableListOf(cargo, "build", "-p", "turnnet-ffi", "--lib")
+    if (nativeProfile == "release") args += "--release"
+    commandLine(args)
+    inputs.files(fileTree(repoRoot) {
+        include("core/src/**", "core/proto/**", "iroh/src/**", "bindings/ffi/src/**")
+        include("Cargo.toml", "Cargo.lock", "*/Cargo.toml", "bindings/ffi/Cargo.toml")
+        include("bindings/ffi/uniffi.toml")
+    })
+    outputs.file(File(nativeDir, libFile))
+}
+
+val generateBindings = tasks.register<Exec>("generateBindings") {
+    description = "Generates the Kotlin bindings from the built library (UniFFI)."
+    dependsOn(cargoBuild)
+    workingDir = repoRoot
+    val out = generatedDir.get().asFile
+    inputs.file(File(nativeDir, libFile))
+    outputs.dir(out)
+    doFirst { delete(out) }
+    commandLine(
+        cargo, "run", "-q", "-p", "turnnet-ffi", "--features", "bindgen", "--bin", "uniffi-bindgen",
+        "--", "generate", "--library", File(nativeDir, libFile).path,
+        "--language", "kotlin", "--out-dir", out.path, "--no-format",
+    )
+}
+
+kotlin {
+    compilerOptions { jvmTarget.set(JvmTarget.JVM_17) }
+    sourceSets["main"].kotlin.srcDir(generatedDir)
+}
+
+java {
+    sourceCompatibility = JavaVersion.VERSION_17
+    targetCompatibility = JavaVersion.VERSION_17
+}
+
+tasks.named("compileKotlin") { dependsOn(generateBindings) }
+
+// The host's native library goes into the jar where JNA looks for it
+// (`<os>-<arch>/`), so a desktop JVM app needs nothing else on this system.
+val jnaPrefix: String = run {
+    val arch = System.getProperty("os.arch").lowercase().let {
+        when (it) {
+            "amd64", "x86_64" -> "x86-64"
+            "aarch64", "arm64" -> "aarch64"
+            else -> it
+        }
+    }
+    val os = when {
+        osName.contains("windows") -> "win32"
+        osName.contains("mac") -> "darwin"
+        else -> "linux"
+    }
+    "$os-$arch"
+}
+tasks.named<ProcessResources>("processResources") {
+    dependsOn(cargoBuild)
+    from(File(nativeDir, libFile)) { into(jnaPrefix) }
+}
+
+dependencies {
+    api("net.java.dev.jna:jna:5.17.0")
+    api("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
+    testImplementation(kotlin("test"))
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2")
+}
+
+tasks.test {
+    useJUnitPlatform()
+    // Several runtimes per test, real QUIC on loopback: run test classes one
+    // after another, and show what failed.
+    maxParallelForks = 1
+    systemProperty("jna.library.path", nativeDir.path)
+    testLogging {
+        events("passed", "failed", "skipped")
+        exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+        showStandardStreams = providers.gradleProperty("showOutput").isPresent
+    }
+}

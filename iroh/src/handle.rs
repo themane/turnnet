@@ -250,3 +250,114 @@ impl SessionHandle {
         self.stopped().await;
     }
 }
+
+/// The command side of a running session, split from its event streams
+/// ([`SessionHandle::into_parts`]) so one task can wait for events while
+/// another sends commands (Phase 5–6 plan P-2: the Kotlin bindings).
+/// Clones share the session; the session stops like a process death once
+/// every clone is dropped, as with [`SessionHandle`].
+#[derive(Clone, Debug)]
+pub struct SessionControl {
+    requests: mpsc::UnboundedSender<Request>,
+    snapshot: watch::Receiver<Snapshot>,
+    stopped: watch::Receiver<bool>,
+}
+
+/// The session's events, split from its handle ([`SessionHandle::into_parts`]).
+#[derive(Debug)]
+pub struct SessionEvents(mpsc::UnboundedReceiver<SessionEvent>);
+
+/// The session's diagnostics, split from its handle ([`SessionHandle::into_parts`]).
+#[derive(Debug)]
+pub struct SessionDiagnostics(mpsc::UnboundedReceiver<RuntimeDiagnostic>);
+
+impl SessionHandle {
+    /// Splits the handle into its command side and its two streams. Nothing
+    /// is lost: events and diagnostics already queued stay in the streams.
+    pub fn into_parts(self) -> (SessionControl, SessionEvents, SessionDiagnostics) {
+        (
+            SessionControl {
+                requests: self.requests,
+                snapshot: self.snapshot,
+                stopped: self.stopped,
+            },
+            SessionEvents(self.events),
+            SessionDiagnostics(self.diagnostics),
+        )
+    }
+}
+
+impl SessionControl {
+    /// As [`SessionHandle::command`].
+    pub fn command(&self, c: Command) -> Result<(), SessionClosed> {
+        self.requests
+            .send(Request::Command(c))
+            .map_err(|_| SessionClosed)
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        self.snapshot.borrow().clone()
+    }
+
+    /// A receiver that sees every later snapshot change.
+    pub fn watch_snapshot(&self) -> watch::Receiver<Snapshot> {
+        self.snapshot.clone()
+    }
+
+    /// As [`SessionHandle::export_recovery_blob`].
+    pub async fn export_recovery_blob(&self) -> Result<Option<Vec<u8>>, SessionClosed> {
+        let (tx, rx) = oneshot::channel();
+        self.requests
+            .send(Request::ExportBlob(tx))
+            .map_err(|_| SessionClosed)?;
+        rx.await.map_err(|_| SessionClosed)
+    }
+
+    /// As [`SessionHandle::export_resume_blob`].
+    pub async fn export_resume_blob(&self) -> Result<Option<Vec<u8>>, SessionClosed> {
+        let (tx, rx) = oneshot::channel();
+        self.requests
+            .send(Request::ExportResume(tx))
+            .map_err(|_| SessionClosed)?;
+        rx.await.map_err(|_| SessionClosed)
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        *self.stopped.borrow()
+    }
+
+    /// Waits until the driver stops.
+    pub async fn stopped(&self) {
+        let mut s = self.stopped.clone();
+        let _ = s.wait_for(|s| *s).await;
+    }
+
+    /// Stops the session like a process death (links dropped, no goodbye)
+    /// and waits for the driver to exit. Other clones see it stopped.
+    pub async fn abort(&self) {
+        let _ = self.requests.send(Request::Abort);
+        self.stopped().await;
+    }
+}
+
+impl SessionEvents {
+    /// As [`SessionHandle::next_event`]. Cancel-safe.
+    pub async fn next(&mut self) -> Option<SessionEvent> {
+        self.0.recv().await
+    }
+
+    pub fn try_next(&mut self) -> Option<SessionEvent> {
+        self.0.try_recv().ok()
+    }
+}
+
+impl SessionDiagnostics {
+    /// As [`SessionHandle::next_diagnostic`]. Cancel-safe.
+    pub async fn next(&mut self) -> Option<RuntimeDiagnostic> {
+        self.0.recv().await
+    }
+
+    pub fn try_next(&mut self) -> Option<RuntimeDiagnostic> {
+        self.0.try_recv().ok()
+    }
+}

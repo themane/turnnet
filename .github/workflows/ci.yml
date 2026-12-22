@@ -23,3 +23,42 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
       - run: cargo test --workspace --features turnnet-core/unredacted-debug
+
+  # Decisions PLAT-001, plan Q-4: desktop Rust on Windows and macOS.
+  rust-desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace
+
+  # Plan Q-4: the Kotlin/JVM tests and the Android cross-build (no emulator).
+  kotlin-android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install protoc
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android, x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: android-actions/setup-android@v3
+      - name: Android NDK and platform
+        run: sdkmanager --install "ndk;30.0.16248370" "platforms;android-37.0"
+      - run: cargo install cargo-ndk --locked
+      - name: Kotlin/JVM tests, AAR and instrumented-test APK
+        working-directory: platform
+        run: ./gradlew --console=plain :turnnet-kotlin:test :turnnet-android:assembleDebug :turnnet-android:assembleDebugAndroidTest
