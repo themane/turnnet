@@ -516,7 +516,7 @@ when (val c = SameRoom.choose(context)) {                       // Nearby first,
 }
 ```
 
-Same room needs the transport's runtime permissions (`TurnNetPermissions.requiredForSameRoom`). Declare them in your app's manifest; the library does not, so LAN-only games do not ask for Bluetooth or location (see the sample app's manifest). Nearby needs Google Play services. Wi-Fi Aware needs a phone with Wi-Fi Aware and Android 10 or newer. If Nearby fails to start a session, call `SameRoom.choose(context, nearbyFailed = true)` to fall back to Wi-Fi Aware.
+Same room needs the transport's runtime permissions (`TurnNetPermissions.requiredForSameRoom`). Declare them in your app's manifest; the library does not, so LAN-only games do not ask for Bluetooth or location (copy them from the sample app's manifest). Keep `android:usesPermissionFlags="neverForLocation"` on `BLUETOOTH_SCAN` and `NEARBY_WIFI_DEVICES`: without it, Nearby on Android 13 and newer refuses to search, only the system log says why, and the game finds nobody. Declare `ACCESS_COARSE_LOCATION` up to API 32, next to `ACCESS_FINE_LOCATION`: Android 12 ignores a request for the fine location alone. Nearby needs Google Play services. Wi-Fi Aware needs a phone with Wi-Fi Aware and Android 10 or newer. If Nearby fails to start a session, call `SameRoom.choose(context, nearbyFailed = true)` to fall back to Wi-Fi Aware.
 
 **Example:** the sample app (`platform/android/sample`) has a diagnostics screen and plays the counter game in every profile; `dev.turnnet.testing.CounterPeer` is its game loop.
 

@@ -47,6 +47,8 @@ class MainActivity : Activity() {
         row(players, relays)
         row(button("Host") { start("host") }, button("Join") { start("join") }, button("Restore") { start("restore") })
         row(invite, button("Copy invite") { copyInvite() }, button("Stop") { SampleController.stop() })
+        // By hand on every phone at about the same time; no computer needed.
+        row(button("Nearby spike (2 min)") { startSpike() }, button("Copy log") { copyLog() })
         status = TextView(this).apply { typeface = Typeface.MONOSPACE; textSize = 11f }
         log = TextView(this).apply { typeface = Typeface.MONOSPACE; textSize = 10f }
         root.addView(status)
@@ -106,10 +108,26 @@ class MainActivity : Activity() {
         getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("TurnNet invite", hex))
     }
 
-    private fun askPermissions() {
+    private fun copyLog() = getSystemService(ClipboardManager::class.java)
+        .setPrimaryClip(ClipData.newPlainText("TurnNet log", SampleController.recent().joinToString("\n")))
+
+    /** Asks for whatever is missing; returns false if nothing was. */
+    private fun askPermissions(requestCode: Int = 1): Boolean {
         val missing = (PlayProfile.entries.flatMap { TurnNetPermissions.missing(this, it) } +
             SameRoomKind.entries.flatMap { TurnNetPermissions.missingForSameRoom(this, it) }).distinct()
-        if (missing.isNotEmpty()) requestPermissions(missing.toTypedArray(), 1)
+        if (missing.isNotEmpty()) requestPermissions(missing.toTypedArray(), requestCode)
+        return missing.isNotEmpty()
+    }
+
+    /** The spike starts once the permission questions are answered, not before. */
+    private fun startSpike() {
+        if (!askPermissions(SPIKE_PERMISSIONS)) NearbySpike.start(this, 120)
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        // Refused permissions are reported by the spike itself (SPIKE_BLOCKED).
+        if (requestCode == SPIKE_PERMISSIONS) NearbySpike.start(this, 120)
     }
 
     private val refresh = object : Runnable {
@@ -128,5 +146,9 @@ class MainActivity : Activity() {
     override fun onPause() {
         ui.removeCallbacks(refresh)
         super.onPause()
+    }
+
+    private companion object {
+        const val SPIKE_PERMISSIONS = 2
     }
 }

@@ -80,6 +80,9 @@ val copyJniLibs = tasks.register<Sync>("copyJniLibs") {
 
 tasks.named("preBuild") { dependsOn(copyJniLibs) }
 
+// RulesTest checks the sample app's manifest: run again when it changes.
+tasks.withType<Test>().configureEach { inputs.file("sample/src/main/AndroidManifest.xml") }
+
 // `./gradlew publishToMavenLocal` (platform/README.md): dev.turnnet:turnnet-android.
 afterEvaluate {
     publishing {
