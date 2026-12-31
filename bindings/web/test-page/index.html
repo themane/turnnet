@@ -3,8 +3,9 @@
 <title>TurnNet test page</title>
 <pre id="out"></pre>
 <script type="module">
-// Joins the invite after `#` and plays turnnet-peer's counter game.
-// ?id= &relay= (repeatable, or n0) &moves= &leaveAt=
+// Joins the invite after `#` and plays turnnet-peer's counter game, or its
+// hidden-card game with &cards=1.
+// ?id= &relay= (repeatable, or n0) &moves= &leaveAt= &maxState=
 import { play } from './bot.js';
 
 const q = new URLSearchParams(location.search);
@@ -22,7 +23,9 @@ document.addEventListener('visibilitychange', () => {
 });
 
 play({
-  relays: q.getAll('relay'),
+  relays: q.get('relay') === 'n0' ? 'IrohPublic' : q.getAll('relay'),
+  cards: q.has('cards'),
+  maxStateBytes: q.has('maxState') ? Number(q.get('maxState')) : undefined,
   moves: Number(q.get('moves')),
   leaveAt: q.has('leaveAt') ? Number(q.get('leaveAt')) : Infinity,
   invite: location.hash.slice(1),

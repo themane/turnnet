@@ -1,3 +1,5 @@
-/pkg/
+/js/dist/
+/js/src/wasm/
 /node_modules/
+/pkg/
 /test-results/

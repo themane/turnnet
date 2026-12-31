@@ -5,7 +5,7 @@ use turnnet_core::ids::{CommitIndex, PeerId, StateVersion};
 use turnnet_core::session::SessionEvent;
 use turnnet_core::state::{RepresentationKind, StateRepresentation};
 use turnnet_core::visibility::{
-    CommitContext, ReconstructError, StateReplicationPolicy, TrustedFullReplication,
+    CommitContext, JoinOnlyPolicy, ReconstructError, StateReplicationPolicy, TrustedFullReplication,
 };
 
 /// Reason codes the fixture rules reject with.
@@ -258,6 +258,9 @@ pub struct PublicPrivatePolicy {
     /// A broken policy: claims every member is eligible while still giving
     /// recovery material only to the backups.
     pub overclaim: bool,
+    /// Count only members who can host (`CommitContext::host_capable_peers`),
+    /// so a browser player does not use up a backup's place.
+    pub among_capable: bool,
 }
 
 impl PublicPrivatePolicy {
@@ -266,6 +269,17 @@ impl PublicPrivatePolicy {
             backups,
             skip: 0,
             overclaim: false,
+            among_capable: false,
+        }
+    }
+
+    /// The first `backups` members who can host.
+    pub const fn capable_backups(backups: usize) -> Self {
+        Self {
+            backups,
+            skip: 0,
+            overclaim: false,
+            among_capable: true,
         }
     }
 
@@ -275,12 +289,17 @@ impl PublicPrivatePolicy {
             backups,
             skip,
             overclaim: false,
+            among_capable: false,
         }
     }
 
     fn is_backup(&self, peer: PeerId, ctx: &CommitContext) -> bool {
-        ctx.active_peers
-            .iter()
+        let from = if self.among_capable {
+            &ctx.host_capable_peers
+        } else {
+            &ctx.active_peers
+        };
+        from.iter()
             .position(|p| *p == peer)
             .is_some_and(|i| i >= self.skip && i < self.skip + self.backups)
     }
@@ -341,6 +360,8 @@ pub enum SimPolicy {
     #[default]
     TrustedFull,
     PublicPrivate(PublicPrivatePolicy),
+    /// A browser player's: the policy's id and kind only.
+    JoinOnly(JoinOnlyPolicy),
 }
 
 impl SimPolicy {
@@ -348,6 +369,7 @@ impl SimPolicy {
         match self {
             Self::TrustedFull => Box::new(TrustedFullReplication),
             Self::PublicPrivate(p) => Box::new(p),
+            Self::JoinOnly(p) => Box::new(p),
         }
     }
 }

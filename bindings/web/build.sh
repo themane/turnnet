@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds the browser package into bindings/web/pkg.
+# Builds the browser SDK into bindings/web/js/dist. Needs `npm ci` first.
 set -eu
 cd "$(dirname "$0")/../.."
 want=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/version = "\(.*\)"/\1/p')
@@ -10,6 +10,15 @@ if [ "$want" != "$have" ]; then
   exit 1
 fi
 CARGO_TARGET_DIR=target/web cargo build --profile web -p turnnet-web --target wasm32-unknown-unknown
-wasm-bindgen --target web --remove-name-section --remove-producers-section --out-dir bindings/web/pkg target/web/wasm32-unknown-unknown/web/turnnet_web.wasm
-f=bindings/web/pkg/turnnet_web_bg.wasm
+js=bindings/web/js
+wasm-bindgen --target web --remove-name-section --remove-producers-section --out-dir $js/src/wasm target/web/wasm32-unknown-unknown/web/turnnet_web.wasm
+tsc=bindings/web/node_modules/.bin/tsc
+$tsc -p $js
+# What the types say against one sample of everything Rust sends.
+$tsc -p $js/check
+mkdir -p $js/dist/wasm
+cp $js/src/wasm/turnnet_web.js $js/src/wasm/turnnet_web_bg.wasm $js/dist/wasm/
+# A game's code against the finished package.
+$tsc -p $js/check/consumer
+f=$js/dist/wasm/turnnet_web_bg.wasm
 echo "wasm: $(wc -c <$f) bytes, gzip $(gzip -9c $f | wc -c) bytes"

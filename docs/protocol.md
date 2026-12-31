@@ -109,6 +109,8 @@ In a `RequireCapability` session, `JoinRequest.join_capability` must hold the 32
 
 The host validates in the order of Implementation Spec §25.2: bound sender (link layer), active member (`NOT_A_MEMBER`), payload ≤ `max_action_payload` (`PAYLOAD_TOO_LARGE`), `action_id` not yet committed (2c, the game is not called), then context. Context is stale when `expected_state_version` differs from the head's, or when the commit that produced the head's state version has a term above `expected_term` (M6 D10). So neither a membership commit nor a host change with an unchanged state invalidates a move; a different branch does. `expected_commit_index` is informational. Stale context gets `STALE_CONTEXT` under `StaleActionPolicy::Reject` (default) and is ignored under `Advisory`. A non-host answers `NOT_AUTHORITY`.
 
+A member refuses its own action locally with `PAYLOAD_TOO_LARGE` when the payload is longer than `max_control_message_bytes` − 512: with its envelope it might not fit a control message (M35; until then such an action was never sent and never answered).
+
 A submitter resends an unresolved action every `action_response_timeout` with the same `action_id` and a new `message_id`.
 
 ### 3.4 Acknowledgement and sync (M4)
@@ -145,6 +147,8 @@ An invite is a `TurnNetInvite` protobuf message, encoded on its own (it is not a
 | `join_capability` | 32 random bytes; bearer material |
 | `host_display_metadata` | The host's display metadata |
 | `play_profile` | `1` Local LAN, `2` Internet, `3` same room (Phase 6, additive); informational |
+
+**As text** (M35), for links: the encoded invite in base64url (RFC 4648 §5) without padding. In a web link it goes after the `#`, which browsers do not send to the web server. The web SDK has `inviteToText` and `inviteFromText`; on Android use `Base64.getUrlEncoder().withoutPadding()` and `Base64.getUrlDecoder()`.
 
 The host stores only `join_capability_verifier` (§4.2), an optional expiry measured on the host's clock, an optional use limit, a use count and a revoked flag. Invites are host-local (C-16) and do not survive a host change.
 

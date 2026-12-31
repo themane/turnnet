@@ -251,7 +251,8 @@ Hidden information (M5):
 
 - Every device must run the same policy. The joiner's `Capabilities.policy_id` is checked by the host; a mismatch gives `JoinRejected{PolicyMismatch}`.
 - `on_state_committed` receives this device's own representation: `public_state` for everyone, `private_state` and `recovery_material` as the policy gave them. Render from public plus private.
-- `migration_capability_for` decides the committed `migration_eligible_peers`. The host refuses a commit in which an eligible member cannot rebuild the state from its representation (`HostCommitFailed`). `visibility::build_checked` runs the same check, so a policy can be unit-tested against it.
+- `CommitContext::host_capable_peers` lists the members who can host, in join order; pick backups from it (PRIV-010).
+- `migration_capability_for` decides the committed `migration_eligible_peers`, among the members who can host (PRIV-009). The host refuses a commit in which an eligible member cannot rebuild the state from its representation (`HostCommitFailed`). `visibility::build_checked` runs the same check, so a policy can be unit-tested against it.
 - `CreateError::Policy` reports an inconsistent policy for the initial state.
 - `turnnet-sim` ships `PublicPrivatePolicy` and `Rules::HiddenCards` as a worked example.
 

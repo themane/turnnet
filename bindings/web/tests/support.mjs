@@ -78,7 +78,7 @@ class Peer {
 
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.wasm': 'application/wasm' };
 
-/** Serves the test page and the built package, and collects what tabs report. */
+/** Serves the test page and the built SDK (at `/sdk/`), and collects what tabs report. */
 async function startServer() {
   const reports = new Map();
   const srv = http.createServer((q, r) => {
@@ -89,8 +89,8 @@ async function startServer() {
       q.on('end', () => { r.end(); reports.get(u.searchParams.get('id'))?.push({ t: Date.now(), ...JSON.parse(body) }); });
       return;
     }
-    const dir = u.pathname.startsWith('/pkg/') ? web : path.join(web, 'test-page');
-    const file = path.join(dir, path.normalize(u.pathname === '/' ? '/index.html' : u.pathname));
+    const page = path.normalize(u.pathname === '/' ? '/index.html' : u.pathname);
+    const file = page.startsWith('/sdk/') ? path.join(web, 'js/dist', page.slice(5)) : path.join(web, 'test-page', page);
     if (!fs.existsSync(file)) { r.statusCode = 404; r.end(); return; }
     r.setHeader('content-type', TYPES[path.extname(file)] ?? 'text/plain');
     r.end(fs.readFileSync(file));

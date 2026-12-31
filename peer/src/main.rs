@@ -57,6 +57,9 @@
 //!                        a plain Iroh endpoint (not a TurnNet host) on mDNS
 //! common: [--bind ADDR] [--timeout S] [--blob PATH] [--remove-after S] [--move-delay MS]
 //!         [--pad BYTES] [--app NAME] [--name NAME]
+//!         [--cards true]  hidden cards instead of the counter (M35): each move
+//!                         draws `CARD-<peer id, 8 hex>-<move>` into the player's
+//!                         own hand; the first two who can host are the backups
 //!         [--relay URL]...  Internet profile with these relays (repeatable, M17);
 //!                           `--relay n0`: n0's public relays (development only)
 //!         [--invite-wait MS] Internet: how long an invite waits for the relay
@@ -80,12 +83,12 @@ use turnnet_core::session::{
     ActionRejectReason, Command, Diagnostic, DiscoveryFilter, PeerConnectivity, PeerView,
     SessionEvent,
 };
-use turnnet_core::visibility::TrustedFullReplication;
+use turnnet_core::visibility::{StateReplicationPolicy, TrustedFullReplication};
 use turnnet_iroh::{
     InternetConfig, PathKind, Profile, RelayConfig, RuntimeConfig, RuntimeDiagnostic,
     SessionHandle, Snapshot, TurnNetRuntime,
 };
-use turnnet_sim::{Counter, RecordingGame, Rules};
+use turnnet_sim::{Counter, PublicPrivatePolicy, RecordingGame, Rules};
 
 const APP: &[u8] = b"turnnet.peer.counter";
 
@@ -116,6 +119,8 @@ struct Args {
     /// Pad every state to this many bytes (large-state tests, plan P-4).
     /// Above 1 MiB the session limits are raised to the 16 MiB hard cap.
     pad: u32,
+    /// Play hidden cards; every player of the game needs it (M35).
+    cards: bool,
     app: Vec<u8>,
     name: Vec<u8>,
     pick: Option<Vec<u8>>,
@@ -193,6 +198,7 @@ fn parse() -> Result<Args, String> {
         remove_after: Duration::from_secs(10),
         move_delay: Duration::ZERO,
         pad: 0,
+        cards: false,
         app: APP.to_vec(),
         name: b"host".to_vec(),
         pick: None,
@@ -223,6 +229,7 @@ fn parse() -> Result<Args, String> {
             "--timeout" => a.timeout = secs(&v)?,
             "--remove-after" => a.remove_after = secs(&v)?,
             "--pad" => a.pad = v.parse().map_err(|_| "bad --pad")?,
+            "--cards" => a.cards = v.parse().map_err(|_| "bad --cards")?,
             "--app" if v == "any" => a.any_app = true,
             "--app" => a.app = v.into_bytes(),
             "--name" => a.name = v.into_bytes(),
@@ -297,6 +304,13 @@ fn counter(s: &Snapshot) -> u64 {
     s.head_state
         .as_ref()
         .map_or(0, |r| Counter::decode(&r.public_state).value)
+}
+
+/// The card this player draws now. The public state starts with the number of
+/// moves, so `counter` works for both games.
+fn card(s: &Snapshot) -> Vec<u8> {
+    let me = s.my_peer_id.map(|p| hex(p.as_bytes())).unwrap_or_default();
+    format!("CARD-{}-{}", me.get(..8).unwrap_or_default(), counter(s)).into_bytes()
 }
 
 fn active(s: &Snapshot) -> Vec<&PeerView> {
@@ -377,13 +391,19 @@ async fn run(a: &Args) -> Result<String, String> {
     })
     .await
     .map_err(|e| e.to_string())?;
-    let rules = if a.pad > 0 {
+    let rules = if a.cards {
+        Rules::HiddenCards
+    } else if a.pad > 0 {
         Rules::PaddedCounter(a.pad)
     } else {
         Rules::Counter
     };
     let game = Box::new(RecordingGame::with_rules(rules));
-    let policy = Box::new(TrustedFullReplication);
+    let policy: Box<dyn StateReplicationPolicy + Send> = if a.cards {
+        Box::new(PublicPrivatePolicy::capable_backups(2))
+    } else {
+        Box::new(TrustedFullReplication)
+    };
     let client = ClientOptions {
         app_id: a.app.clone(),
         play_profile: a.play_profile(),
@@ -629,7 +649,7 @@ async fn play(h: &mut SessionHandle, a: &Args) -> Result<String, String> {
                 active(&s).len()
             ));
             h.command(Command::SubmitAction {
-                payload: vec![1],
+                payload: if a.cards { card(&s) } else { vec![1] },
                 action_id: None,
             })
             .map_err(|e| e.to_string())?;

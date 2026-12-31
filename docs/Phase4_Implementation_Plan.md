@@ -521,7 +521,7 @@ Spec §69 items Phase 4 covers: "Internet invite is one-way and has TurnNet admi
 - a home relay that changes because another relay became faster: only relays that became unreachable were tested.
 
 **Still open:**
-- Q-5, the wire and hash freeze, before the first release to other people;
+- Q-5, the wire and hash freeze, before the first release to other people (planned in `Wire_Freeze_Plan.md`, 2026-12-23, waiting for the owner's answers);
 - the M15 seed-1006 stall: seen once, not seen in any later soak;
 - whether the mesh's idle data use is acceptable: NET-014 cut it to about 6–7 MB per player per hour at 8 players (from 10–15 MB).
 

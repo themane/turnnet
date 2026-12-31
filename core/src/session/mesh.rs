@@ -263,6 +263,9 @@ impl SessionCore {
         // HM-020: what it said when the link opened; heartbeats update it.
         if let Some(capable) = announced {
             p.host_capable = capable;
+            if capable {
+                self.can_host.insert(peer);
+            }
         }
         p.link = Some(link);
         p.last_seen = now;

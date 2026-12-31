@@ -505,7 +505,7 @@ These are different.
 - selected play profile;
 - resource limits.
 
-`migration_eligible` means the peer can reconstruct and continue from the latest authoritative state under the selected visibility/recovery policy.
+`migration_eligible` means the peer can reconstruct and continue from the latest authoritative state under the selected visibility/recovery policy. A member that can never host (a browser player) is never eligible and gets no recovery material (PRIV-009). `CommitContext.host_capable_peers` tells a policy who can host (PRIV-010).
 
 Election requires both.
 
@@ -662,7 +662,7 @@ export_recovery_blob() -> bytes
 restore_session(recovery_blob) -> SessionHandle / RecoveryResult
 ```
 
-Recovery blob is opaque/versioned and may contain secrets. Applications decide persistence and use secure storage.
+Recovery blob is opaque/versioned and may contain secrets. Applications decide persistence and use secure storage. A browser has none: the web SDK uses the tab's session storage (REC-014).
 
 As built in Phase 1:
 
@@ -1243,7 +1243,8 @@ References:
 
 Open items:
 
-- browser players (join-only, `INTERNET` only): approved in PLAT-002, planned in `Web_Implementation_Plan.md` (M33–M39); M33 (trial) is done; M34 (runtime in a browser, `bindings/web`) is built and tested on the dev machine, its CI job has not run yet; M35 (TypeScript SDK) is next;
+- the wire and hash freeze (Phase 4 Q-5): planned in `Wire_Freeze_Plan.md` (M29–M32), waiting for the owner's answers;
+- browser players (join-only, `INTERNET` only): approved in PLAT-002, planned in `Web_Implementation_Plan.md` (M33–M39); M33 (trial) and M34 (runtime in a browser, `bindings/web`) are done and merged, CI included; M35 (TypeScript SDK, `bindings/web/js`) is built and tested on the branch `web-sdk`; M36 (reload and recovery) is next;
 - every phone row of the plan (the M23 matrix, the M25 Nearby spike, same room on phones, Android 17's permission on a phone);
 - HM-021 (accepted limitation): a member that misses `SESSION_END` while re-linking ends as `NoSurvivors`, with the final state;
 - iOS, after the web plan (ROAD-005, ROAD-006);

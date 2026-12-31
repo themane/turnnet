@@ -21,6 +21,12 @@ pub struct CommitContext {
     pub membership_epoch: MembershipEpoch,
     /// Active members, ascending `join_order`.
     pub active_peers: Vec<PeerId>,
+    /// The active members who can host, ascending `join_order`: never a
+    /// browser player (Decisions PRIV-009, PRIV-010). Pick backups from this
+    /// list. Reliable while the host builds a commit; when a device rebuilds
+    /// a state it is only what that device has heard, so decide there by what
+    /// the representation holds.
+    pub host_capable_peers: Vec<PeerId>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Error)]
@@ -83,6 +89,22 @@ pub enum PolicyError {
     EligibleCannotReconstruct(PeerId),
 }
 
+/// The representation `peer` receives, without recovery material when it can
+/// never host (PRIV-009): the policy may not know that, and the material would
+/// show that player everything.
+pub(crate) fn representation_for(
+    policy: &dyn StateReplicationPolicy,
+    peer: PeerId,
+    auth: &[u8],
+    ctx: &CommitContext,
+) -> StateRepresentation {
+    let rep = policy.build_representation(peer, auth, ctx);
+    if rep.recovery_material.is_none() || ctx.host_capable_peers.contains(&peer) {
+        return rep;
+    }
+    StateRepresentation::new(rep.kind, rep.public_state, rep.private_state, None)
+}
+
 /// Builds the representation of every active peer in `ctx` for `auth`, in
 /// `ctx.active_peers` order, and checks the policy against itself: each
 /// representation has the policy's kind, and every peer in `eligible` can
@@ -100,7 +122,7 @@ pub fn build_checked(
     ctx.active_peers
         .iter()
         .map(|&peer| {
-            let rep = policy.build_representation(peer, auth, ctx);
+            let rep = representation_for(policy, peer, auth, ctx);
             if rep.kind != policy.representation_kind() {
                 return Err(PolicyError::WrongKind);
             }
@@ -164,6 +186,62 @@ impl StateReplicationPolicy for TrustedFullReplication {
     }
 }
 
+/// The policy of a device that never hosts, such as a browser player (web plan
+/// P-2): it only names the game's policy, so that the host admits it, and
+/// builds nothing. The host never makes such a device a backup (PRIV-009).
+/// Use it only with `SessionConfig::host_capable = false`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct JoinOnlyPolicy {
+    /// The game's `policy_id`, as on every other device.
+    pub policy_id: u32,
+    /// The game's `representation_kind`.
+    pub kind: RepresentationKind,
+}
+
+impl StateReplicationPolicy for JoinOnlyPolicy {
+    fn policy_id(&self) -> u32 {
+        self.policy_id
+    }
+
+    fn representation_kind(&self) -> RepresentationKind {
+        self.kind
+    }
+
+    fn build_public_state(&self, _: &[u8], _: &CommitContext) -> Vec<u8> {
+        Vec::new()
+    }
+
+    fn build_private_state_for(&self, _: PeerId, _: &[u8], _: &CommitContext) -> Option<Vec<u8>> {
+        None
+    }
+
+    fn build_recovery_material_for(
+        &self,
+        _: PeerId,
+        _: &[u8],
+        _: &CommitContext,
+    ) -> Option<Vec<u8>> {
+        None
+    }
+
+    fn migration_capability_for(&self, _: PeerId, _: &CommitContext) -> bool {
+        false
+    }
+
+    /// A full state is checked against the commit; a player's own view cannot be.
+    fn reconstruct_authoritative_state(
+        &self,
+        rep: &StateRepresentation,
+        _: &CommitContext,
+    ) -> Result<Vec<u8>, ReconstructError> {
+        match (self.kind, rep.kind) {
+            (RepresentationKind::Full, RepresentationKind::Full) => Ok(rep.public_state.clone()),
+            (a, b) if a == b => Err(ReconstructError::Insufficient),
+            _ => Err(ReconstructError::WrongKind),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -176,6 +254,7 @@ mod tests {
             state_version: StateVersion::INITIAL,
             membership_epoch: MembershipEpoch::INITIAL,
             active_peers: vec![PeerId::from_bytes([2; 16])],
+            host_capable_peers: vec![PeerId::from_bytes([2; 16])],
         }
     }
 

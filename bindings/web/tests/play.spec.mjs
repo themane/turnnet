@@ -5,7 +5,7 @@ import { expect, test } from './support.mjs';
 async function sameGame(tab, host, moves) {
   const d = await tab.done();
   expect(d.error).toBeUndefined();
-  expect(d.ended).toContain('Ended');
+  expect(d.ended).toBe('Ended');
   expect(d.host, 'a page never hosts').toBe(false);
   const [, counter, hash] = await host.line(/^DONE counter=(\d+) .*hash=([0-9a-f]+)/);
   expect(Number(counter)).toBe(moves);
@@ -38,12 +38,22 @@ test('two tabs and two desktop players', async ({ game, context }) => {
   expect(a.moves + b.moves).toBe(10);
 });
 
-test('a 1 MiB state arrives intact', async ({ game, page }) => {
-  const { host, invite } = await game.host({ pad: 1 << 20, moves: 8 });
-  const tab = game.tab(invite, { moves: 8 });
-  await page.goto(tab.url);
-  expect((await sameGame(tab, host, 8)).bytes).toBe(1 << 20);
+test('seven tabs and one desktop host', async ({ game, context }) => {
+  const { host, invite } = await game.host({ players: 8, moves: 24 });
+  const tabs = Array.from({ length: 7 }, () => game.tab(invite, { moves: 24 }));
+  for (const t of tabs) await (await context.browser().newPage()).goto(t.url);
+  const all = await Promise.all(tabs.map((t) => sameGame(t, host, 24)));
+  expect(all.map((d) => d.moves)).toEqual(Array(7).fill(3));
 });
+
+for (const [name, pad, opts] of [['1 MiB', 1 << 20, {}], ['16 MiB', 16 << 20, { maxState: 16 << 20 }]]) {
+  test(`a ${name} state arrives intact`, async ({ game, page }) => {
+    const { host, invite } = await game.host({ pad, moves: 8 });
+    const tab = game.tab(invite, { moves: 8, ...opts });
+    await page.goto(tab.url);
+    expect((await sameGame(tab, host, 8)).bytes).toBe(pad);
+  });
+}
 
 test('a tab leaves; the others play on', async ({ game, page }) => {
   const { host, invite } = await game.host({ players: 3 });
@@ -52,7 +62,7 @@ test('a tab leaves; the others play on', async ({ game, page }) => {
   await page.goto(tab.url);
   const d = await tab.done();
   expect(d.error).toBeUndefined();
-  expect(d.ended).toContain('Left');
+  expect(d.ended).toBe('Left');
   await host.line(/^EV PeerLeft .*reason: Voluntary/);
   const [, counter] = await host.line(/^DONE counter=(\d+)/);
   expect(Number(counter)).toBe(20);

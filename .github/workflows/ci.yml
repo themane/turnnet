@@ -109,7 +109,10 @@ jobs:
           cargo clippy -p turnnet-iroh -p turnnet-web --lib
           --target wasm32-unknown-unknown -- -D warnings
       - run: cargo build --release -p turnnet-peer
+      # build.sh compiles the TypeScript SDK and checks its types.
+      - run: npm ci
+        working-directory: bindings/web
       - run: bindings/web/build.sh
       - name: Chrome tests
         working-directory: bindings/web
-        run: npm ci && npx playwright test
+        run: npx playwright test

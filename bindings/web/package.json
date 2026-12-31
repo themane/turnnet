@@ -1,13 +1,14 @@
 {
-  "name": "turnnet-web-tests",
+  "name": "turnnet-web-dev",
   "private": true,
-  "description": "Chrome tests of the TurnNet browser build. The published SDK package comes in M38.",
+  "description": "Build tools and Chrome tests of the TurnNet web SDK in js/.",
   "type": "module",
   "scripts": {
     "build": "./build.sh",
     "test": "playwright test"
   },
   "devDependencies": {
-    "@playwright/test": "1.66.1"
+    "@playwright/test": "1.66.1",
+    "typescript": "7.1.2"
   }
 }

@@ -19,7 +19,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::convert;
-use super::core::{Cx, SessionCore, context_for};
+use super::core::{Cx, SessionCore};
 use super::events::{
     CommitHead, ConflictKind, Diagnostic, LeaveReason, MigrationFailure, PeerConnectivity,
     SessionEvent,
@@ -476,7 +476,7 @@ impl SessionCore {
             return;
         };
         let head = s.chain.head();
-        let ctx = context_for(head, &s.roster);
+        let ctx = self.context_for(head, &s.roster);
         if self
             .env
             .policy
@@ -695,7 +695,7 @@ impl SessionCore {
         let Some(s) = self.session.as_ref() else {
             return false;
         };
-        let ctx = context_for(s.chain.head(), &s.roster);
+        let ctx = self.context_for(s.chain.head(), &s.roster);
         let Ok(auth) = self
             .env
             .policy

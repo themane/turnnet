@@ -140,6 +140,7 @@ impl SessionCore {
             self.dedupe.remove(&DedupeKey::Link(link));
         }
         self.dedupe.remove(&DedupeKey::Peer(peer));
+        self.can_host.remove(&peer);
         self.routes.remove(&peer);
         self.route_gen.remove(&peer);
         self.pending_accept.remove(&peer);

@@ -193,6 +193,35 @@ fn oversized_payload_is_rejected_locally() {
     assert_eq!(w.node(nodes[0]).game.validate_calls, 0);
 }
 
+/// A member's action travels in one 64 KiB control message with its envelope.
+/// One that fits reaches the rules; one that does not is refused at once,
+/// where it used to wait for ever (M35). The host sends itself nothing.
+#[test]
+fn a_member_action_that_cannot_be_sent_is_refused_not_lost() {
+    let fits = SessionConfig::default().max_control_message_bytes - 512;
+    for players in [2, 4, 8] {
+        let (mut w, nodes) = session_of(190 + u64::from(players), players);
+        let member = *nodes.last().unwrap();
+        // The counter's rules refuse it, so it did reach the host.
+        assert_eq!(
+            play(&mut w, member, &vec![1; fits]),
+            Err(ActionRejectReason::GameRules {
+                code: reason::BAD_MOVE
+            })
+        );
+        for len in [fits + 1, 64 * 1024] {
+            let id = submit(&mut w, member, &vec![1; len]);
+            assert_eq!(
+                result(&w, member, id),
+                Some(Err(ActionRejectReason::PayloadTooLarge)),
+                "{len} bytes"
+            );
+        }
+        // Nothing is left pending, and play goes on.
+        assert!(play(&mut w, member, &[1]).is_ok());
+    }
+}
+
 #[test]
 fn submit_needs_a_session_and_a_free_action_id() {
     let mut w = SimWorld::new(20);

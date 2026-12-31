@@ -1038,6 +1038,8 @@ A peer is migration-eligible only when it can reconstruct/continue authoritative
 
 The committed metadata must allow peers to agree on which members are migration-eligible without revealing unauthorized private state.
 
+A member that can never host (a browser player) is never migration-eligible, whatever the policy says, and receives no recovery material (PRIV-009). The commit context tells the policy which members can host, so that it can pick enough backups among them (PRIV-010).
+
 One implementation option:
 
 ```text
@@ -1359,7 +1361,7 @@ It does not have to persist the Iroh endpoint private key.
 
 After restart, the runtime may create a new Iroh endpoint and authenticate a route rebinding to the existing TurnNet peer identity.
 
-Applications choose persistence and use platform-appropriate secure storage for secrets.
+Applications choose persistence and use platform-appropriate secure storage for secrets. A browser has none: the web SDK uses the tab's session storage (REC-014).
 
 Phase 1 as built: the blob is the protobuf `RecoveryBlobV1` (`version = 1`), obtained on demand (REC-007). `restore` validates version, policy, chain, roster, membership, secret and head state before using anything. A former host restored while other members are active does not resume authority from the blob, which may be older than its last commit: the members elect a host for a new term with it as a voter (REC-008). A former host that was alone resumes hosting.
 
