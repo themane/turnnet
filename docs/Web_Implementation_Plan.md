@@ -293,6 +293,7 @@ Extra checks:
 4. **An expired or revoked invite only keeps people out of invite-only sessions** (`RequireCapability`). An open session, the default, admits them anyway. This is existing behaviour on every platform; it matters more once invites are links. The guide will say so (M38).
 5. **A lone browser player left behind waits 83 s for the ending**, more than M36's target of 60 s (see M36).
 6. **An existing same-room test fails by chance.** `plays_through_delay_chunking_and_duplicates` repeats each message with a 25% chance and demands at least one repeat per game, but its smallest game sends only about 16 messages. It failed in 25 of 1,450 runs on the code before this branch, and in 73 of 1,450 on this branch. Both send the same number of messages (16.1 and 16.2 per game) and repeats (3.1 and 3.1), measured over 600 games each, so the traffic is unchanged; why the chance differs was not pinned down. **Fixed with the owner's approval:** the test now counts repeats over all five of its games together. It passed 400 of 400 repeated runs.
+7. **The first CI run failed on the hidden-tab test, through a fault in the test page.** Chrome wakes a slowed page once a minute at fixed times, and the page counted only waits that had ended, so at some starting points it measured too little (18 s in CI, 11 s when repeated here). It now counts the wait still running: 39 s or more at six starting points spread over a minute. TurnNet was not at fault; the tab stayed connected each time.
 
 **Deviations**
 

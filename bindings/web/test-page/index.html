@@ -15,7 +15,11 @@ const report = (m) => {
 // How late a one-second timer runs: what the browser does to a hidden page.
 let last = performance.now(), late = 0;
 setInterval(() => { const now = performance.now(); late = Math.max(late, now - last); last = now; }, 1000);
-document.addEventListener('visibilitychange', () => report({ what: 'visibility', slowestTimerMs: Math.round(late) }));
+document.addEventListener('visibilitychange', () => {
+  // A slowed page wakes once a minute, so the wait still running counts too.
+  const slowest = Math.max(late, performance.now() - last);
+  report({ what: 'visibility', slowestTimerMs: Math.round(slowest) });
+});
 
 play({
   relays: q.getAll('relay'),
