@@ -2,7 +2,7 @@
 
 Browser players **join** Internet games; they never host (Decisions PLAT-002). Plan and results: [Web_Implementation_Plan.md](../../docs/Web_Implementation_Plan.md).
 
-**Status (M35):** the TypeScript SDK works and is tested in Chrome. Saving a seat across a page reload comes in M36, other browsers and phones in M37, the npm package in M38.
+**Status (M36):** the TypeScript SDK works and is tested in Chrome, page reload, host loss and network loss included. Firefox and Android phones come in M37 (Chrome and Firefox are the target browsers, PLAT-003), the npm package in M38.
 
 | Path | What |
 |---|---|
@@ -19,10 +19,10 @@ Browser players **join** Internet games; they never host (Decisions PLAT-002). P
 import { TurnNet, TurnNetError, inviteFromText } from "turnnet-web";
 
 const turnnet = await TurnNet.start({ relays: ["https://relay.example"] });
-const session = await turnnet.joinInvite({
-  appId: new TextEncoder().encode("example.game.1"),
-  invite: inviteFromText(location.hash.slice(1)),
-});
+const game = { appId: new TextEncoder().encode("example.game.1") };
+// After a reload the player goes on in the same seat.
+const session = (await turnnet.restore(game))
+  ?? (await turnnet.joinInvite({ ...game, invite: inviteFromText(location.hash.slice(1)) }));
 
 session.onSnapshot((s) => render(s.gameState, s.peers));
 session.onEvent((e) => {
@@ -37,9 +37,14 @@ await turnnet.shutdown();
 ```
 
 - **Results come as events.** `submitAction` and `leave` return at once. Each action gets exactly one `ActionCommitted` or `ActionRejected`. A second click on the same state is refused as `StaleContext`; with an `actionId` of your own, sending the same move twice counts once.
+- **Reload:** the player's seat is saved in the tab's session storage and is gone when the tab closes. `restore` gives `null` when there is none. The session starts `Reconnecting`, then `ConnectionRestored` or `SessionEnded` follows. A move that was under way is sent again and counts once, so look at the state before repeating it.
+  - `restore` throws `SeatInUse` when another tab, such as a duplicate, plays with the seat, and `RestoreFailed` when the seat is damaged.
+  - The seat is forgotten when the player leaves, is removed or the game ends. After `ReconnectFailed`, `NoSurvivors` or `NoEligibleHost` it is kept: offer "try again", which calls `restore`. To drop it, call `TurnNet.forgetSeat(appId)`, for example when the player opens a link to a different game: `restore` does not look at the invite.
+  - `session.seatSaved` tells whether a reload is safe; the diagnostic `SeatNotSaved` says why not (`TooLarge`, `NoStorage`, `NoLock`). The storage holds about 5 MB, and the seat grows with every move. `NoLock` means the page is not served over HTTPS.
+  - **Load no scripts you do not trust on the game's page.** They can read the seat: the player's own cards and the secret that proves who they are.
 - **Hidden cards:** pass `policy: { id, kind: "PublicPrivate" }`, the same id as in your apps. The page gets `publicState` and its own `privateState`, never anybody's recovery material. In the apps, pick backups from `hostCapablePeers` (Integration Guide §7).
 - **States over 1 MiB:** set `maxStateBytes` (up to 16 MiB) to the same value as in the apps.
-- **The page:** the SDK reconnects by itself when the page comes back into view or goes online. Show "connecting" while `relayReady` is `false`.
+- **The page:** the SDK reconnects by itself when the page comes back into view or goes online, over a new connection if the old one is stuck. Show "connecting" while `relayReady` is `false`.
 - **Errors:** calls throw `TurnNetError` with a stable `code`. What only an app can do gives `NotInBrowser`.
 - An invite admits whoever holds it. Keep it after the `#` of a link and out of logs.
 
@@ -63,7 +68,15 @@ npm ci --prefix bindings/web && cargo build --release -p turnnet-peer && binding
 cd bindings/web && npx playwright test
 ```
 
-The run takes about 100 seconds. Chrome slows hidden pages after 10 seconds in these tests instead of 5 minutes. To hide the tab for the plan's full 7 minutes:
+The run takes about four minutes. It includes one minute of a game at 8 players in which tabs reload, lose the network and the host dies. For the plan's 30 minutes:
+
+```bash
+cd bindings/web && TN_MIXED_MIN=30 npx playwright test mixed
+```
+
+It prints its seed; `TN_MIXED_SEED` plays the same faults again.
+
+Chrome slows hidden pages after 10 seconds in these tests instead of 5 minutes. To hide the tab for the plan's full 7 minutes:
 
 ```bash
 cd bindings/web && TN_HIDDEN_S=420 npx playwright test hidden

@@ -109,4 +109,5 @@ export type ErrorCode =
   | "ProfileMismatch"
   | "InvalidInvite"
   | "InvalidId"
-  | "SessionClosed";
+  | "SessionClosed"
+  | "SeatInUse";

@@ -1,9 +1,21 @@
 import { type SnapshotJson, typed } from "./raw.js";
+import type { Seat } from "./seat.js";
 import type { Diagnostic, GameState, RepresentationKind, SessionEvent, Snapshot } from "./types.js";
 import type { Session as RawSession } from "./wasm/turnnet_web.js";
 
 /** Diagnostics kept while nobody listens. */
 const KEPT_DIAGNOSTICS = 200;
+
+/** After these, what brings the player back has changed. */
+const SAVE_AFTER: ReadonlySet<SessionEvent["type"]> = new Set([
+  "SessionJoined",
+  "StateCommitted",
+  "ActionSubmitted",
+  "ActionRejected",
+  "HostChanged",
+  "PeerRouteChanged",
+  "ConnectionRestored",
+]);
 
 /**
  * Calls every handler. What a handler throws is reported to the page like
@@ -68,7 +80,10 @@ interface Listener<T> {
  * what became of them arrives as events.
  */
 export class Session {
-  readonly #raw: RawSession;
+  #raw: RawSession;
+  /** Moves made while the connection is being replaced. */
+  #held: (() => void)[] | undefined;
+  readonly #seat: Seat;
   readonly #events = new Listeners<SessionEvent>(Infinity);
   readonly #diagnostics = new Listeners<Diagnostic>(KEPT_DIAGNOSTICS);
   readonly #snapshots = new Listeners<Snapshot>(0);
@@ -79,16 +94,25 @@ export class Session {
   /** Settles once the session has stopped and its last event was handed out. */
   readonly stopped: Promise<void>;
 
-  /** @internal Use `TurnNet.joinInvite`. */
-  constructor(raw: RawSession) {
+  /** @internal Use `TurnNet.joinInvite` or `TurnNet.restore`. */
+  constructor(raw: RawSession, seat: Seat) {
     this.#raw = raw;
+    this.#seat = seat;
     this.#snapshot = this.#read() as Snapshot;
-    this.stopped = this.#follow();
+    this.stopped = this.#follow().finally(() => seat.release());
   }
 
   /** The session now. Already up to date when an event is handed out. */
   get snapshot(): Snapshot {
     return this.#snapshot;
+  }
+
+  /**
+   * Whether a reload of this tab can bring the player back
+   * (`TurnNet.restore`). A diagnostic `SeatNotSaved` says why not.
+   */
+  get seatSaved(): boolean {
+    return this.#seat.saved;
   }
 
   /** Every later snapshot. Returns a function that unsubscribes. */
@@ -115,12 +139,17 @@ export class Session {
    * your own (32 hex characters), sending the same move again counts once.
    */
   submitAction(payload: Uint8Array, actionId?: string): void {
-    this.#do(() => this.#raw.submitAction(payload, actionId));
+    const send = (): void => this.#raw.submitAction(payload, actionId);
+    if (this.#held) this.#held.push(send);
+    else this.#do(send);
   }
 
   /** Leaves the game for good. `SessionEnded` follows. */
   leave(): void {
-    this.#do(() => this.#raw.leave());
+    const send = (): void => this.#raw.leave();
+    if (this.#held) this.#held.push(send);
+    else this.#do(send);
+    this.#seat.forget();
   }
 
   /** @internal The page came into view or went out of it. */
@@ -129,6 +158,37 @@ export class Session {
       this.#raw.setVisible(visible);
     } catch {
       // The session has stopped; nothing to tell.
+    }
+  }
+
+  /**
+   * @internal Goes on over a new connection, as after a reload but with this
+   * same object: the old one cannot be saved in good time. `restore` starts
+   * a session from the seat. Nothing changes if that fails.
+   */
+  async renew(restore: (seat: Uint8Array) => Promise<RawSession>): Promise<boolean> {
+    if (this.#held) return false;
+    this.#held = [];
+    try {
+      const seat = await this.#raw.exportSeat();
+      if (!seat) return false; // Not joined yet, or over.
+      const next = await restore(seat);
+      const old = this.#raw;
+      this.#refresh();
+      if (this.#snapshot.state === "Ended") return false; // It ran out of time just now.
+      this.#raw = next;
+      await old.stop();
+      return true;
+    } finally {
+      const held = this.#held;
+      this.#held = undefined;
+      for (const send of held) {
+        try {
+          send();
+        } catch {
+          // The session has stopped; its last event said so.
+        }
+      }
     }
   }
 
@@ -167,21 +227,51 @@ export class Session {
     this.#snapshots.send(s);
   }
 
+  /** Saves the seat, or forgets it once the player is out for good. */
+  #keep(e: SessionEvent): void {
+    if (e.type === "SessionEnded") {
+      // Out of reach is not out of the game: from the seat the player can
+      // try again.
+      if (e.reason === "Left" || e.reason === "Removed" || e.reason === "Ended") this.#seat.forget();
+      return;
+    }
+    const { info, myPeerId } = this.#snapshot;
+    if (!info || !myPeerId || !SAVE_AFTER.has(e.type)) return;
+    void this.#seat.save(
+      `${info.sessionId}.${myPeerId}`,
+      () => this.#raw.exportSeat(),
+      (problem) => this.#diagnostics.send({ type: "SeatNotSaved", problem }),
+    );
+  }
+
+  /** Hands out what happens until the session has stopped, on every connection it has. */
   async #follow(): Promise<void> {
+    for (let raw; raw !== this.#raw; ) {
+      raw = this.#raw;
+      await this.#followOne(raw);
+    }
+  }
+
+  async #followOne(raw: RawSession): Promise<void> {
+    this.#refresh();
     await Promise.all([
       (async () => {
-        for (let e; (e = await this.#raw.nextEvent()) !== undefined; ) {
+        for (let e; (e = await raw.nextEvent()) !== undefined; ) {
           this.#refresh();
-          this.#events.send(JSON.parse(e) as SessionEvent);
+          const event = JSON.parse(e) as SessionEvent;
+          // Not the end: the game goes on over the new connection.
+          if (event.type === "SessionEnded" && raw !== this.#raw) continue;
+          this.#keep(event);
+          this.#events.send(event);
         }
       })(),
       (async () => {
-        for (let d; (d = await this.#raw.nextDiagnostic()) !== undefined; ) {
+        for (let d; (d = await raw.nextDiagnostic()) !== undefined; ) {
           this.#diagnostics.send(JSON.parse(d) as Diagnostic);
         }
       })(),
       (async () => {
-        while (await this.#raw.snapshotChanged()) this.#refresh();
+        while (await raw.snapshotChanged()) this.#refresh();
       })(),
     ]);
   }

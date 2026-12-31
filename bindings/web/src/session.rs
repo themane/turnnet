@@ -119,6 +119,18 @@ impl Session {
         self.send(Command::SubmitAction { payload, action_id })
     }
 
+    /// What brings this player back after a reload; `undefined` before the
+    /// join and once the session has stopped. Holds the reconnect secret.
+    #[wasm_bindgen(js_name = exportSeat)]
+    pub async fn export_seat(&self) -> Option<Vec<u8>> {
+        self.control.export_recovery_blob().await.ok().flatten()
+    }
+
+    /// Stops the session here, without a word to the others.
+    pub async fn stop(&self) {
+        self.control.abort().await;
+    }
+
     /// Leaves the game for good; the session then ends here.
     pub fn leave(&self) -> Result<(), JsValue> {
         self.send(Command::Leave)

@@ -55,7 +55,7 @@ names! {
 }
 
 /// The `code` of every `TurnNetError` the web SDK throws, as in Kotlin's
-/// `TurnNetException` plus `NotInBrowser`.
+/// `TurnNetException` plus `NotInBrowser` and `SeatInUse`.
 #[cfg(test)]
 pub(crate) const ERROR_CODES: &[&str] = &[
     "BadBindAddress",
@@ -71,4 +71,5 @@ pub(crate) const ERROR_CODES: &[&str] = &[
     "InvalidInvite",
     "InvalidId",
     "SessionClosed",
+    "SeatInUse",
 ];

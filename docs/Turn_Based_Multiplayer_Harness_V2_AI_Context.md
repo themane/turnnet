@@ -662,7 +662,7 @@ export_recovery_blob() -> bytes
 restore_session(recovery_blob) -> SessionHandle / RecoveryResult
 ```
 
-Recovery blob is opaque/versioned and may contain secrets. Applications decide persistence and use secure storage. A browser has none: the web SDK uses the tab's session storage (REC-014).
+Recovery blob is opaque/versioned and may contain secrets. Applications decide persistence and use secure storage. A browser has none: the web SDK uses the tab's session storage (REC-014). After an offline spell it also replaces the whole endpoint and restores from the blob, because Iroh is slow to retry a lost relay.
 
 As built in Phase 1:
 
@@ -1244,7 +1244,7 @@ References:
 Open items:
 
 - the wire and hash freeze (Phase 4 Q-5): planned in `Wire_Freeze_Plan.md` (M29–M32), waiting for the owner's answers;
-- browser players (join-only, `INTERNET` only): approved in PLAT-002, planned in `Web_Implementation_Plan.md` (M33–M39); M33 (trial) and M34 (runtime in a browser, `bindings/web`) are done and merged, CI included; M35 (TypeScript SDK, `bindings/web/js`) is built and tested on the branch `web-sdk`; M36 (reload and recovery) is next;
+- browser players (join-only, `INTERNET` only): approved in PLAT-002, planned in `Web_Implementation_Plan.md` (M33–M39); M33 (trial) and M34 (runtime in a browser, `bindings/web`) are done and merged, CI included; M35 (TypeScript SDK, `bindings/web/js`) and M36 (reload, host loss, network loss) are built and tested on the branch `web-sdk`; M37 (real networks, Android phones, Firefox) is next; Chrome and Firefox are the target browsers, others untested (PLAT-003);
 - every phone row of the plan (the M23 matrix, the M25 Nearby spike, same room on phones, Android 17's permission on a phone);
 - HM-021 (accepted limitation): a member that misses `SESSION_END` while re-linking ends as `NoSurvivors`, with the final state;
 - iOS, after the web plan (ROAD-005, ROAD-006);

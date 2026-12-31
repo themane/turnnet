@@ -568,6 +568,17 @@ impl TurnNetRuntime {
         self.inner.endpoint.network_change().await;
     }
 
+    /// Whether the connection to the home relay stands now. A page has no
+    /// other way out. Iroh waits up to about 30 s between attempts and does
+    /// not hurry when the network returns, so the web SDK has to know (web
+    /// plan M36).
+    #[cfg(target_family = "wasm")]
+    pub fn relay_connected(&self) -> bool {
+        use iroh::Watcher as _;
+        let mut status = self.inner.endpoint.home_relay_status();
+        status.get().iter().any(|s| s.is_connected())
+    }
+
     /// Whether a session currently holds this runtime.
     pub fn has_session(&self) -> bool {
         self.inner.active.load(Ordering::SeqCst)
@@ -613,7 +624,7 @@ impl TurnNetRuntime {
     }
 
     /// Restores a session from a recovery blob after a restart (Decisions REC-*).
-    #[cfg(not(target_family = "wasm"))]
+    /// A browser refuses the blob of a host (web plan P-3).
     pub async fn restore(
         &self,
         blob: &[u8],
@@ -627,6 +638,12 @@ impl TurnNetRuntime {
         // Checked after decoding (the profile is inside the blob); the slot
         // is released on return and the core never ran, so nothing was dialed.
         self.check_profile(core.play_profile())?;
+        #[cfg(target_family = "wasm")]
+        if core.info().map(|i| i.host) == core.my_peer_id() {
+            return Err(SessionError::Restore(
+                turnnet_core::session::RestoreError::CannotResumeHost,
+            ));
+        }
         Ok(spawn(slot, core, outputs, game, clock))
     }
 

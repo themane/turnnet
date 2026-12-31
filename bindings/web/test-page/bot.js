@@ -20,11 +20,30 @@ export const cardsIn = (bytes) => new TextDecoder('latin1').decode(bytes ?? new 
 export async function play(cfg, report) {
   const turnnet = await TurnNet.start({ relays: cfg.relays, maxStateBytes: cfg.maxStateBytes });
   const t0 = performance.now();
+  const game = { appId: APP, policy: cfg.cards ? CARDS : undefined };
   // turnnet-peer prints invites as hex; a real link carries this text.
-  const invite = inviteFromText(cfg.invite && inviteToText(unhex(cfg.invite)));
-  const session = await turnnet.joinInvite({ appId: APP, invite, policy: cfg.cards ? CARDS : undefined });
+  const invite = () => inviteFromText(cfg.invite && inviteToText(unhex(cfg.invite)));
+  // A reloaded page is still in its game.
+  let session = await turnnet.restore(game);
+  let restored = !!session;
+  if (session) report({ what: 'restored', me: session.snapshot.myPeerId, counter: counterOf(session.snapshot), ms: Math.round(performance.now() - t0) });
+  else session = await turnnet.joinInvite({ ...game, invite: invite() });
+  for (;;) {
+    const r = await playOne(session, cfg, report, { relayReady: () => turnnet.relayReady, t0, restored });
+    // Out of reach for too long: the seat is still there, so try again.
+    if (cfg.again && ['ReconnectFailed', 'NoSurvivors', 'NoEligibleHost'].includes(r.ended)) {
+      report({ what: 'again', after: r.ended });
+      session = await turnnet.restore(game);
+      restored = true;
+      if (session) continue;
+    }
+    await turnnet.shutdown();
+    return report(r);
+  }
+}
+
+async function playOne(session, cfg, report, { relayReady, t0, restored }) {
   let info, isHost, paths, ready = false, waiting = false, left = false, ended, error, moves = 0;
-  const drawn = [];
 
   const act = () => {
     const now = session.snapshot;
@@ -32,8 +51,11 @@ export async function play(cfg, report) {
     info = now.info;
     const players = now.peers.filter((p) => p.status === 'Active');
     isHost = players.find((p) => p.isHost)?.isMe;
-    ready ||= players.length === info.maxPlayers && players.every((p) => p.isMe || p.connectivity === 'Connected');
-    if (ready) paths ??= now.paths.map((p) => p.path);
+    // Past the start already, when this page came back from its seat.
+    ready ||= restored && counterOf(now) > 0 && info.commitIndex > info.maxPlayers;
+    const all = players.length === info.maxPlayers && players.every((p) => p.isMe || p.connectivity === 'Connected');
+    ready ||= all;
+    if (all) paths ??= now.paths.map((p) => p.path);
     if (!ready || waiting || left || document.hidden) return;
     const counter = counterOf(now);
     if (counter >= cfg.leaveAt) { left = true; session.leave(); return; }
@@ -51,14 +73,14 @@ export async function play(cfg, report) {
     const stop = (e) => { error = `${e.type} ${e.reason}`; over(); };
     session.onEvent((e) => {
       switch (e.type) {
-        case 'SessionJoined': report({ what: 'joined', ms: Math.round(performance.now() - t0) }); break;
+        case 'SessionJoined': report({ what: 'joined', me: e.peerId, ms: Math.round(performance.now() - t0) }); break;
         case 'JoinRejected': stop(e); break;
         case 'ActionCommitted': waiting = false; report({ what: 'moved', n: ++moves }); break;
         case 'ActionRejected':
           if (!['StaleContext', 'NotAuthority', 'SessionPaused'].includes(e.reason)) stop(e);
           waiting = false;
           break;
-        case 'StateCommitted': break;
+        case 'StateCommitted': report({ what: 'state', counter: counterOf(session.snapshot) }); break;
         case 'SessionEnded': ended = e.reason; // and report it
         default: report({ what: 'event', text: JSON.stringify(e).slice(0, 300) });
       }
@@ -68,16 +90,14 @@ export async function play(cfg, report) {
   const { gameState, myPeerId } = session.snapshot;
   const counter = counterOf(session.snapshot);
   const state = gameState?.publicState;
-  const result = {
+  return {
     what: 'done', error, ended, moves, counter, hash: info?.commitHash, paths, host: isHost, me: myPeerId,
-    ms: Math.round(performance.now() - t0), relayReady: turnnet.relayReady, bytes: state?.length ?? 0,
+    ms: Math.round(performance.now() - t0), relayReady: relayReady(), seatSaved: session.seatSaved, bytes: state?.length ?? 0,
     // A padded state repeats one byte after its first 24.
     intact: cfg.cards || !state || state.subarray(24).every((x) => x === counter % 251),
     hand: cardsIn(gameState?.privateState), stateKeys: Object.keys(gameState ?? {}),
     memory: cfg.cards ? await cardsInMemory() : undefined,
   };
-  await turnnet.shutdown();
-  report(result);
 }
 
 /** Every card anywhere in the page's WebAssembly memory. */

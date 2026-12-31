@@ -4,11 +4,15 @@ import { TurnNet, TurnNetError, inviteFromText, type ActionRejectReason, type Se
 
 export async function join(link: string): Promise<void> {
   const turnnet = await TurnNet.start({ relays: ["https://relay.example"] });
-  const session = await turnnet.joinInvite({
+  const game = {
     appId: new TextEncoder().encode("example.cards.1"),
-    invite: inviteFromText(link),
     policy: { id: 7, kind: "PublicPrivate" },
-  });
+  } as const;
+  // @ts-expect-error There may be no seat.
+  (await turnnet.restore(game)).leave();
+  const session = (await turnnet.restore(game)) ?? (await turnnet.joinInvite({ ...game, invite: inviteFromText(link) }));
+  const saved: boolean = session.seatSaved;
+  console.log(saved);
   const off: () => void = session.onEvent((e) => console.log(describe(e)));
   session.onSnapshot((s) => {
     const mine: Uint8Array | undefined = s.gameState?.privateState;

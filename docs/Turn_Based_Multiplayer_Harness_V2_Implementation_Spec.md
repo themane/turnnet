@@ -99,7 +99,7 @@ TurnNet is not an alternative implementation of Iroh. TurnNet is a turn-based mu
 - The networking harness is a reusable library first; games consume it.
 - Core session/protocol logic is Rust and game-engine independent.
 - Android and iOS are primary V2 targets.
-- Browsers are supported for joining `INTERNET` games only; a browser never hosts (PLAT-002).
+- Browsers are supported for joining `INTERNET` games only; a browser never hosts (PLAT-002). Chrome and Firefox are the target browsers; others are untested (PLAT-003).
 - Support every session size from 2 through 8.
 - Gameplay is turn-based and low-bandwidth.
 - Exactly one current host is authoritative in a healthy term.
@@ -1361,7 +1361,9 @@ It does not have to persist the Iroh endpoint private key.
 
 After restart, the runtime may create a new Iroh endpoint and authenticate a route rebinding to the existing TurnNet peer identity.
 
-Applications choose persistence and use platform-appropriate secure storage for secrets. A browser has none: the web SDK uses the tab's session storage (REC-014).
+Applications choose persistence and use platform-appropriate secure storage for secrets. A browser has none: the web SDK uses the tab's session storage (REC-014). It never restores a host's blob.
+
+A browser has only its relay connection. Iroh waits longer and longer between attempts to reach a lost relay and does not hurry when the network returns. So when a page comes back into view or online and the relay is still not connected after a second, the web SDK starts a new endpoint, restores the session from its blob there and stops the old one. The game keeps the same session object; the other members see an ordinary reconnect with a new route.
 
 Phase 1 as built: the blob is the protobuf `RecoveryBlobV1` (`version = 1`), obtained on demand (REC-007). `restore` validates version, policy, chain, roster, membership, secret and head state before using anything. A former host restored while other members are active does not resume authority from the blob, which may be older than its last commit: the members elect a host for a new term with it as a voter (REC-008). A former host that was alone resumes hosting.
 

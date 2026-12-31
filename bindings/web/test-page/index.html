@@ -6,12 +6,18 @@
 // Joins the invite after `#` and plays turnnet-peer's counter game, or its
 // hidden-card game with &cards=1.
 // ?id= &relay= (repeatable, or n0) &moves= &leaveAt= &maxState=
+// &again=1 comes back from the saved seat when contact was lost too long
 import { play } from './bot.js';
 
 const q = new URLSearchParams(location.search);
+// In order, and again when the page was offline. `t` is when it happened.
+let sending = Promise.resolve();
+const post = (body) => fetch('/report?id=' + q.get('id'), { method: 'POST', body, keepalive: true })
+  .catch(() => new Promise((r) => setTimeout(r, 200)).then(() => post(body)));
 const report = (m) => {
   out.textContent += JSON.stringify(m) + '\n';
-  fetch('/report?id=' + q.get('id'), { method: 'POST', body: JSON.stringify({ ...m, hidden: document.hidden }) });
+  const body = JSON.stringify({ t: Date.now(), ...m, hidden: document.hidden });
+  sending = sending.then(() => post(body));
 };
 // How late a one-second timer runs: what the browser does to a hidden page.
 let last = performance.now(), late = 0;
@@ -28,6 +34,7 @@ play({
   maxStateBytes: q.has('maxState') ? Number(q.get('maxState')) : undefined,
   moves: Number(q.get('moves')),
   leaveAt: q.has('leaveAt') ? Number(q.get('leaveAt')) : Infinity,
+  again: q.has('again'),
   invite: location.hash.slice(1),
 }, report).catch((e) => report({ what: 'done', error: `${e.code ?? 'threw'}: ${e.message ?? e}` }));
 </script>

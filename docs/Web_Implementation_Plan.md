@@ -1,7 +1,7 @@
 ---
 document: turnnet_v2_web_implementation_plan
-version: 0.5
-status: approved 2026-12-31 (PLAT-002, PLAN-WEB-001); M33 and M34 done and merged; M35 built and tested on the branch web-sdk, not merged
+version: 0.7
+status: approved 2026-12-31 (PLAT-002, PLAN-WEB-001); M33 and M34 done and merged; M35 and M36 built and tested on the branch web-sdk, not merged
 date: 2026-12-31
 working_name: TurnNet
 derived_from:
@@ -81,7 +81,7 @@ The published web SDK has no npm dependencies of its own.
 
 | When | What |
 |---|---|
-| M37 | Your Android phones, iPhone and Mac. For the iPhone and Mac, the test page needs an HTTPS address: any free static hosting works |
+| M37 | Your Android phones, and Firefox. **No domain**: see "Address of the test page" in M37 |
 | M39 | A server and a domain for your own relay. **Not needed before that** |
 
 ### 1.5 Relays used in this plan
@@ -101,7 +101,7 @@ The published web SDK has no npm dependencies of its own.
 1. `turnnet-iroh` builds and runs in a browser, for the `INTERNET` profile.
 2. A new crate `bindings/web` and a TypeScript package on top of it.
 3. Joining by invite, playing, leaving, reconnecting, following a host change, and getting a seat back after a page reload.
-4. Automated tests with real Chrome tabs next to desktop players, and hand tests on phones and Safari.
+4. Automated tests with real Chrome tabs next to desktop players, and hand tests on Android phones (Chrome and Firefox, PLAT-003).
 5. Your own relay before the public launch, with optional access tokens (M39).
 
 ### Out of scope
@@ -151,8 +151,7 @@ Answered 2026-12-31:
 - **Q-7 (a):** TurnNet never makes a player who cannot host a backup (PRIV-009).
 - **Q-8 (a):** the policy is told who can host: one new list in `CommitContext`, in Rust and Kotlin (PRIV-010).
 - **A browser player left alone** keeps the 83 s wait for the host (C-7 unchanged); M36's target for that case is 90 s.
-
-Q-5 is open.
+- **Q-5, own answer:** Chrome and Firefox; other browsers only if they are needed later (PLAT-003).
 
 | ID | Question | Options | Recommendation | Needed by |
 |---|---|---|---|---|
@@ -193,7 +192,7 @@ Every milestone is finished only when its exit check passes. The numbers below a
 | **M34** | The runtime works properly in a browser | Automated Chrome tests, desktop unchanged |
 | **M35** | The complete TypeScript SDK | A test page to join and play |
 | **M36** | Recovery | Reload, host loss and network loss survived |
-| **M37** | Real networks, phones and other browsers | Your own phones joining by link |
+| **M37** | Real networks, Android phones and Firefox | Your own phones joining by link |
 | **M38** | Package, docs, acceptance | An installable SDK and a guide |
 | **M39** | Your own relay and launch check | The same tests passing on your server |
 
@@ -450,19 +449,68 @@ The Chrome tests cover the table above. For hidden cards, each test searches the
 
 **Exit:** all pass on three full runs in a row.
 
-### M37 — Real networks, phones and other browsers
+#### M36 as built: results and deviations
 
-**Needs:** Q-5; your devices; an HTTPS address for the test page (iPhone and Mac).
+**Built**
 
-**Build:** a hosted test page, a step-by-step checklist, and fixes for what is found.
+- **The TypeScript SDK gains** `TurnNet.restore`, `TurnNet.forgetSeat`, `session.seatSaved`, the error `SeatInUse` and the diagnostic `SeatNotSaved`. How to use them: `bindings/web/README.md`. How it works: `recovery.md` §5.2.
+- **The shared Iroh runtime** changes only in its browser build: `restore` is there and refuses a host's seat, and `relay_connected` is new. Desktop, Android, the core and the wire format are unchanged.
+
+**Problem found and fixed: a slow return after a longer time offline.** A tab that was offline for 30 s took 41 s to play again. Iroh waits longer and longer between attempts to reach a lost relay and does not hurry when the network returns. Now, if the relay is not back 1 s after the page is, the SDK moves the session to a new connection, restored from the seat, without the game noticing. The same tab now plays again after about 1 s.
+
+**Tests**
+
+| What | Result |
+|---|---|
+| Chrome, the whole suite, three runs in a row | 74 passed, 0 failed, each time (3.9 min a run). An earlier set of three failed 2 tests each time, through a mistake in the test page |
+| Reload at 2, 4 and 8; 20 reloads at random moments; 1 MiB state | same seat and hand, no move lost or repeated |
+| Host killed at 4 and 8, also with tabs reloaded during the change | an app player takes over, the game is finished with hands intact |
+| Host killed, only tabs left | 3 or 7 tabs: a clear end after 32 to 34 s (limit 60 s). One tab: 83 s (limit 90 s) |
+| Offline for 5 s, 30 s, 2 min | next move after about 1 s each (limit 10 s). After 2 min the session had already ended (`ReconnectFailed` after 60 s), and the page came back by calling `restore`: a game has to do that itself |
+| Removed while away | told `Removed` |
+| Relay restarted; the relay everyone uses lost, with a second one there | next move after 2 to 6 s; about 40 s. No player removed (the host waits 60 s) |
+| Tab hidden for 7 min; tab frozen for 7 min | next move after 12 ms; 86 ms (limit 10 s) |
+| Duplicated tab; seat damaged, a host's, or too large | refused or reported as planned; the first tab plays on |
+| 30 min mixed at 8 players (4 desktops, 4 tabs), three seeds | all pass: 999 reloads, 700 cuts of 1 to 25 s and 6 host deaths in total; all remaining players end with the same state and no card twice |
+| Rust; with `unredacted-debug`; Kotlin; Android unit tests | 439; 436; 82; 6 passed, 0 failed |
+
+**Deviations**
+
+1. **The seat is kept when only the contact was lost** (`ReconnectFailed`, `NoSurvivors`, `NoEligibleHost`). The notes above said it is removed at every end. A player who was offline for too long can now still try again.
+2. **The new connection after an offline spell** was not planned; see above.
+3. **Two host deaths per mixed run,** so that an app player who can host remains to the end.
+4. **The normal suite plays the mixed game for one minute.** The 30 minutes run when asked: `TN_MIXED_MIN=30`.
+5. **The 30-minute runs and the 7-minute hidden and frozen runs came before the last small fix:** a session that ran out of time during the change of connection could have reported its end and then gone on. That moment lasts milliseconds and has no test of its own. The three full runs include the fix.
+
+**Known:** losing the relay in use stops a game for about 40 s, although a second one is there. Iroh takes that long to change relays on every platform: two desktop players alone took 49 s here, and Phase 4 measured 30 to 43 s. A game that removes players sooner than after 60 s may lose some.
+
+The seat grows by about 300 bytes with every move, and session storage holds about 5 MB. With a small state that is well over 10,000 moves. A game whose seat no longer fits goes on, and `seatSaved` and `SeatNotSaved` tell it.
+
+**Not tested:** other browsers and phones, and Wi-Fi to mobile data (M37); a real network loss (the tests use Chrome's own offline switch); the offline and Docker suites (due at M38); Android on an emulator or device.
+
+### M37 — Real networks, Android phones and Firefox
+
+**Needs:** your Android phones; Firefox; for some phone tests, a free HTTPS address (below).
+
+**Address of the test page.** Browsers allow a saved seat only on HTTPS or on `localhost`. No domain is needed before M39:
+
+| Where | Address | Good for |
+|---|---|---|
+| This machine, Chrome and Firefox | `localhost` | everything on desktop |
+| Android phone on a USB cable | `localhost`, forwarded by `adb reverse` | joining, reload, switching between Wi-Fi and mobile data |
+| Android phone without a cable | GitHub Pages of this repository, free and HTTPS (approved by the owner, 2026-12-31). The page is public and holds only the counter test game | screen lock and battery (a charging phone sleeps differently), joining by a shared link |
+
+Iroh's free relays already have HTTPS addresses. A later move to a domain changes only the page's address; seats saved under the old address are not carried over.
+
+**Build:** Firefox in the automated tests as far as it allows, a test page that phones can open, a step-by-step checklist, and fixes for what is found.
 
 **Tests, by hand, through Iroh's free relays**
 
 | Who | What |
 |---|---|
 | Android phone, Chrome | join by link from mobile data and from Wi-Fi; switch between them mid-game; lock the screen for 1 min; reload |
-| iPhone, Safari | the same |
-| Mac Safari; Windows Edge and Firefox | join, play, reload, sleep the computer for 2 min |
+| Android phone, Firefox | the same |
+| Desktop Chrome and Firefox | join, play, reload, sleep the computer for 2 min |
 | Mixed game | an Android app host, a desktop player and browser players together, at 4 and 8; the host's app is closed mid-game |
 | Measurements | data used per minute, join time, memory and battery on one phone |
 
@@ -526,11 +574,11 @@ Work happens on one branch with one commit per milestone. M34 was merged by itse
 | Free relays slow down, change or go away during development | automated tests do not depend on them. They only officially support the latest Iroh release, which 1.7.0 is today |
 | Browser games use more relay data than app games | measured in M37 and M39 before the server is sized |
 | Changing the shared runtime breaks desktop or Android | their existing tests run unedited at every milestone |
-| Safari differs from Chrome | tested by hand on your iPhone and Mac in M37, not automatically |
+| Firefox differs from Chrome | tested in M37, automatically where possible and by hand on a phone |
+| Players open the game in Safari or another browser | not tested (PLAT-003); the guide names the supported browsers |
 
 ---
 
 ## 8. Next
 
-1. M36, recovery: saving a seat across a reload, host loss and network loss in real tabs. It needs no further answers.
-2. Before M37: answer **Q-5** (supported browsers), and have an HTTPS address for the test page.
+1. M37, real networks, Android phones and Firefox. The test page goes on GitHub Pages (approved); Playwright's Firefox must be installed.

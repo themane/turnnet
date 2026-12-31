@@ -100,10 +100,20 @@ export type ConnectPurpose =
   | { readonly type: "Mesh"; readonly peerId: string }
   | { readonly type: "Reconnect"; readonly peerId: string };
 
+/**
+ * Why the seat could not be saved: the state is too large for the tab's
+ * storage (about 5 MB), the browser gives no storage, or no lock (the page
+ * is not served over HTTPS). The game goes on; a reload loses the seat, or
+ * comes back from an older save when there is one (`Session.seatSaved`).
+ */
+export type SeatProblem = "TooLarge" | "NoStorage" | "NoLock";
+
 /** For developers. Safe to log: no game state, secrets or addresses. */
 export type Diagnostic =
   | { readonly type: "Core"; readonly name: string; readonly detail: string }
   | { readonly type: "DialFailed"; readonly purpose: ConnectPurpose; readonly error: string }
   | { readonly type: "LinkLost"; readonly link: number; readonly peerId: string | null; readonly cause: string }
   | { readonly type: "LinkOverflow"; readonly link: number }
+  /** Once for each new problem. */
+  | { readonly type: "SeatNotSaved"; readonly problem: SeatProblem }
   | { readonly type: "PathChanged"; readonly peerId: string; readonly from: PathKind; readonly to: PathKind };

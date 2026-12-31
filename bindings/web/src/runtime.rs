@@ -127,24 +127,33 @@ impl Runtime {
         private_views: bool,
     ) -> Result<Session, JsValue> {
         let invite = parse_invite(&invite)?;
-        let policy: Box<dyn StateReplicationPolicy + Send> = match policy_id {
-            None => Box::new(TrustedFullReplication),
-            Some(policy_id) => Box::new(JoinOnlyPolicy {
-                policy_id,
-                kind: if private_views {
-                    RepresentationKind::PublicPrivate
-                } else {
-                    RepresentationKind::Full
-                },
-            }),
-        };
         let opts = ClientOptions {
             app_id,
             display_metadata,
             play_profile: PlayProfile::Internet,
         };
         self.0
-            .join_invite(opts, invite, Box::new(MemberGame), policy)
+            .join_invite(
+                opts,
+                invite,
+                Box::new(MemberGame),
+                policy(policy_id, private_views),
+            )
+            .await
+            .map(Session::new)
+            .map_err(session_error)
+    }
+
+    /// Comes back to a game from a saved seat (a recovery blob), with the
+    /// policy it was joined with. The session starts out `Reconnecting`.
+    pub async fn restore(
+        &self,
+        blob: &[u8],
+        policy_id: Option<u32>,
+        private_views: bool,
+    ) -> Result<Session, JsValue> {
+        self.0
+            .restore(blob, Box::new(MemberGame), policy(policy_id, private_views))
             .await
             .map(Session::new)
             .map_err(session_error)
@@ -157,6 +166,12 @@ impl Runtime {
         IrohRoute::from_descriptor(&self.0.local_route()).is_ok_and(|r| r.relay_url.is_some())
     }
 
+    /// Whether the connection to a relay stands at this moment.
+    #[wasm_bindgen(js_name = relayConnected)]
+    pub fn relay_connected(&self) -> bool {
+        self.0.relay_connected()
+    }
+
     /// The page's network may have changed.
     #[wasm_bindgen(js_name = networkChanged)]
     pub async fn network_changed(&self) {
@@ -167,6 +182,21 @@ impl Runtime {
     /// without leaving the game: the others see this player drop out.
     pub async fn shutdown(self) {
         self.0.shutdown().await;
+    }
+}
+
+/// The game's policy as a member needs it: only its id and kind (P-2).
+fn policy(id: Option<u32>, private_views: bool) -> Box<dyn StateReplicationPolicy + Send> {
+    match id {
+        None => Box::new(TrustedFullReplication),
+        Some(policy_id) => Box::new(JoinOnlyPolicy {
+            policy_id,
+            kind: if private_views {
+                RepresentationKind::PublicPrivate
+            } else {
+                RepresentationKind::Full
+            },
+        }),
     }
 }
 
