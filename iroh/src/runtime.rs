@@ -16,8 +16,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use iroh::endpoint::{Connection, VarInt, presets};
 use iroh::{Endpoint, EndpointId, RelayMap, RelayMode, RelayUrl};
 use tokio::sync::{Mutex, mpsc};
-use tokio::task::JoinHandle;
-use turnnet_core::config::{ClientOptions, CreateSessionOptions, PlayProfile, SessionConfig};
+#[cfg(not(target_family = "wasm"))]
+use turnnet_core::config::CreateSessionOptions;
+use turnnet_core::config::{ClientOptions, PlayProfile, SessionConfig};
 use turnnet_core::game::GameAdapter;
 use turnnet_core::invite::TurnNetInvite;
 use turnnet_core::routes::RouteDescriptor;
@@ -28,6 +29,7 @@ use crate::discovery::Lan;
 use crate::driver::{Clock, Driver};
 use crate::handle::SessionHandle;
 use crate::route::{IrohRoute, RouteError};
+use crate::rt::{JoinHandle, spawn as spawn_task, timeout};
 
 /// The only ALPN a TurnNet endpoint offers or accepts (Spec §8, Decisions IROH-003).
 pub const ALPN: &[u8] = b"turnnet/2";
@@ -207,6 +209,10 @@ pub enum StartError {
     BadBindAddress,
     #[error("could not bind the Iroh endpoint: {0}")]
     Bind(String),
+    /// The browser build cannot do this (web plan P-6).
+    #[cfg(target_family = "wasm")]
+    #[error("not possible in a browser: {0}")]
+    NotInBrowser(&'static str),
     #[error("unusable relay configuration: {0}")]
     BadRelayConfig(&'static str),
 }
@@ -320,6 +326,35 @@ pub(crate) struct Inner {
     /// Link numbers, for every session of this runtime and the platform's
     /// inbound links.
     pub(crate) next_link: Arc<std::sync::atomic::AtomicU64>,
+    #[cfg(test)]
+    pub(crate) like_browser: LikeBrowser,
+}
+
+/// Desktop tests give a device a browser's limits (web plan M34).
+#[cfg(test)]
+#[derive(Clone, Copy, Default, Debug)]
+pub(crate) struct LikeBrowser {
+    /// No sockets of its own: every path goes through a relay.
+    pub(crate) relay_only: bool,
+    /// As in a hidden tab, timers fire only on multiples of this.
+    pub(crate) timer_step: Option<std::time::Duration>,
+}
+
+#[cfg(test)]
+impl LikeBrowser {
+    /// When a timer due `at` (counted from `start`) really fires.
+    pub(crate) fn fires(
+        &self,
+        start: std::time::Instant,
+        at: std::time::Instant,
+    ) -> std::time::Instant {
+        let Some(step) = self.timer_step else {
+            return at;
+        };
+        let due = at.max(std::time::Instant::now()) - start;
+        let steps = due.as_millis().div_ceil(step.as_millis()).max(1);
+        start + step * u32::try_from(steps).unwrap_or(u32::MAX)
+    }
 }
 
 impl Inner {
@@ -330,7 +365,7 @@ impl Inner {
         if r.endpoint_id == self.endpoint.id() {
             return Err(DialError::SelfDial);
         }
-        let conn = tokio::time::timeout(
+        let conn = timeout(
             DIAL_TIMEOUT,
             self.endpoint
                 .connect(r.to_endpoint_addr_with(&self.relays), ALPN),
@@ -387,6 +422,22 @@ impl TurnNetRuntime {
         config: RuntimeConfig,
         lan: Lan,
     ) -> Result<Self, StartError> {
+        Self::start_with(
+            config,
+            lan,
+            #[cfg(test)]
+            LikeBrowser::default(),
+        )
+        .await
+    }
+
+    async fn start_with(
+        config: RuntimeConfig,
+        lan: Lan,
+        #[cfg(test)] like_browser: LikeBrowser,
+    ) -> Result<Self, StartError> {
+        #[cfg(target_family = "wasm")]
+        let config = browser_config(config)?;
         // `Minimal`: only the crypto provider; no address lookup in either
         // profile (LAN-008, NET-010).
         let (relay_mode, relays, roots) = match &config.profile {
@@ -418,15 +469,21 @@ impl TurnNetRuntime {
             );
         }
         // Same room: the endpoint carries no traffic; keep it on loopback.
+        #[cfg(not(target_family = "wasm"))]
         let bind = match (&config.profile, config.bind) {
             (Profile::SameRoom(_), None) => Some(SocketAddr::from(([127, 0, 0, 1], 0))),
             (_, b) => b,
         };
+        #[cfg(not(target_family = "wasm"))]
         if let Some(addr) = bind {
             builder = builder
                 .clear_ip_transports()
                 .bind_addr(addr)
                 .map_err(|_| StartError::BadBindAddress)?;
+        }
+        #[cfg(test)]
+        if like_browser.relay_only {
+            builder = builder.clear_ip_transports();
         }
         let endpoint = builder
             .bind()
@@ -459,8 +516,10 @@ impl TurnNetRuntime {
             active: AtomicBool::new(false),
             platform,
             next_link,
+            #[cfg(test)]
+            like_browser,
         });
-        let accept_task = tokio::spawn(accept_loop(inner.clone(), tx));
+        let accept_task = spawn_task(accept_loop(inner.clone(), tx));
         Ok(Self { inner, accept_task })
     }
 
@@ -494,6 +553,7 @@ impl TurnNetRuntime {
     }
 
     /// The sockets the endpoint is bound to.
+    #[cfg(not(target_family = "wasm"))]
     pub fn bound_sockets(&self) -> Vec<SocketAddr> {
         self.inner.endpoint.bound_sockets()
     }
@@ -513,7 +573,8 @@ impl TurnNetRuntime {
         self.inner.active.load(Ordering::SeqCst)
     }
 
-    /// Hosts a new session.
+    /// Hosts a new session. Not in a browser: a page never hosts (web plan P-3).
+    #[cfg(not(target_family = "wasm"))]
     pub async fn create_session(
         &self,
         opts: CreateSessionOptions,
@@ -552,6 +613,7 @@ impl TurnNetRuntime {
     }
 
     /// Restores a session from a recovery blob after a restart (Decisions REC-*).
+    #[cfg(not(target_family = "wasm"))]
     pub async fn restore(
         &self,
         blob: &[u8],
@@ -659,11 +721,29 @@ impl Drop for Slot {
     }
 }
 
+/// What a browser can run, or why not (web plan P-3, P-6).
+#[cfg(target_family = "wasm")]
+fn browser_config(mut c: RuntimeConfig) -> Result<RuntimeConfig, StartError> {
+    match &c.profile {
+        Profile::LocalLan => return Err(StartError::NotInBrowser("local network play")),
+        Profile::SameRoom(_) => return Err(StartError::NotInBrowser("same-room play")),
+        Profile::Internet(i) if !i.relay_root_certs.is_empty() => {
+            return Err(StartError::NotInBrowser("private relay certificates"));
+        }
+        Profile::Internet(_) => {}
+    }
+    if c.bind.is_some() {
+        return Err(StartError::NotInBrowser("a bind address"));
+    }
+    c.session.host_capable = false;
+    Ok(c)
+}
+
 async fn accept_loop(inner: Arc<Inner>, tx: mpsc::Sender<Connection>) {
     while let Some(incoming) = inner.endpoint.accept().await {
         let tx = tx.clone();
         let inner = inner.clone();
-        tokio::spawn(async move {
+        spawn_task(async move {
             // Iroh's TLS refuses any ALPN but ours; this check is defensive.
             let Ok(conn) = incoming.await else { return };
             if conn.alpn() != ALPN || !inner.active.load(Ordering::SeqCst) {
@@ -700,5 +780,7 @@ impl TurnNetRuntime {
     }
 }
 
+#[cfg(test)]
+mod like_browser_tests;
 #[cfg(test)]
 mod tests;

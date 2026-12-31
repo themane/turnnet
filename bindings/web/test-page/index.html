@@ -1,0 +1,30 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>TurnNet test page</title>
+<pre id="out"></pre>
+<script type="module">
+// Joins the invite after `#` and plays turnnet-peer's counter game.
+// ?id= &relay= (repeatable, or n0) &moves= &leaveAt=
+import { play } from './bot.js';
+
+const q = new URLSearchParams(location.search);
+const report = (m) => {
+  out.textContent += JSON.stringify(m) + '\n';
+  fetch('/report?id=' + q.get('id'), { method: 'POST', body: JSON.stringify({ ...m, hidden: document.hidden }) });
+};
+// How late a one-second timer runs: what the browser does to a hidden page.
+let last = performance.now(), late = 0;
+setInterval(() => { const now = performance.now(); late = Math.max(late, now - last); last = now; }, 1000);
+document.addEventListener('visibilitychange', () => {
+  // A slowed page wakes once a minute, so the wait still running counts too.
+  const slowest = Math.max(late, performance.now() - last);
+  report({ what: 'visibility', slowestTimerMs: Math.round(slowest) });
+});
+
+play({
+  relays: q.getAll('relay'),
+  moves: Number(q.get('moves')),
+  leaveAt: q.has('leaveAt') ? Number(q.get('leaveAt')) : Infinity,
+  invite: location.hash.slice(1),
+}, report).catch((e) => report({ what: 'done', error: `${e.code ?? 'threw'}: ${e.message ?? e}` }));
+</script>

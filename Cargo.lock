@@ -1123,9 +1123,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "899def5c37c4fd7b2664648c28120ecec138e4d395b459e5ca34f9cce2dd77fd"
 dependencies = [
  "cfg-if",
+ "js-sys",
  "libc",
  "r-efi 5.3.0",
  "wasip2",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -4100,9 +4102,11 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "futures-core",
+ "getrandom 0.3.4",
  "iroh",
  "iroh-mdns-address-lookup",
  "iroh-relay",
+ "n0-future",
  "prost",
  "rand_core 0.9.5",
  "thiserror 2.0.21",
@@ -4133,6 +4137,18 @@ dependencies = [
  "rand_chacha",
  "rand_core 0.9.5",
  "turnnet-core",
+]
+
+[[package]]
+name = "turnnet-web"
+version = "0.1.0"
+dependencies = [
+ "js-sys",
+ "tokio",
+ "turnnet-core",
+ "turnnet-iroh",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
 ]
 
 [[package]]

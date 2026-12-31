@@ -13,7 +13,7 @@ supported_players:
 primary_platforms:
   - android
   - ios
-web_support: out_of_scope_v2
+web_support: join_only_internet_only  # PLAT-002 (2026-12-31), planned in Web_Implementation_Plan.md
 documentation_format: markdown
 ---
 
@@ -99,7 +99,7 @@ TurnNet is not an alternative implementation of Iroh. TurnNet is a turn-based mu
 - The networking harness is a reusable library first; games consume it.
 - Core session/protocol logic is Rust and game-engine independent.
 - Android and iOS are primary V2 targets.
-- Web/browser support is out of scope.
+- Browsers are supported for joining `INTERNET` games only; a browser never hosts (PLAT-002).
 - Support every session size from 2 through 8.
 - Gameplay is turn-based and low-bandwidth.
 - Exactly one current host is authoritative in a healthy term.
@@ -2089,7 +2089,7 @@ Implement in this order.
 >
 > **Steps 28–29 built in M17 (2026-12-21):** direct (hole-punched) and relayed play at 2, 4, 8 behind Docker NAT routers with the official relay; `InternetConfig::relay_root_certs` for relays on a private CA (NET-012). Relays must run QUIC address discovery for hole punching. As built: Phase 4 Plan, "M17 as built".
 >
-> **Order amended again (2026-12-22, Decisions ROAD-005, PLAT-001):** Phases 5 and 6 are planned together for Android in `Phase5_6_Android_Implementation_Plan.md` (M20–M28): steps 33, 34 and the Android parts of 36–37, then the Android parts of 38–41. iOS (step 35, the iOS parts of 36–37 and 38–41) follows, then Phase 7. Desktop apps (Linux, Windows, macOS; Rust and Kotlin/JVM) stay supported: mobile work only adds to `turnnet-core` and `turnnet-iroh`. Plan approved (PLAN-P56-001): UniFFI bindings, Android `minSdk` 26. **As built (2026-12-22, M20–M28):** steps 33, 34 and the Android parts of 36–41 are built and tested on the desktop JVM and the emulator, with phone tests pending. Same room runs on the one driver over a platform link seam (`Profile::SameRoom`, protocol.md §6), with the Nearby and Wi-Fi Aware adapters in Kotlin (ARCH-004, IROH-008). The Kotlin facade is `dev.turnnet`. See the plan's Phases 5–6 summary.
+> **Order amended again (2026-12-22, Decisions ROAD-005, PLAT-001):** Phases 5 and 6 are planned together for Android in `Phase5_6_Android_Implementation_Plan.md` (M20–M28): steps 33, 34 and the Android parts of 36–37, then the Android parts of 38–41. iOS (step 35, the iOS parts of 36–37 and 38–41) follows, then Phase 7. **Amended 2026-12-31 (ROAD-006):** browser players (`Web_Implementation_Plan.md`, M34–M38) come before iOS. Desktop apps (Linux, Windows, macOS; Rust and Kotlin/JVM) stay supported: mobile work only adds to `turnnet-core` and `turnnet-iroh`. Plan approved (PLAN-P56-001): UniFFI bindings, Android `minSdk` 26. **As built (2026-12-22, M20–M28):** steps 33, 34 and the Android parts of 36–41 are built and tested on the desktop JVM and the emulator, with phone tests pending. Same room runs on the one driver over a platform link seam (`Profile::SameRoom`, protocol.md §6), with the Nearby and Wi-Fi Aware adapters in Kotlin (ARCH-004, IROH-008). The Kotlin facade is `dev.turnnet`. See the plan's Phases 5–6 summary.
 
 ## Phase 2 - Iroh core transport
 
@@ -2208,7 +2208,7 @@ The V2 library is acceptable when all of the following are true.
 
 # 66. Explicit V2 non-goals
 
-- web/PWA/browser client;
+- browser hosting, and browser play on `LOCAL_LAN` or same-room (PLAT-002 allows joining `INTERNET` games);
 - dedicated matchmaking service;
 - account/login service;
 - cloud authoritative game state;

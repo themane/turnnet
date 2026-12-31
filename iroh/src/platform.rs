@@ -19,7 +19,6 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use prost::Message;
@@ -31,6 +30,7 @@ use turnnet_core::session::{
 };
 
 use crate::conn::{LinkEvent, Overflow};
+use crate::rt::{Duration, Instant, JoinHandle, interval, spawn};
 
 pub mod fake;
 use crate::handle::{LinkLoss, PathKind};
@@ -334,7 +334,7 @@ pub(crate) struct PlatformHub {
     attached: Mutex<Option<mpsc::Sender<LinkEvent>>>,
     /// Longest state stream accepted.
     max_stream: usize,
-    task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    task: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl std::fmt::Debug for PlatformHub {
@@ -363,7 +363,7 @@ impl PlatformHub {
             max_stream,
             task: Mutex::new(None),
         });
-        let task = tokio::spawn(run(Arc::downgrade(&hub), rx));
+        let task = spawn(run(Arc::downgrade(&hub), rx));
         *hub.task.lock().unwrap_or_else(|p| p.into_inner()) = Some(task);
         hub.links
             .transport
@@ -430,7 +430,7 @@ impl PlatformHub {
 /// The hub's task: link handshakes, then forwarding to the attached driver.
 async fn run(hub: std::sync::Weak<PlatformHub>, mut rx: mpsc::UnboundedReceiver<HubEvent>) {
     let mut links: HashMap<u64, Link> = HashMap::new();
-    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    let mut tick = interval(Duration::from_millis(250));
     loop {
         let ev = tokio::select! {
             ev = rx.recv() => match ev { Some(e) => Some(e), None => return },

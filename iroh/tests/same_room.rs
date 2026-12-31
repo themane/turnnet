@@ -194,7 +194,8 @@ fn same_head(peers: &[Peer]) {
     );
 }
 
-async fn play(n: u32, faults: Faults, seed: u64) {
+/// Plays one game; returns how many repeated frames the core saw and dropped.
+async fn play(n: u32, faults: Faults, seed: u64) -> usize {
     let room = FakeRoom::new(seed);
     room.set_faults(faults);
     let cfg = session_config(false);
@@ -209,25 +210,21 @@ async fn play(n: u32, faults: Faults, seed: u64) {
     let total = turns(&mut peers, 0, u64::from(n) * 2).await;
     assert_eq!(total, u64::from(n) * 2);
     same_head(&peers);
-    if faults.duplicate > 0.0 {
-        // The copies reached the core, which dropped them.
-        let dups: usize = peers
-            .iter_mut()
-            .map(|p| {
-                std::iter::from_fn(|| p.h.try_next_diagnostic())
-                    .filter(|d| {
-                        matches!(
-                            d,
-                            turnnet_iroh::RuntimeDiagnostic::Core(
-                                turnnet_core::session::Diagnostic::DuplicateMessage { .. }
-                            )
+    let dups = peers
+        .iter_mut()
+        .map(|p| {
+            std::iter::from_fn(|| p.h.try_next_diagnostic())
+                .filter(|d| {
+                    matches!(
+                        d,
+                        turnnet_iroh::RuntimeDiagnostic::Core(
+                            turnnet_core::session::Diagnostic::DuplicateMessage { .. }
                         )
-                    })
-                    .count()
-            })
-            .sum();
-        assert!(dups > 0, "duplicated frames were seen and dropped");
-    }
+                    )
+                })
+                .count()
+        })
+        .sum();
     for p in &peers {
         let s = p.h.snapshot();
         assert_eq!(s.paths.len(), n as usize - 1, "a direct path per member");
@@ -238,6 +235,7 @@ async fn play(n: u32, faults: Faults, seed: u64) {
         );
     }
     shutdown(peers).await;
+    dups
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -255,9 +253,13 @@ async fn plays_through_delay_chunking_and_duplicates() {
         chunking: true,
         duplicate: 0.25,
     };
+    let mut dups = 0;
     for (n, seed) in [(2, 11), (4, 12), (8, 13), (4, 14), (8, 15)] {
-        play(n, faults, seed).await;
+        dups += play(n, faults, seed).await;
     }
+    // Over all games: the smallest sends so few frames that by chance none of
+    // them may be repeated.
+    assert!(dups > 0, "duplicated frames were seen and dropped");
 }
 
 #[tokio::test(flavor = "multi_thread")]

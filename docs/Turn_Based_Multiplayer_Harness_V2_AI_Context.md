@@ -18,7 +18,7 @@ primary_platforms:
   - android
   - ios
   - desktop  # PLAT-001 (2026-12-22)
-web_support: out_of_scope_v2
+web_support: join_only_internet_only  # PLAT-002 (2026-12-31), planned in Web_Implementation_Plan.md
 documentation_format: markdown
 ---
 
@@ -1151,7 +1151,7 @@ V2 is acceptable when:
 
 ## 38. Explicit V2 non-goals
 
-- Browser client.
+- Browser hosting, and browser play on `LOCAL_LAN` or same-room (PLAT-002 allows joining `INTERNET` games).
 - Matchmaking/account backend.
 - Cloud game-state persistence.
 - Server-authoritative cloud gameplay.
@@ -1243,7 +1243,8 @@ References:
 
 Open items:
 
+- browser players (join-only, `INTERNET` only): approved in PLAT-002, planned in `Web_Implementation_Plan.md` (M33–M39); M33 (trial) is done; M34 (runtime in a browser, `bindings/web`) is built and tested on the dev machine, its CI job has not run yet; M35 (TypeScript SDK) is next;
 - every phone row of the plan (the M23 matrix, the M25 Nearby spike, same room on phones, Android 17's permission on a phone);
 - HM-021 (accepted limitation): a member that misses `SESSION_END` while re-linking ends as `NoSurvivors`, with the final state;
-- iOS (ROAD-005);
+- iOS, after the web plan (ROAD-005, ROAD-006);
 - Phase 7.

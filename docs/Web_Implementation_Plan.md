@@ -1,0 +1,433 @@
+---
+document: turnnet_v2_web_implementation_plan
+version: 0.3
+status: approved 2026-12-31 (PLAT-002, PLAN-WEB-001); M33 done, owner's go given; M34 built and tested on the dev machine, CI job not run yet
+date: 2026-12-31
+working_name: TurnNet
+derived_from:
+  - Turn_Based_Multiplayer_Harness_V2_Decisions.md
+  - Turn_Based_Multiplayer_Harness_V2_Implementation_Spec.md
+  - Phase4_Implementation_Plan.md
+  - Phase5_6_Android_Implementation_Plan.md
+  - Wire_Freeze_Plan.md
+scope: browser_players_over_the_internet
+---
+
+# TurnNet V2 - Web (Browser) Implementation Plan
+
+Goal: **a player opens a link in a browser and joins a 2–8 player Internet game hosted by someone on the Android or desktop app. They can reload the page, lose the network or see the host change, and keep playing. Everything that works today keeps working.**
+
+Precedence: the V2 Decisions file > the V2 Implementation Spec > this plan. Items marked **[P-n]** are proposals; **[Q-n]** are questions for the owner (PROC-001), both in §3. Milestones continue the numbering after the Wire Freeze Plan (M29–M32): **M33–M39**.
+
+This plan was written from reading TurnNet's and Iroh's source. M33, a short trial, then tested the approach in Chrome; its results are in §5, M33.
+
+---
+
+## 1. Tools
+
+TOOL-001: the owner installs these; nothing is installed without that.
+
+### 1.1 Install now, for M33
+
+| Tool | Version | Why |
+|---|---|---|
+| Rust target `wasm32-unknown-unknown` | matches the installed Rust 1.99 | compiles TurnNet for the browser |
+| `clang` and `llvm` | 18 (from Ubuntu's packages) | Iroh's crypto library (`ring`) contains C code; `llvm` provides `llvm-ar`, which packs it |
+| `wasm-bindgen-cli` | **exactly 0.2.130** | generates the JavaScript glue. It must equal the `wasm-bindgen` version in `Cargo.lock`, so not the newer 0.2.131 |
+| Node.js with npm | 26 (current LTS) | runs the test tools and builds the npm package. Ubuntu's own package is version 18, which is out of support |
+
+```bash
+rustup target add wasm32-unknown-unknown
+```
+
+```bash
+sudo apt install clang llvm
+```
+
+```bash
+cargo install wasm-bindgen-cli --version 0.2.130 --locked
+```
+
+Node.js, through its version manager (the method on nodejs.org; no `sudo`):
+
+```bash
+curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.42.0/install.sh | bash
+```
+
+Then, in a new terminal:
+
+```bash
+nvm install 26
+```
+
+### 1.2 Already on the dev machine
+
+| Tool | Used for |
+|---|---|
+| Google Chrome 159 | automated browser tests drive this copy; no second browser is downloaded |
+| `iroh-relay` 1.7.0 (`target/iroh-relay/bin`) | a private relay on this machine for the automated tests |
+| Rust 1.99, `protoc`, Docker, `adb`, the Android SDK | the existing suites, and opening the test page on a phone |
+
+### 1.3 Fetched by the build (approved through Q-2, nothing to install)
+
+| Where | Packages |
+|---|---|
+| Rust, direct dependencies | `n0-future`, `wasm-bindgen`, `wasm-bindgen-futures`, `js-sys`; `getrandom` with its browser feature. Iroh already brings in all of them |
+| npm, development only | `typescript`, `@playwright/test`; `vite` for the packaging check in M38 |
+
+The published web SDK has no npm dependencies of its own.
+
+### 1.4 Later
+
+| When | What |
+|---|---|
+| M37 | Your Android phones, iPhone and Mac. For the iPhone and Mac, the test page needs an HTTPS address: any free static hosting works |
+| M39 | A server and a domain for your own relay. **Not needed before that** |
+
+### 1.5 Relays used in this plan
+
+| Relay | Used for | Notes |
+|---|---|---|
+| **Iroh's free public relays** | development, playing by hand, real-network and phone tests (M33, M37) | Free, rate-limited, no uptime guarantee, meant for development and hobby use. Iroh's operators can see IP addresses, times and data amounts, not the game data. Already supported in TurnNet as `RelayConfig::IrohPublic` |
+| **A local relay on the dev machine** | all automated tests | Same official software. The tests must stop, restart and overload the relay, which a shared public relay does not allow. Free, already installed |
+| **Your own relay** | public launch (M39) | Bought once you are confident |
+
+---
+
+## 2. Scope
+
+### In scope
+
+1. `turnnet-iroh` builds and runs in a browser, for the `INTERNET` profile.
+2. A new crate `bindings/web` and a TypeScript package on top of it.
+3. Joining by invite, playing, leaving, reconnecting, following a host change, and getting a seat back after a page reload.
+4. Automated tests with real Chrome tabs next to desktop players, and hand tests on phones and Safari.
+5. Your own relay before the public launch, with optional access tokens (M39).
+
+### Out of scope
+
+- Hosting or creating a session from a browser, and taking over as host.
+- Same Wi-Fi discovery and same-room play in a browser. Browsers do not allow either.
+- The website, the game's screens and its rules (SCOPE-008, SCOPE-009).
+- A direct connection from a browser. Iroh in a browser always goes through a relay; WebRTC stays excluded.
+- iOS. It comes after M38 (Q-6, ROAD-006).
+
+### Agreed with the owner on 2026-12-31
+
+| Topic | Agreed |
+|---|---|
+| Browser play | Wanted. This reverses SCOPE-003, which rules browsers out |
+| Limits | Internet only; always relayed; browser players join but do not host, so each game needs an app player who can |
+| Relay | Iroh's free relays for development and testing; a server is bought later |
+
+Recorded in the Decisions file as PLAT-002, PLAN-WEB-001 and RELAY-WEB-001, and in the Implementation Spec and AI Context (DOC-003).
+
+---
+
+## 3. Proposals and questions
+
+### Proposals [P-n] (approved with the plan)
+
+| ID | Proposal |
+|---|---|
+| **P-1** | **One runtime, two builds.** `turnnet-iroh` itself is adapted, not copied. Timers and tasks go through `n0-future`, which uses Tokio on desktop and Android exactly as today, and browser functions in a browser. mDNS and same-room links are left out of the browser build. |
+| **P-2** | **No game rules in the browser SDK.** Only the host runs `validate_and_apply` and builds each player's view. A browser never hosts, so the SDK has **no rule callbacks**: the page sends actions and receives states. It needs only the game's `app_id`, its policy id and whether states are full or per-player views. This keeps the SDK small and means a slow or failing page script cannot disturb a session. |
+| **P-3** | **Never a host, enforced by the library.** The browser build always reports `host_capable = false`, has no `createSession`, and refuses a recovery blob in which this device was the host. |
+| **P-4** | **No wire change expected.** A relay-only route and `host_capable` already exist in the protocol. If M33 finds that a change is needed, work stops and it goes to the owner, before the freeze (M32). |
+| **P-5** | **Hidden tabs.** Browsers slow down timers in hidden tabs; Chrome goes down to one check a minute after 5 minutes. The driver runs overdue timers whenever a network message arrives. M33 measures whether that is enough; if not, the SDK runs TurnNet in a background worker. Phones can freeze a hidden page completely, and then the player reconnects on return. |
+| **P-6** | **Clear refusals.** LAN and same-room profiles, a bind address and private relay certificates are refused at start with a typed error. |
+| **P-7** | **One seat, one tab.** The SDK holds a browser lock per saved seat. A second or duplicated tab gets a clear error instead of fighting over the seat. |
+| **P-8** | **Desktop and Android stay as they are** (PLAT-001). Existing tests run unchanged. The public Rust and Kotlin APIs do not change before M39, which may add one optional relay setting. |
+
+### Questions [Q-n]
+
+Answered 2026-12-31:
+
+- **Q-2 (a):** all new dependencies approved.
+- **Q-3 (a):** one new CI job for the browser build and its Chrome tests.
+- **Q-6 (a):** the web work comes first (M34 to M38), iOS after it. This amends ROAD-005 (ROAD-006).
+
+Q-1, Q-4 and Q-5 are open.
+
+| ID | Question | Options | Recommendation | Needed by |
+|---|---|---|---|---|
+| **Q-1** | **SDK language**, which depends on what your game is built with | (a) TypeScript/JavaScript, usable from any web framework, and from Unity or Godot web exports through their JavaScript bridges. (b) A Kotlin wrapper as well, for a Kotlin web app | (a); add (b) only if the game is in Kotlin | M35 |
+| **Q-2** | **New dependencies** (§1.3) | (a) Approve all. (b) Name exceptions | (a) | M33 |
+| **Q-3** | **CI** | (a) One new job: browser build, Chrome tests with the local relay, package check. (b) No new job; run them only on the dev machine | (a): otherwise a desktop change can break the browser build unnoticed | M34 |
+| **Q-4** | **Saving a seat across a reload.** REC-003 asks for secure storage; browsers have nothing like a phone's keystore | (a) The tab's session storage: survives a reload, gone when the tab closes. (b) Permanent browser storage: also survives closing the browser, but the secret stays on shared computers. (c) No saving: a reload loses the seat | (a), recorded as an exception to REC-003 for browsers. Scripts on your page can read it, so the guide will say to avoid untrusted scripts | M36 |
+| **Q-5** | **Supported browsers** | (a) Current Chrome, Edge, Firefox and Safari, on desktop and phones: Chrome tested automatically, the others by hand. (b) Chrome and Edge only at first | (a) | M37 |
+| **Q-6** | **Order against the other work** (amends ROAD-005) | (a) M33 now; M34–M38 next; iOS after. (b) M33 now; iOS first, then M34–M38 | (a). In both cases M33 comes before the wire freeze (M32), and the freeze comes before the public launch (M39): a website updates at once while installed apps do not, so old and new builds will meet | M34 |
+
+---
+
+## 4. Layout after M39
+
+```text
+iroh/src/                 the same runtime; browser differences behind build switches (P-1)
+bindings/web/             turnnet-web: Rust crate exposed to JavaScript
+  js/                     TypeScript package: typed API, page events, seat storage
+  test-page/              small counter-game page used by the tests
+  tests/                  browser tests (Playwright, real Chrome)
+  consumer-check/         a separate project that uses only the packaged SDK
+docs/Web_Implementation_Plan.md   this plan, with "as built" sections
+```
+
+As with `turnnet-ffi`, only `turnnet-web` may allow generated unsafe code; hand-written `unsafe` stays forbidden.
+
+---
+
+## 5. Milestones
+
+Every milestone is finished only when its exit check passes. The numbers below are targets set in advance; a miss is reported to the owner, never quietly relaxed.
+
+| M | In one line | You can see |
+|---|---|---|
+| **M33** | Trial: does it work at all? | A Chrome tab playing with a desktop player |
+| **M34** | The runtime works properly in a browser | Automated Chrome tests, desktop unchanged |
+| **M35** | The complete TypeScript SDK | A test page to join and play |
+| **M36** | Recovery | Reload, host loss and network loss survived |
+| **M37** | Real networks, phones and other browsers | Your own phones joining by link |
+| **M38** | Package, docs, acceptance | An installable SDK and a guide |
+| **M39** | Your own relay and launch check | The same tests passing on your server |
+
+### M33 — Trial (go or no-go)
+
+**Needs:** the tools of §1.1; Q-2.
+
+**Build:** the smallest changes that let `turnnet-iroh` compile for the browser, and a bare page that joins by invite and plays the counter game against `turnnet-peer`. Trial code stays on its own branch and is not merged as it is.
+
+**Tests**
+
+| # | Test | Pass |
+|---|---|---|
+| 1 | Chrome tab joins a desktop host through the local relay and plays 20 moves | 20 of 20 runs, both sides end with the same state hash |
+| 2 | The same through Iroh's free relays | 5 of 5 runs |
+| 3 | Time to connect to a player | 95% under 4 s. Today's limit is 5 s, so slower means the limit must change |
+| 4 | Tab hidden for 7 minutes, then shown | still a member; stays connected while hidden, or reconnects within 10 s of return. Measured on the page and in a worker (P-5) |
+| 5 | State of 1 MiB sent to the tab | arrives intact |
+| 6 | Download size | recorded; over 3 MB compressed is put to the owner |
+
+**Exit:** a short report in this file with the results, any protocol change needed (expected: none), and page or worker chosen. **You decide go or no-go.**
+
+#### M33 report (2026-12-31)
+
+**The owner decided: go.**
+
+**Result: all six tests met their targets. No protocol change is needed. TurnNet can run on the page itself; a worker is not needed for hidden tabs.** Recommendation: go.
+
+Measured with Chrome 159 (headless) on the Linux dev machine, against `turnnet-peer` as host.
+
+| # | Test | Target | Measured |
+|---|---|---|---|
+| 1 | 20 moves through the local relay | 20 of 20 | **20 of 20**, same hash on both sides. Repeated on the final code: 20 of 20 |
+| 2 | Through Iroh's free relays | 5 of 5 | **5 of 5** |
+| 3 | Time to connect to a player | 95% under 4 s | Local relay: 50 ms typical, 111 ms worst of 40. Free relays: **2.2 s typical, 3.7 s worst of 16**, so all under 4 s, but 16 is a small sample. Counting the time to reach the relay first, the worst was 3.8 s |
+| 4 | Hidden for 7 min | connected, or back within 10 s | Page: **no link lost, next move 28 ms after return**. Worker: the same, 54 ms |
+| 5 | 1 MiB state | intact | **Intact**: 9 of 9 games on the page and in a worker, every byte checked |
+| 6 | Download size | 3 MB compressed | **1.86 MB** compressed (6.4 MB raw), not yet optimised for size |
+
+Extra checks:
+
+- One tab with desktop players at 4 and at 8 players: 3 of 3 games each.
+- Chrome really did slow the hidden page: a one-second timer ran 60 s late. With every timer on the page forced to once a minute for 4 min, the tab still stayed connected, because network messages wake the driver (P-5).
+- A page **frozen** for 3 min, as phones do, was dropped by the others after about 33 s and was back in play within 0.1 s of return. The game must keep the seat that long: with the test peer's usual 10 s limit the player would have been removed.
+
+**Findings**
+
+1. **The free relays were slow here because of distance.** The desktop host chose the relay in the US east (about 210 ms away) although the Asia one is about 40 ms away. A move from the tab took about 410 ms; with only the Asia relay configured it took about 80 ms, and joining took 0.5 s. All three host starts that were checked chose the US relay, after a 3 s wait. **Cause, found in M34:** see the M34 notes below. It is not in TurnNet.
+2. **Connecting is close to the 5 s dial limit on a far relay** (3.7 s worst). Decided in M34: it stays.
+
+**What changed in the shared runtime** (`turnnet-iroh`): timers and tasks go through `n0-future`; the driver runs an overdue timer before it handles the next message, on every platform; mDNS, binding and hosting are left out of the browser build. Existing tests were not edited. Results: format check and lint clean on both builds, all Rust tests pass in both configurations (420 and 417; the 8 that are always opt-in were not run), and the Kotlin/JVM tests pass (80, with 2 skipped).
+
+**Not tested:** any other browser, a visible (not headless) Chrome, any phone, page reload, host loss with a tab in the game, a network change. The Android build, the offline test and the Docker suites were not run on this branch; the slow suites are due at M34.
+
+**Deviations:** more games went through Iroh's free relays than planned: 21 short games and 3 host starts instead of 5 games, to find the cause of the slow joins. A trial change that dialed the host's relay first did not help and was removed.
+
+**To repeat:** the trial scripts were replaced by the tests in `bindings/web/tests` (M34).
+
+### M34 — The runtime in a browser
+
+**Needs:** go from M33; Q-3, Q-6.
+
+**Build:** P-1, P-3, P-5 and P-6 done properly in `turnnet-iroh`; the `turnnet-web` skeleton; the Chrome test setup, which starts a local relay, desktop peers and tabs; the CI job.
+
+**Tests**
+
+| Area | What is checked |
+|---|---|
+| Simulator, 2, 4 and 8 players, several seeds | games mixing host-capable and join-only players, with loss, duplication, delay and cuts; join-only players that go silent for 20 s to 3 min and return; the host dies with one, several or no capable players left; invariant checker clean |
+| Desktop, in-process | a relay-only player with no direct address joins and plays at 2, 4 and 8; overdue timers run when messages keep arriving |
+| Chrome | join, play and leave at 2 players; LAN, same-room, bind address and private certificate each refused with the right error; expired, revoked and damaged invites refused; relay unreachable at start reported |
+| Unchanged | all existing Rust and Kotlin tests, with no edits to them |
+
+**Exit:** all of the above pass, and CI builds and tests the browser version.
+
+#### M34 as built: results and deviations (2026-12-31)
+
+**Built**
+
+- `turnnet-web` (`bindings/web/src`): start, join, play, leave, stop. Errors reach JavaScript with a stable `code`, using the Kotlin names plus `NotInBrowser`. Events are still plain text; M35 gives them types. How to build and test: `bindings/web/README.md`.
+- A size-optimised build: **1.10 MB compressed** (2.75 MB raw), down from 1.86 MB in M33.
+- The Chrome tests (`bindings/web/tests`), which replace the M33 trial scripts, and the CI job `web`.
+- The simulator can suspend a player as a phone suspends a page: no timers run and incoming messages wait.
+
+**Tested**
+
+| Area | Result |
+|---|---|
+| Simulator, mixed players at 2, 4 and 8 | pass: play through loss, duplication, delay and cuts; suspended 20, 45, 90 and 180 s and back within 10 s; only a host-capable player ever replaces a dead host. 56 random fault schedules on every run, and 1,000 more once, invariant checker clean |
+| Desktop, in-process, at 2, 4 and 8 | pass: relay-only players join and play; with timers that fire once a minute nobody is reported lost. Without the overdue-timer fix the three timer tests fail, so they do test it |
+| Chrome, 23 tests | pass: one tab in games of 2, 4 and 8; two tabs; a 1 MiB state; leaving; a closed tab; every refusal in the table above; a full game; an unreachable relay; a hidden and a frozen tab |
+| Chrome, repeated | the 21 tests without the hidden and frozen tabs ran 5 times each. 103 of 105 passed; both failures were one test whose game could finish before the tab closed. It was corrected and passed 9 of 9 |
+| Chrome, full length | a tab hidden for 7 min played its next move 14 ms after return, a frozen one after 57 ms; nobody lost the hidden one |
+| All Rust tests, both configurations | 431 and 428 pass; the 9 that are always opt-in were not run in this pass. Format check and lints clean, browser build included |
+| Kotlin/JVM; Android | 80 pass, 2 skipped; the Android library, its device tests and the sample app build |
+| Offline test (`iroh/offline-test.sh`) | 140 pass on the second run. **The first run failed** on one same-room test, see finding 6 |
+| Docker: `play`, `faults`, `discover`, `offline`, `internet` | all checks pass. `internet` ran its standard set: easy, strict and mixed routers at up to 8 peers |
+
+**Findings**
+
+1. **Why M33's host chose a far relay.** Iroh measures relays with UDP packets to port 7842. From this network the Asia and Europe relays do not answer there and the two US ones do, so Iroh picks a US one and ignores its slower HTTPS measurements. Nothing in TurnNet changes. Your own relay needs UDP 7842 open (RELAY-WEB-001, M39).
+2. **The 5 s dial limit stays.** The worst join in M33 took 3.7 s, including the first connection to the relay, and a game with one relay of its own does not cross two far ones.
+3. **An unreachable relay takes 35 s to be reported** (`JoinRejected`, reason `Unreachable`), after all retries. `relayReady()` stays false meanwhile, so a page can show "connecting" and then "offline" earlier.
+4. **An expired or revoked invite only keeps people out of invite-only sessions** (`RequireCapability`). An open session, the default, admits them anyway. This is existing behaviour on every platform; it matters more once invites are links. The guide will say so (M38).
+5. **A lone browser player left behind waits 83 s for the ending**, more than M36's target of 60 s (see M36).
+6. **An existing same-room test fails by chance.** `plays_through_delay_chunking_and_duplicates` repeats each message with a 25% chance and demands at least one repeat per game, but its smallest game sends only about 16 messages. It failed in 25 of 1,450 runs on the code before this branch, and in 73 of 1,450 on this branch. Both send the same number of messages (16.1 and 16.2 per game) and repeats (3.1 and 3.1), measured over 600 games each, so the traffic is unchanged; why the chance differs was not pinned down. **Fixed with the owner's approval:** the test now counts repeats over all five of its games together. It passed 400 of 400 repeated runs.
+7. **The first CI run failed on the hidden-tab test, through a fault in the test page.** Chrome wakes a slowed page once a minute at fixed times, and the page counted only waits that had ended, so at some starting points it measured too little (18 s in CI, 11 s when repeated here). It now counts the wait still running: 39 s or more at six starting points spread over a minute. TurnNet was not at fault; the tab stayed connected each time.
+
+**Deviations**
+
+- The size-optimised build profile and `turnnet-peer`'s new test options (`--invite-only`, `--invite-ttl`, `--invite-revoked`) were not in the plan.
+- The simulator's existing fault-schedule test file gained the mixed schedules. The old schedules and checks are unchanged. The only other existing test edited is the same-room one of finding 6.
+- Chrome slows hidden pages after 10 s in the tests instead of 5 min, to keep a run at about 90 s.
+- The M35 to M38 tests for reload, host loss and network change in a real tab are not part of M34 and do not exist yet.
+
+**Not tested:** the CI job itself, which runs only on a pull request or on `main`; Android on an emulator or device; the longer Docker Internet fault, soak and IPv6 runs; any other browser; a visible (not headless) Chrome; any phone; page reload, host loss or a network change with a real tab in the game (M36, M37). No M34 test used Iroh's public relays; finding 1 took one connection check against them, without a game.
+
+### M35 — The TypeScript SDK
+
+**Needs:** Q-1.
+
+**Build:** `start`, `joinInvite`, `submitAction`, `leave`, `shutdown`; the live snapshot, events and diagnostics; typed errors; invites to and from link text; page visibility and network changes handled automatically; the test page.
+
+**Tests, in Chrome**
+
+| Area | What is checked |
+|---|---|
+| Every call | works, and fails cleanly in each wrong situation: before start, twice, after leaving, after shutdown |
+| Player counts | one tab plus desktop players at 2, 4 and 8; then as many tabs as possible (7 tabs and 1 desktop host at 8) |
+| Exactly-once moves | double clicks and repeated ids apply once; stale and rejected moves are reported with their reason |
+| Hidden cards | a tab receives only its own view; other players' cards never appear in anything the page can read |
+| Limits | 1 MiB and 16 MiB states arrive intact; oversize actions refused |
+| Page errors | an exception in the page's event handler does not end the session |
+| Types | the TypeScript declarations compile in strict mode and match the real behaviour |
+
+**Exit:** all pass, and you can open the test page and join a game from a link.
+
+### M36 — Recovery
+
+**Needs:** Q-4.
+
+**Build:** saving and restoring a seat, one tab per seat (P-7), automatic reconnect on return.
+
+**Tests, in Chrome with desktop players, at 2, 4 and 8 unless noted**
+
+| Event | Expected result |
+|---|---|
+| Host's process killed | an app player takes over; every tab follows and the game goes on, with hidden cards intact (4 and 8 players) |
+| Host killed, only browser players left | every tab gets a clear "no player can host" ending within 60 s, never a hang. **A tab left alone misses this target today:** it is told after 23 s, then waits a minute for the host and ends after 83 s (C-7; found in M34). The owner decides at M36 whether that stays |
+| Page reloaded at a random moment, 20 times | same seat, no lost or repeated move |
+| Page reloaded while the host is changing | same seat with the new host |
+| Network off for 5 s, 30 s and 2 min | reconnects and catches up if the game kept the seat; otherwise a clear message |
+| Relay restarted; one of two relays lost | all reconnect; no player is lost |
+| Tab hidden for 7 min; tab frozen for 2 min | back in play within 10 s of return |
+| Tab duplicated, or the seat opened twice | the second tab is refused; the first keeps playing |
+| Saved seat damaged, from a host, or too large to store | refused or reported with a clear error |
+| Long mixed run: 30 min of random reloads, cuts and host deaths at 8 players | all remaining players finish with the same state hash |
+
+**Exit:** all pass on three full runs in a row.
+
+### M37 — Real networks, phones and other browsers
+
+**Needs:** Q-5; your devices; an HTTPS address for the test page (iPhone and Mac).
+
+**Build:** a hosted test page, a step-by-step checklist, and fixes for what is found.
+
+**Tests, by hand, through Iroh's free relays**
+
+| Who | What |
+|---|---|
+| Android phone, Chrome | join by link from mobile data and from Wi-Fi; switch between them mid-game; lock the screen for 1 min; reload |
+| iPhone, Safari | the same |
+| Mac Safari; Windows Edge and Firefox | join, play, reload, sleep the computer for 2 min |
+| Mixed game | an Android app host, a desktop player and browser players together, at 4 and 8; the host's app is closed mid-game |
+| Measurements | data used per minute, join time, memory and battery on one phone |
+
+**Exit:** a table of every device and browser with pass, fail or **not tested**. Rows that need your devices are run by you from the checklist, and are not marked done before.
+
+### M38 — Package, docs, acceptance
+
+**Build:** an npm package file (`.tgz`) that a game installs locally, as PKG-001 does for Kotlin; nothing is published to a public registry without your approval. A web chapter in the Game Integration Guide, which tells games that share links to create invite-only sessions (`RequireCapability`): an open session, the default, also admits someone with an expired or revoked invite; `Session_API.md`, `protocol.md` and READMEs updated.
+
+**Tests**
+
+| Area | What is checked |
+|---|---|
+| Packaging | a separate project installs only the package, builds for production with Vite, and plays a game in Chrome |
+| Versions | the build fails if `wasm-bindgen` and its tool differ; app and web SDK report the same TurnNet version |
+| Guide | the guide's example code is compiled and run by a test |
+| Everything | all browser suites, the four cargo checks, Kotlin tests, the offline test, and the Docker LAN and Internet suites |
+
+**Exit:** all pass; "as built" sections complete; a plain summary of what was and was not tested. **You decide whether to buy the server.**
+
+### M39 — Your own relay and launch check
+
+**Needs:** the server and domain; the wire freeze (M32) done.
+
+**Build:** a written setup guide and configuration for `iroh-relay` 1.7 (HTTPS certificate, **UDP port 7842 open** so that devices can measure the relay (M34 finding), restart after a crash or reboot, traffic limits), and optional relay access tokens in the Rust, Kotlin and web SDKs. The token API is put to you before it is built.
+
+**Tests**
+
+| Area | What is checked |
+|---|---|
+| Your relay | the M33, M35 and M36 Chrome suites and the M37 mixed game, on your server |
+| Restart | the server reboots mid-game; players reconnect |
+| Tokens, if built | valid accepted; missing, wrong and expired refused, with a clear error |
+| Load | several 8-player relayed games at once for an hour; data and memory recorded, to size the server |
+| No leftovers | the release configuration contains no free public relay |
+
+**Exit:** all pass on your relay, for app and browser players.
+
+---
+
+## 6. Checks at every milestone
+
+- `cargo fmt --all --check`
+- `cargo clippy --workspace --all-targets -- -D warnings`, and the same for the browser target
+- `cargo test --workspace`, and again with `--features turnnet-core/unredacted-debug`
+- the Kotlin/JVM tests; from M34, the Chrome tests
+
+The slow suites (offline test, Docker LAN and Internet) run at **M34**, because the shared runtime changes there, and at **M38**.
+
+Work happens on one branch with one commit per milestone and one pull request for M34–M38. M33 is a separate trial; M39 follows later. Commits only when you ask. Each milestone ends with an "as built: deviations" section here.
+
+---
+
+## 7. Risks
+
+| Risk | What we do |
+|---|---|
+| The browser build fails for a reason not visible in the source | M33 finds out first, before anything else is built |
+| Hidden tabs drop out of games | measured in M33; a worker is the fallback. Phones may still freeze the page, so quick reconnect matters more |
+| A game with one app player ends if that player leaves for good | agreed limit. The guide tells games to warn players; the SDK reports the ending clearly |
+| Free relays slow down, change or go away during development | automated tests do not depend on them. They only officially support the latest Iroh release, which 1.7.0 is today |
+| Browser games use more relay data than app games | measured in M37 and M39 before the server is sized |
+| Changing the shared runtime breaks desktop or Android | their existing tests run unedited at every milestone |
+| Safari differs from Chrome | tested by hand on your iPhone and Mac in M37, not automatically |
+
+---
+
+## 8. Next
+
+1. Open the pull request when the owner asks: the new CI job runs only then.
+2. Answer **Q-1**, which M35 needs.

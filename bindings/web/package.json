@@ -1,0 +1,13 @@
+{
+  "name": "turnnet-web-tests",
+  "private": true,
+  "description": "Chrome tests of the TurnNet browser build. The published SDK package comes in M38.",
+  "type": "module",
+  "scripts": {
+    "build": "./build.sh",
+    "test": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.66.1"
+  }
+}

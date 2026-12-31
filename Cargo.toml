@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["core", "sim", "iroh", "peer", "bindings/ffi"]
+members = ["core", "sim", "iroh", "peer", "bindings/ffi", "bindings/web"]
 
 [workspace.package]
 version = "0.1.0"
@@ -9,6 +9,15 @@ rust-version = "1.91"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/themane/turnnet"
 publish = false
+
+# The browser download (web plan M34): size before speed.
+[profile.web]
+inherits = "release"
+opt-level = "s"
+lto = true
+codegen-units = 1
+# Keeps the target-features section, which wasm-bindgen reads.
+strip = "debuginfo"
 
 [workspace.dependencies]
 prost = "0.14"
@@ -25,6 +34,8 @@ tokio = { version = "1", features = ["rt", "macros", "time", "sync"] }
 # M14 (Decisions LAN-003, LAN-007, DEP-M14): Local LAN discovery.
 iroh-mdns-address-lookup = "0.6"
 futures-core = "0.3"
+# Web plan Q-2: Tokio natively, the page's timers and tasks in a browser.
+n0-future = "0.3.2"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
