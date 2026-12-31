@@ -85,7 +85,8 @@ dependencies {
 
 The library's manifest already asks for `INTERNET`, `ACCESS_NETWORK_STATE`,
 `CHANGE_WIFI_MULTICAST_STATE` and `ACCESS_LOCAL_NETWORK`. Same room needs
-the game to declare more (the sample app's manifest shows them). Release
+the game to declare more: copy them from the sample app's manifest, with
+their `neverForLocation` flags (Nearby finds nobody without them). Release
 builds may shrink with R8 (`isMinifyEnabled = true`): the AAR brings the
 rules that keep JNA and the bindings. Without those rules a shrunk app fails
 at its first TurnNet call (`UnsatisfiedLinkError` in `com.sun.jna.Pointer`).

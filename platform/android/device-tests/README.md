@@ -77,6 +77,12 @@ TN_ROOM=aware platform/android/device-tests/sameroom.sh         # Wi-Fi Aware
 N=3 platform/android/device-tests/sameroom.sh host-death        # the first 3 devices only
 ```
 
+**The spike without a computer.** Install the sample app on every phone, allow
+its permissions, turn Bluetooth and Wi-Fi on, and tap **Nearby spike (2 min)**
+on all of them within a few seconds. Keep the app open. When `SPIKE_DONE`
+appears, tap **Copy log** and send each phone's text. `SPIKE_BLOCKED` says
+what to fix first (permissions, Bluetooth, location on Android 12 and older).
+
 | Run | Pass when |
 |---|---|
 | `nearby-spike.sh` | Every phone's `SPIKE_DONE` shows `max` = phones − 1 and `out_of_order=0`. Send the `SPIKE_*` lines of every phone to the owner, with the models and Android versions. If a phone cannot hold phones − 1 connections, same-room games of that size are not trusted until the owner decides (plan §6). |

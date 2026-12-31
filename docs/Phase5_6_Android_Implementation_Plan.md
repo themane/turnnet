@@ -434,6 +434,7 @@ Until it runs, the mesh-size limit of plan §6 stays open. Same-room games large
 - **Permissions:** `TurnNetPermissions.requiredForSameRoom(kind, sdk)`:
   - Nearby: Bluetooth scan/advertise/connect and nearby Wi-Fi from API 33, fine location before 33, coarse location before 29;
   - Wi-Fi Aware: nearby Wi-Fi from API 33, fine location before.
+  - Corrected on 2026-12-29: see "Same-room permissions as built" at the end.
   
   The library's manifest does not declare them, so a LAN-only game does not ask for Bluetooth or location; the sample app declares them.
 - **The fake Nearby network** (`dev.turnnet.testing.FakeNearby`) follows Nearby as the adapter relies on it: endpoint ids, endpoint info, one connection per pair, accept on both sides, a BYTES limit, stream ids known to both sides, `onDisconnected` only on the side that did not hang up. Faults: reordering, a connection cap, dropped connections, death.
@@ -642,3 +643,29 @@ This also covers the two suites skipped at the M28 checkpoint (`offline`, `inter
 
 - **A race in `turnnet-iroh` (since M20):** the driver reported "stopped" before closing its command channel. So a `command()` sent right after `is_stopped()` turned true could return `Ok` and be lost unread, instead of failing with `SessionClosed`. The driver now closes the channel first. Found by `control.rs::split_handle_commands_and_events` on the CI runner. Pinned to one CPU here, that test failed 40 of 40 runs before the fix and 0 of 40 after.
 - **The `kotlin-android` job's setup:** `android-actions/setup-android@v3` installs `tools platform-tools` by default, and current cmdline-tools have no `tools` package. It now installs `platform-tools` only.
+
+## Same-room permissions as built (2026-12-29)
+
+Found by the Ludo game with Google's real Nearby on two emulators; fixed with the owner's go-ahead. No Rust or wire change, and no new API: `TurnNetPermissions.requiredForSameRoom` returns more permissions than before.
+
+**Gaps fixed**
+
+- **`neverForLocation`:** the sample app's manifest declared `BLUETOOTH_SCAN` and `NEARBY_WIFI_DEVICES` without `android:usesPermissionFlags="neverForLocation"`. On Android 13 and 17, Google then refused to search or advertise with `MISSING_PERMISSION_ACCESS_COARSE_LOCATION`. TurnNet's adapter does not see that refusal, so the game just found nobody.
+- **Coarse location:** Android 12 (API 31 and 32) ignores a request for the fine location without the coarse one, so both are asked for. Google's list has both for Nearby on API 29 and 30 too. The sample declares the coarse one up to API 32.
+- **`ACCESS_LOCAL_NETWORK`** is now also asked for in the same room from Android 17. Google requires it for Nearby over Wi-Fi. For Wi-Fi Aware it is a precaution: Android's documentation guards all local traffic and names no exception for it. It is in the same permission group as the others, so the player gets no extra question.
+
+**For games that already play in the same room:** copy these manifest lines again. An app that still declares `ACCESS_COARSE_LOCATION` only up to API 28 now reports `PERMISSIONS` for Nearby on Android 10 to 12.
+
+**Tested**
+
+| Check | Before | After |
+|---|---|---|
+| `nearby-spike.sh`, emulators with Android 13 and 17 | 0 connections, Google's refusal in the system log | connected, 200 of 200 messages each way, in order |
+| `sameroom.sh play discover restart transfer`, the same two | not run | 4 passed |
+| Permission questions of the sample app, answered by hand | not run | one question on each; everything granted |
+| `RulesTest` (3 new tests; one checks the sample's manifest against the permission list for API 26 to 37) | the 3 new ones fail | 6 passed |
+| Instrumented tests, Android 13 and 17 | | 9 passed on each |
+
+`cargo fmt`, `clippy`, `cargo test --workspace` (420 passed, and 417 with `unredacted-debug`) and `:turnnet-kotlin:test` (80 passed) also pass.
+
+**Not tested:** Android 10 to 12 (no emulator for them here; that part follows Google's and Android's documentation), Wi-Fi Aware, and real phones.

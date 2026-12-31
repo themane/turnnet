@@ -24,8 +24,7 @@ object TurnNetPermissions {
      * need it, so it is asked for too.
      */
     fun required(profile: PlayProfile, sdk: Int = Build.VERSION.SDK_INT): List<String> = when (profile) {
-        PlayProfile.LOCAL_LAN, PlayProfile.INTERNET ->
-            if (sdk >= LOCAL_NETWORK_SDK) listOf(ACCESS_LOCAL_NETWORK) else emptyList()
+        PlayProfile.LOCAL_LAN, PlayProfile.INTERNET -> localNetwork(sdk)
         // Same room: see requiredForSameRoom (it depends on the transport).
         PlayProfile.SAME_ROOM -> emptyList()
     }
@@ -40,17 +39,31 @@ object TurnNetPermissions {
      * Bluetooth or location); an app that plays in the same room declares
      * them, with `ACCESS_WIFI_STATE` and `CHANGE_WIFI_STATE`, and on API ≤ 30
      * `BLUETOOTH` and `BLUETOOTH_ADMIN` (see the sample app's manifest).
+     *
+     * Declare `BLUETOOTH_SCAN` and `NEARBY_WIFI_DEVICES` with
+     * `android:usesPermissionFlags="neverForLocation"`. Without it, Android 13
+     * and newer want the location permission as well: Nearby then refuses to
+     * search and says so only in the system log, so the game finds nobody.
      */
     fun requiredForSameRoom(kind: SameRoomKind, sdk: Int = Build.VERSION.SDK_INT): List<String> = when (kind) {
         SameRoomKind.NEARBY -> when {
-            sdk >= 33 -> listOf(BLUETOOTH_SCAN, BLUETOOTH_ADVERTISE, BLUETOOTH_CONNECT, NEARBY_WIFI_DEVICES)
-            sdk >= 31 -> listOf(BLUETOOTH_SCAN, BLUETOOTH_ADVERTISE, BLUETOOTH_CONNECT, ACCESS_FINE_LOCATION)
-            sdk >= 29 -> listOf(ACCESS_FINE_LOCATION)
+            sdk >= 33 -> listOf(BLUETOOTH_SCAN, BLUETOOTH_ADVERTISE, BLUETOOTH_CONNECT, NEARBY_WIFI_DEVICES) + localNetwork(sdk)
+            sdk >= 31 -> listOf(BLUETOOTH_SCAN, BLUETOOTH_ADVERTISE, BLUETOOTH_CONNECT, ACCESS_FINE_LOCATION, ACCESS_COARSE_LOCATION)
+            sdk >= 29 -> listOf(ACCESS_FINE_LOCATION, ACCESS_COARSE_LOCATION)
             else -> listOf(ACCESS_COARSE_LOCATION)
         }
         // Wi-Fi Aware (M27): nearby-Wi-Fi permission from 33, location before.
-        SameRoomKind.WIFI_AWARE -> if (sdk >= 33) listOf(NEARBY_WIFI_DEVICES) else listOf(ACCESS_FINE_LOCATION)
+        SameRoomKind.WIFI_AWARE -> when {
+            sdk >= 33 -> listOf(NEARBY_WIFI_DEVICES) + localNetwork(sdk)
+            // Android 12 ignores a request for the fine location without the coarse one.
+            sdk >= 31 -> listOf(ACCESS_FINE_LOCATION, ACCESS_COARSE_LOCATION)
+            else -> listOf(ACCESS_FINE_LOCATION)
+        }
     }
+
+    /** Android 17 guards every local connection: Nearby over Wi-Fi, and Wi-Fi Aware's sockets. */
+    private fun localNetwork(sdk: Int): List<String> =
+        if (sdk >= LOCAL_NETWORK_SDK) listOf(ACCESS_LOCAL_NETWORK) else emptyList()
 
     fun missingForSameRoom(context: Context, kind: SameRoomKind): List<String> =
         requiredForSameRoom(kind).filter { context.checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
