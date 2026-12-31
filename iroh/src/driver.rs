@@ -7,7 +7,6 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use iroh::endpoint::Connection;
 use tokio::sync::{mpsc, watch};
@@ -22,6 +21,7 @@ use crate::discovery::{LanDiscovery, LanEvent};
 use crate::handle::{PathKind, PeerPath, Request, RuntimeDiagnostic, SessionHandle, Snapshot};
 use crate::platform::Presence;
 use crate::route::IrohRoute;
+use crate::rt::{Duration, Instant, JoinHandle, sleep_until as sleep_until_at, spawn};
 use crate::runtime::{Inner, close_code};
 use iroh::Watcher;
 use turnnet_core::ids::PeerId;
@@ -69,7 +69,7 @@ pub(crate) struct Driver {
     queued: VecDeque<Input>,
     last_head: Option<u64>,
     /// Writer tasks of links being closed gracefully.
-    closing: Vec<tokio::task::JoinHandle<()>>,
+    closing: Vec<JoinHandle<()>>,
     /// Events and diagnostics of the current step, sent after the snapshot.
     out_events: Vec<turnnet_core::session::SessionEvent>,
     out_diagnostics: Vec<RuntimeDiagnostic>,
@@ -109,7 +109,7 @@ impl Driver {
             // Same room: the adapter reports route changes as link events.
             Some(hub) => hub.attach(link_tx.clone()),
             None => {
-                tokio::spawn(watch_local_route(inner.clone(), route_tx));
+                spawn(watch_local_route(inner.clone(), route_tx));
             }
         }
         let last_head = core.info().map(|i| i.commit_index.get());
@@ -149,7 +149,7 @@ impl Driver {
             presence: Presence::default(),
             presence_sent: None,
         };
-        tokio::spawn(driver.run(initial, req_rx, route_rx));
+        spawn(driver.run(initial, req_rx, route_rx));
         SessionHandle {
             requests: req_tx,
             events: ev_rx,
@@ -171,7 +171,26 @@ impl Driver {
             if self.core.state() == SessionState::Ended {
                 break true;
             }
+            // A hidden browser tab gets its timers late, but messages on time:
+            // whatever woke this loop, run a tick that is already due (web
+            // plan P-5).
+            if self
+                .core
+                .next_deadline()
+                .is_some_and(|m| m <= self.clock.now())
+            {
+                self.input(Input::Tick);
+                if self.core.state() == SessionState::Ended {
+                    break true;
+                }
+            }
             let deadline = self.core.next_deadline().map(|m| self.clock.instant_at(m));
+            #[cfg(test)]
+            let deadline = deadline.map(|t| {
+                self.inner
+                    .like_browser
+                    .fires(self.clock.instant_at(Millis(0)), t)
+            });
             let refresh = self.lan.next_refresh();
             let invite_deadline = self.invite_deadline;
             let inner = self.inner.clone();
@@ -421,7 +440,7 @@ impl Driver {
         let inner = self.inner.clone();
         let tx = self.link_tx.clone();
         let limits = self.link_limits();
-        tokio::spawn(async move {
+        spawn(async move {
             let res = match inner.dial(&req.route).await {
                 Ok(conn) => open_control(conn)
                     .await
@@ -447,7 +466,7 @@ impl Driver {
         let link = self.alloc_link();
         let tx = self.link_tx.clone();
         let limits = self.link_limits();
-        tokio::spawn(async move {
+        spawn(async move {
             // An accepted connection that never opens its control stream is
             // closed by `accept_control`; the core never hears of it.
             if let Some((c, s, r)) = accept_control(conn).await {
@@ -655,7 +674,9 @@ async fn watch_local_route(inner: Arc<Inner>, tx: mpsc::Sender<RouteDescriptor>)
 
 async fn sleep_until(at: Option<Instant>) {
     match at {
-        Some(t) => tokio::time::sleep_until(t.into()).await,
+        // In a browser both sides are the same clock type.
+        #[cfg_attr(target_family = "wasm", allow(clippy::useless_conversion))]
+        Some(t) => sleep_until_at(t.into()).await,
         None => std::future::pending().await,
     }
 }

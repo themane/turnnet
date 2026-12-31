@@ -7,7 +7,6 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
 
 use bytes::Bytes;
 use iroh::endpoint::{Connection, ConnectionError, ReadError, RecvStream, SendStream, VarInt};
@@ -17,6 +16,7 @@ use turnnet_core::session::{CloseReason, ConnectId, LinkDownReason, LinkId, Tran
 
 use crate::handle::LinkLoss;
 use crate::route::identity_of;
+use crate::rt::{Duration, JoinHandle, JoinSet, spawn, timeout};
 use crate::runtime::close_code;
 
 /// Largest chunk handed to the core in one `Input::Frame`.
@@ -85,7 +85,7 @@ impl Writer {
     }
 
     /// Flushes and closes; an Iroh link returns its flushing task.
-    pub(crate) fn close(self, reason: CloseReason) -> Option<tokio::task::JoinHandle<()>> {
+    pub(crate) fn close(self, reason: CloseReason) -> Option<JoinHandle<()>> {
         match self {
             Self::Iroh(w) => w.close(reason),
             Self::Platform(w) => {
@@ -139,7 +139,7 @@ pub(crate) struct LinkWriter {
     limit: usize,
     conn: Connection,
     /// The writer task; finishes after a close has flushed.
-    task: Option<tokio::task::JoinHandle<()>>,
+    task: Option<JoinHandle<()>>,
 }
 
 impl std::fmt::Debug for WriteOp {
@@ -201,7 +201,7 @@ impl LinkWriter {
     /// Writes everything queued so far, then closes the link. The returned
     /// task finishes once that is done (at most [`CLOSE_FLUSH`] after the
     /// last frame is written).
-    pub(crate) fn close(mut self, reason: CloseReason) -> Option<tokio::task::JoinHandle<()>> {
+    pub(crate) fn close(mut self, reason: CloseReason) -> Option<JoinHandle<()>> {
         let _ = self.tx.send(WriteOp::Close(reason));
         self.task.take()
     }
@@ -255,7 +255,7 @@ pub(crate) async fn start_link(
     } = limits;
     let (tx, rx) = mpsc::unbounded_channel();
     let pending = Arc::new(AtomicUsize::new(0));
-    let task = tokio::spawn(write_loop(conn.clone(), send, rx, pending.clone()));
+    let task = spawn(write_loop(conn.clone(), send, rx, pending.clone()));
     let writer = LinkWriter {
         tx,
         pending,
@@ -274,13 +274,13 @@ pub(crate) async fn start_link(
         conn.close(VarInt::from_u32(close_code::REFUSED), b"");
         return;
     }
-    tokio::spawn(accept_streams(
+    spawn(accept_streams(
         conn.clone(),
         link,
         events.clone(),
         max_stream_bytes,
     ));
-    tokio::spawn(read_loop(recv, link, events));
+    spawn(read_loop(recv, link, events));
 }
 
 /// Opens the control stream of a dialed connection (the dialer opens it).
@@ -296,7 +296,7 @@ pub(crate) async fn open_control(
 pub(crate) async fn accept_control(
     conn: Connection,
 ) -> Option<(Connection, SendStream, RecvStream)> {
-    match tokio::time::timeout(ACCEPT_STREAM_TIMEOUT, conn.accept_bi()).await {
+    match timeout(ACCEPT_STREAM_TIMEOUT, conn.accept_bi()).await {
         Ok(Ok((s, r))) => Some((conn, s, r)),
         _ => {
             conn.close(VarInt::from_u32(close_code::REFUSED), b"no stream");
@@ -311,7 +311,7 @@ async fn write_loop(
     mut rx: mpsc::UnboundedReceiver<WriteOp>,
     pending: Arc<AtomicUsize>,
 ) {
-    let mut streams = tokio::task::JoinSet::new();
+    let mut streams = JoinSet::new();
     while let Some(op) = rx.recv().await {
         match op {
             WriteOp::Stream(id, frame) => {
@@ -334,12 +334,12 @@ async fn write_loop(
             }
             WriteOp::Close(reason) => {
                 // State streams already handed out finish first.
-                let _ = tokio::time::timeout(CLOSE_FLUSH, async {
+                let _ = timeout(CLOSE_FLUSH, async {
                     while streams.join_next().await.is_some() {}
                 })
                 .await;
                 if send.finish().is_ok() {
-                    let _ = tokio::time::timeout(CLOSE_FLUSH, send.stopped()).await;
+                    let _ = timeout(CLOSE_FLUSH, send.stopped()).await;
                 }
                 let code = match reason {
                     CloseReason::Done | CloseReason::Replaced => close_code::NORMAL,
@@ -361,7 +361,7 @@ async fn write_stream(conn: &Connection, id: TransferId, frame: &[u8]) -> Result
     s.write_all(&id.0).await.map_err(|_| ())?;
     s.write_all(frame).await.map_err(|_| ())?;
     s.finish().map_err(|_| ())?;
-    let _ = tokio::time::timeout(CLOSE_FLUSH, s.stopped()).await;
+    let _ = timeout(CLOSE_FLUSH, s.stopped()).await;
     Ok(())
 }
 
@@ -376,7 +376,7 @@ async fn accept_streams(
     while let Ok(mut r) = conn.accept_uni().await {
         let conn = conn.clone();
         let events = events.clone();
-        tokio::spawn(async move {
+        spawn(async move {
             let mut id = [0u8; 16];
             if r.read_exact(&mut id).await.is_err() {
                 return;

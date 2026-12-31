@@ -20,13 +20,18 @@
 //!
 //! The normal run covers 48 seeds (every player count); the 1 000-seed soak
 //! is `--ignored` (D17). A failing seed is added to `REGRESSIONS`.
+//!
+//! A second set (M34) mixes in join-only players on Internet timers, as
+//! browser players are: some devices cannot host, and a device may be
+//! suspended for up to 3 minutes. There a session may also end with
+//! `NoEligibleHost`, and a join-only player must never host.
 
 mod common;
 use common::*;
 use rand_chacha::ChaCha8Rng;
 use rand_core::{RngCore, SeedableRng};
 use std::collections::BTreeSet;
-use turnnet_core::config::{SessionConfig, StaleActionPolicy};
+use turnnet_core::config::{PlayProfile, SessionConfig, StaleActionPolicy};
 use turnnet_core::ids::ActionId;
 use turnnet_core::session::{Command, Lifecycle, SessionEndReason, SessionState};
 use turnnet_sim::{Faults, NodeId, SimWorld};
@@ -48,6 +53,8 @@ const REGRESSIONS: &[u64] = &[
 #[derive(Debug)]
 struct Device {
     node: NodeId,
+    /// Whether it may become host.
+    capable: bool,
     alive: bool,
     /// Cut off, killed or restarted at some point (may legitimately end).
     disturbed: bool,
@@ -61,6 +68,8 @@ pub struct Outcome {
     pub moves: usize,
     pub kills: usize,
     pub splits: usize,
+    pub suspended: usize,
+    pub no_host_left: usize,
 }
 
 struct Chaos {
@@ -70,6 +79,8 @@ struct Chaos {
     moves: Vec<(NodeId, ActionId)>,
     /// A split lasted long enough for both sides to elect a host.
     long_split: bool,
+    /// Join-only players and suspended devices (M34).
+    mixed: bool,
     out: Outcome,
 }
 
@@ -255,6 +266,50 @@ impl Chaos {
         self.w.clear_faults();
     }
 
+    /// Suspends one device, as a phone suspends a hidden page. Its links
+    /// break after the QUIC idle timeout.
+    fn suspend(&mut self) {
+        let live = self.live();
+        if live.len() < 2 {
+            return;
+        }
+        let d = live[self.pick(live.len())];
+        let n = self.devices[d].node;
+        let rest: Vec<NodeId> = live
+            .iter()
+            .map(|&i| self.devices[i].node)
+            .filter(|m| *m != n)
+            .collect();
+        let ms = self.range(5_000, 180_000);
+        if trace() {
+            eprintln!("  suspend {n:?} for {ms} ms");
+        }
+        self.devices[d].disturbed = true;
+        if ms > 15_000 {
+            // A suspended host is replaced; the rest may also have to end.
+            for &i in &live {
+                self.devices[i].disturbed = true;
+            }
+            self.long_split = true;
+        }
+        self.w.freeze(n);
+        self.w.run_for(ms.min(30_000));
+        if ms > 30_000 {
+            self.w.partition(&[&[n], &rest]);
+            self.w.run_for(ms - 30_000);
+            self.w.heal();
+        }
+        self.w.thaw(n);
+        self.out.suspended += 1;
+    }
+
+    /// Only players who can host ever do (web plan P-3).
+    fn no_join_only_host(&self) {
+        for d in self.devices.iter().filter(|d| !d.capable) {
+            assert!(!self.w.node(d.node).core.is_host(), "{:?} hosts", d.node);
+        }
+    }
+
     fn nodes(&self, idx: &[usize]) -> Vec<NodeId> {
         idx.iter().map(|&i| self.devices[i].node).collect()
     }
@@ -265,24 +320,33 @@ fn trace() -> bool {
     std::env::var_os("CHAOS_TRACE").is_some()
 }
 
-fn run(seed: u64) -> Outcome {
+fn run(seed: u64, mixed: bool) -> Outcome {
     let players = 2 + (seed % 7) as u32;
     let advisory = seed % 2 == 1;
-    let (w, nodes) = session_with(seed, players, |_| SessionConfig {
+    // Mixed: the host alone, or every other player too, can host.
+    let capable = |i: usize| !mixed || i == 0 || (seed / 7 % 2 == 1 && i.is_multiple_of(2));
+    let (w, nodes) = session_with(seed, players, |i| SessionConfig {
+        host_capable: capable(i),
         stale_action_policy: if advisory {
             StaleActionPolicy::Advisory
         } else {
             StaleActionPolicy::Reject
         },
-        ..Default::default()
+        ..if mixed {
+            SessionConfig::for_profile(PlayProfile::Internet)
+        } else {
+            SessionConfig::default()
+        }
     });
     let mut c = Chaos {
         w,
         rng: ChaCha8Rng::seed_from_u64(seed ^ 0xC4A0_5EED),
         devices: nodes
             .iter()
-            .map(|&node| Device {
+            .enumerate()
+            .map(|(i, &node)| Device {
                 node,
+                capable: capable(i),
                 alive: true,
                 disturbed: false,
                 background: false,
@@ -290,6 +354,7 @@ fn run(seed: u64) -> Outcome {
             .collect(),
         moves: Vec::new(),
         long_split: false,
+        mixed,
         out: Outcome::default(),
     };
     c.save_blobs();
@@ -313,12 +378,14 @@ fn run(seed: u64) -> Outcome {
             4 => c.restart_one(),
             5 => c.split(true),
             6 => c.split(false),
+            7 if c.mixed => c.suspend(),
             7 => c.lifecycle(),
             8 => c.noise(),
             _ => c.save_blobs(),
         }
         let gap = c.range(0, 5_000);
         c.w.run_for(gap);
+        c.no_join_only_host();
     }
 
     // Heal everything and bring every device back.
@@ -355,6 +422,7 @@ fn run(seed: u64) -> Outcome {
             break;
         }
         c.w.run_for(1_000);
+        c.no_join_only_host();
     }
     c.w.forget_split();
     // Let the checker see every pair again for a while.
@@ -399,14 +467,21 @@ fn run(seed: u64) -> Outcome {
         match state(&c.w, d.node) {
             SessionState::Ended => {
                 let r = ended(&c.w, d.node);
+                let no_host = mixed && r == Some(SessionEndReason::NoEligibleHost);
                 assert!(
-                    matches!(
-                        r,
-                        Some(SessionEndReason::NoSurvivors | SessionEndReason::ReconnectFailed)
-                    ),
+                    no_host
+                        || matches!(
+                            r,
+                            Some(SessionEndReason::NoSurvivors | SessionEndReason::ReconnectFailed)
+                        ),
                     "seed {seed}: device {i} ended with {r:?}"
                 );
-                assert!(d.disturbed, "seed {seed}: undisturbed device {i} ended");
+                c.out.no_host_left += usize::from(no_host);
+                // Losing the only player who can host ends it for everyone.
+                assert!(
+                    d.disturbed || no_host,
+                    "seed {seed}: undisturbed device {i} ended"
+                );
                 c.out.ended += 1;
             }
             SessionState::AuthorityConflict => {
@@ -444,20 +519,22 @@ fn run(seed: u64) -> Outcome {
     c.out
 }
 
-fn sweep(seeds: impl Iterator<Item = u64>) {
+fn sweep(seeds: impl Iterator<Item = u64>, mixed: bool) {
     let mut total = Outcome::default();
     let mut runs = 0;
     for seed in seeds {
         if trace() {
             eprintln!("chaos seed {seed}");
         }
-        let o = run(seed);
+        let o = run(seed, mixed);
         runs += 1;
         total.fenced += o.fenced;
         total.ended += o.ended;
         total.moves += o.moves;
         total.kills += o.kills;
         total.splits += o.splits;
+        total.suspended += o.suspended;
+        total.no_host_left += o.no_host_left;
     }
     println!("chaos: {runs} runs, {total:?}");
 }
@@ -467,16 +544,28 @@ fn sweep(seeds: impl Iterator<Item = u64>) {
 #[ignore = "debug helper"]
 fn one() {
     let seed = std::env::var("CHAOS_SEED").map_or(80_000, |s| s.parse().unwrap());
-    run(seed);
+    run(seed, std::env::var_os("CHAOS_MIXED").is_some());
 }
 
 #[test]
 fn chaos_schedules() {
-    sweep((80_000..80_048).chain(REGRESSIONS.iter().copied()));
+    sweep((80_000..80_048).chain(REGRESSIONS.iter().copied()), false);
+}
+
+/// M34: the same with join-only players and suspended devices.
+#[test]
+fn chaos_schedules_with_join_only_players() {
+    sweep(84_000..84_056, true);
+}
+
+#[test]
+#[ignore = "soak: 1 000 seeds with join-only players (M34)"]
+fn chaos_soak_with_join_only_players() {
+    sweep(85_000..86_000, true);
 }
 
 #[test]
 #[ignore = "soak: 1 000 seeds (D17)"]
 fn chaos_soak() {
-    sweep(81_000..82_000);
+    sweep(81_000..82_000, false);
 }

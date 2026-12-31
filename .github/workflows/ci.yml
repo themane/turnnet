@@ -73,3 +73,43 @@ jobs:
       # published SDK (desktop app plays a game; Android release APK with R8).
       - name: SDK packaging (consumer check)
         run: platform/consumer-check/check.sh
+
+  # Web plan Q-3 (M34): the browser build and its tests in real Chrome, next
+  # to desktop players, through a relay on the runner.
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # clang and llvm-ar compile the C code in Iroh's crypto library.
+      - name: Install protoc, clang and llvm
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler clang llvm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            . -> target/web
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: bindings/web/package-lock.json
+      # Must equal the version in Cargo.lock; build.sh checks it.
+      - name: Install wasm-bindgen
+        run: >-
+          cargo install --locked wasm-bindgen-cli --version
+          "$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/version = "\(.*\)"/\1/p')"
+      - name: Install the relay server
+        run: cargo install --locked iroh-relay --version 1.7.0 --features server --root target/iroh-relay
+      - name: Lint the browser build
+        run: >-
+          cargo clippy -p turnnet-iroh -p turnnet-web --lib
+          --target wasm32-unknown-unknown -- -D warnings
+      - run: cargo build --release -p turnnet-peer
+      - run: bindings/web/build.sh
+      - name: Chrome tests
+        working-directory: bindings/web
+        run: npm ci && npx playwright test

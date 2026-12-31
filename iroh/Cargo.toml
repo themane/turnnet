@@ -11,15 +11,24 @@ publish.workspace = true
 [dependencies]
 turnnet-core = { path = "../core" }
 iroh.workspace = true
-tokio.workspace = true
-iroh-mdns-address-lookup.workspace = true
-# Only the `Stream` trait, to read the mDNS event stream (DEP-M14).
-futures-core.workspace = true
+n0-future.workspace = true
 prost.workspace = true
 bytes.workspace = true
 thiserror.workspace = true
 # OsRng for ids, reconnect secrets and invite capabilities.
 rand_core = { workspace = true, features = ["os_rng"] }
+# Only what works everywhere: channels and `select!`.
+tokio = { version = "1", features = ["macros", "sync"] }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+tokio.workspace = true
+iroh-mdns-address-lookup.workspace = true
+# Only the `Stream` trait, to read the mDNS event stream (DEP-M14).
+futures-core.workspace = true
+
+# Web plan: `OsRng` reads the browser's `crypto.getRandomValues`.
+[target.'cfg(target_family = "wasm")'.dependencies]
+getrandom = { version = "0.3.4", features = ["wasm_js"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread"] }

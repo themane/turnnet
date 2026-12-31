@@ -1,0 +1,29 @@
+[package]
+name = "turnnet-web"
+description = "TurnNet V2 for browser players: join and play INTERNET games (docs/Web_Implementation_Plan.md)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+# Everything is browser-only: on other targets this crate is empty.
+[target.'cfg(target_family = "wasm")'.dependencies]
+turnnet-core = { path = "../../core" }
+turnnet-iroh = { path = "../../iroh" }
+tokio = { version = "1", features = ["sync"] }
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+
+# As in turnnet-ffi: only generated code may contain `unsafe`.
+[lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

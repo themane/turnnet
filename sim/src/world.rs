@@ -171,6 +171,8 @@ pub struct SimWorld {
     stream_faults: StreamFaults,
     streams_sent: u64,
     streams_dropped: u64,
+    /// Suspended nodes, with what arrived for them meanwhile, in order.
+    frozen: BTreeMap<NodeId, Vec<Input>>,
 }
 
 fn identity(id: NodeId) -> TransportIdentity {
@@ -233,6 +235,7 @@ impl SimWorld {
             stream_faults: StreamFaults::default(),
             streams_sent: 0,
             streams_dropped: 0,
+            frozen: BTreeMap::new(),
         }
     }
 
@@ -702,6 +705,26 @@ impl SimWorld {
         self.scanning.remove(&node);
     }
 
+    /// Suspends `node` as a phone suspends a hidden browser page: its timers
+    /// do not run and it handles nothing, but its links stay up and what
+    /// arrives waits. The others notice only its silence.
+    pub fn freeze(&mut self, node: NodeId) {
+        self.frozen.entry(node).or_default();
+    }
+
+    /// Resumes a frozen node: first the timers that are overdue, then
+    /// everything that arrived meanwhile, as the Iroh driver does (web plan
+    /// P-5).
+    pub fn thaw(&mut self, node: NodeId) {
+        let Some(held) = self.frozen.remove(&node) else {
+            return;
+        };
+        self.schedule(self.now, Ev::Wake { node });
+        for input in held {
+            self.schedule(self.now, Ev::Deliver { node, input });
+        }
+    }
+
     // ---- running ----
 
     /// Processes the next event. Returns `false` when the queue is empty.
@@ -713,7 +736,12 @@ impl SimWorld {
         self.now = self.now.max(at);
         self.steps += 1;
         match ev {
-            Ev::Deliver { node, input } => self.deliver(node, input),
+            Ev::Deliver { node, input } => match self.frozen.get_mut(&node) {
+                Some(held) => held.push(input),
+                None => self.deliver(node, input),
+            },
+            // A frozen node's timers do not run; `thaw` runs what is due.
+            Ev::Wake { node } if self.frozen.contains_key(&node) => {}
             Ev::Wake { node } => self.wake(node),
         }
         if let Err(e) = invariants::check(&mut self.nodes, &mut self.invariants, self.now) {

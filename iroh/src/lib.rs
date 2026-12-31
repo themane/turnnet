@@ -7,11 +7,13 @@
 //! `docs/Phase2_3_Implementation_Plan.md` and `docs/Phase4_Implementation_Plan.md`.
 
 mod conn;
+#[cfg_attr(target_family = "wasm", path = "discovery_web.rs")]
 pub mod discovery;
 mod driver;
 pub mod handle;
 pub mod platform;
 pub mod route;
+mod rt;
 pub mod runtime;
 
 pub use handle::{

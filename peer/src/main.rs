@@ -60,6 +60,9 @@
 //!         [--relay URL]...  Internet profile with these relays (repeatable, M17);
 //!                           `--relay n0`: n0's public relays (development only)
 //!         [--invite-wait MS] Internet: how long an invite waits for the relay
+//! host:   [--invite-only true]  nobody joins without a valid invite
+//!         [--invite-ttl MS]  the invite expires this long after it is made
+//!         [--invite-revoked true]  the invite is revoked before it is printed
 //!
 //! `--app` sets the app id (default the counter app); `--name` the host's
 //! display metadata, shown to discovering clients. `discover` joins the
@@ -69,7 +72,7 @@ use std::io::Write;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use turnnet_core::config::{ClientOptions, CreateSessionOptions, PlayProfile};
+use turnnet_core::config::{ClientOptions, CreateSessionOptions, JoinPolicy, PlayProfile};
 use turnnet_core::ids::PeerId;
 use turnnet_core::invite::{InviteOptions, TurnNetInvite};
 use turnnet_core::membership::MemberStatus;
@@ -123,6 +126,9 @@ struct Args {
     /// Internet profile with these relays (empty: Local LAN).
     relays: Vec<String>,
     invite_wait_ms: Option<u64>,
+    invite_ttl_ms: Option<u64>,
+    invite_revoked: bool,
+    invite_only: bool,
     /// Extra relay root certificates (DER files).
     relay_certs: Vec<String>,
 }
@@ -195,6 +201,9 @@ fn parse() -> Result<Args, String> {
         alpn: Vec::new(),
         relays: Vec::new(),
         invite_wait_ms: None,
+        invite_ttl_ms: None,
+        invite_revoked: false,
+        invite_only: false,
         relay_certs: Vec::new(),
     };
     while let Some(flag) = it.next() {
@@ -223,6 +232,11 @@ fn parse() -> Result<Args, String> {
             "--relay" => a.relays.push(v),
             "--relay-cert" => a.relay_certs.push(v),
             "--invite-wait" => a.invite_wait_ms = Some(v.parse().map_err(|_| "bad --invite-wait")?),
+            "--invite-ttl" => a.invite_ttl_ms = Some(v.parse().map_err(|_| "bad --invite-ttl")?),
+            "--invite-only" => a.invite_only = v.parse().map_err(|_| "bad --invite-only")?,
+            "--invite-revoked" => {
+                a.invite_revoked = v.parse().map_err(|_| "bad --invite-revoked")?
+            }
             "--move-delay" => {
                 a.move_delay = Duration::from_millis(v.parse().map_err(|_| "bad --move-delay")?)
             }
@@ -378,20 +392,31 @@ async fn run(a: &Args) -> Result<String, String> {
     let mut h = match a.role {
         Role::Host => {
             let opts = CreateSessionOptions {
+                join_policy: if a.invite_only {
+                    JoinPolicy::RequireCapability
+                } else {
+                    JoinPolicy::Open
+                },
                 max_players: a.players,
                 initial_game_state: b"init".to_vec(),
                 app_id: a.app.clone(),
                 display_metadata: a.name.clone(),
                 play_profile: a.play_profile(),
-                ..Default::default()
             };
             let mut h = rt
                 .create_session(opts, game, policy)
                 .await
                 .map_err(|e| e.to_string())?;
-            h.command(Command::CreateInvite(InviteOptions::default()))
-                .map_err(|e| e.to_string())?;
+            h.command(Command::CreateInvite(InviteOptions {
+                ttl_ms: a.invite_ttl_ms,
+                ..InviteOptions::default()
+            }))
+            .map_err(|e| e.to_string())?;
             let invite = invite_or_not_ready(&mut h).await?;
+            if a.invite_revoked {
+                h.command(Command::RevokeInvite(invite.invite_id))
+                    .map_err(|e| e.to_string())?;
+            }
             let text = hex(&invite.encode());
             if let Some(path) = &a.invite_out {
                 write_atomic(path, text.as_bytes())?;

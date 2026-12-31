@@ -14,7 +14,7 @@ primary_platforms:
   - android
   - ios
   - desktop  # PLAT-001 (2026-12-22)
-web_support: out_of_scope_v2
+web_support: join_only_internet_only  # PLAT-002 (2026-12-31), planned in Web_Implementation_Plan.md
 documentation_format: markdown
 ---
 
@@ -39,7 +39,7 @@ V2 keeps the V1 session model—authoritative host, deterministic host migration
 |---|---|---|
 | SCOPE-001 | Build an engine-agnostic networking/session harness for casual, low-bandwidth, turn-based multiplayer games. | **Required** |
 | SCOPE-002 | Support 2-8 players inclusive. Never assume exactly four players. | **Required** |
-| SCOPE-003 | Android and iOS are V2 target platforms. Browser/web support is out of scope. **Extended by PLAT-001 (2026-12-22): desktop apps are supported too.** | **Required** |
+| SCOPE-003 | Android and iOS are V2 target platforms. Browser/web support is out of scope. **Extended by PLAT-001 (2026-12-22): desktop apps are supported too. Amended by PLAT-002 (2026-12-31): browser players may join `INTERNET` games, but never host.** | **Required** |
 | SCOPE-004 | Every participating app contains both host and client capability. Any eligible peer may become host. | **Required** |
 | SCOPE-005 | No game-state backend, account service, matchmaking service, or authoritative cloud server is required. | **Required** |
 | SCOPE-006 | Host migration remains a V2 requirement. | **Required** |
@@ -258,7 +258,7 @@ V2 keeps the V1 session model—authoritative host, deterministic host migration
 
 ## 20. Explicit V2 non-goals
 
-- Browser/web client.
+- Browser hosting, and browser play in the `LOCAL_LAN` and same-room profiles (joining `INTERNET` games from a browser is in scope since PLAT-002).
 - Dedicated matchmaking backend.
 - Account/login service.
 - Cloud-authoritative game state.
@@ -494,7 +494,7 @@ Asked of the owner after Phase 4 (M19) and NET-014. Plan: `Phase5_6_Android_Impl
 
 | ID | Decision | Status |
 |---|---|---|
-| ROAD-005 | **One Android plan for Phases 5 and 6** (amends ROAD-004). After Phase 4 the order is: Phase 5 for Android (C ABI and bindings, Kotlin SDK, Android Iroh/JNI and network lifecycle, real-device tests on `LOCAL_LAN` and `INTERNET`) → Phase 6 for Android (platform link seam, Google Nearby `P2P_CLUSTER`, Wi-Fi Aware fallback, Android same-room device tests) → iOS (the rest of Phase 5, and Phase 6 on iOS and Android↔iOS) → Phase 7 (hardening). The two phases are planned together but built in that order, since the same-room adapters live in the Android SDK and need the Phase 5 layer. Chosen over planning Phase 5 alone first. iOS still needs a Mac (ROAD-002); no profile, platform or feature is removed (SCOPE-010). | **Required** |
+| ROAD-005 | **One Android plan for Phases 5 and 6** (amends ROAD-004). After Phase 4 the order is: Phase 5 for Android (C ABI and bindings, Kotlin SDK, Android Iroh/JNI and network lifecycle, real-device tests on `LOCAL_LAN` and `INTERNET`) → Phase 6 for Android (platform link seam, Google Nearby `P2P_CLUSTER`, Wi-Fi Aware fallback, Android same-room device tests) → iOS (the rest of Phase 5, and Phase 6 on iOS and Android↔iOS) → Phase 7 (hardening). The two phases are planned together but built in that order, since the same-room adapters live in the Android SDK and need the Phase 5 layer. Chosen over planning Phase 5 alone first. iOS still needs a Mac (ROAD-002); no profile, platform or feature is removed (SCOPE-010). **Amended by ROAD-006 (2026-12-31): browser players come before iOS.** | **Amended** |
 | PLAT-001 | **Desktop apps stay supported** (owner requirement, 2026-12-22; extends SCOPE-003). TurnNet supports desktop apps and Android now, and iOS in a later phase. Mobile work must not break desktop use: `turnnet-core` and `turnnet-iroh` change only by additions, their existing tests run unchanged, and every milestone passes the desktop checks (the four cargo checks, the in-process Iroh tests, the Docker LAN and Internet suites) before it counts as done. Desktop means **Linux, Windows and macOS**, for **Rust apps** (as today) and **Kotlin/JVM apps** (through the plain-JVM Kotlin module); no public C header for now (Plan Q-1, answered 2026-12-22). | **Required** |
 
 Answered by the owner for the Phase 5–6 Android plan (2026-12-22; `Phase5_6_Android_Implementation_Plan.md` §2):
@@ -519,3 +519,12 @@ Decided by the owner for game apps outside this repository (2026-12-22):
 | PKG-001 | **Game apps get the SDK from Maven local.** `turnnet-kotlin` and `turnnet-android` are published with Gradle's built-in `maven-publish` (`./gradlew publishToMavenLocal` in `platform/`) as `dev.turnnet:turnnet-kotlin` and `dev.turnnet:turnnet-android`. A game adds `mavenLocal()` and one dependency. No composite build and no outside registry (GitHub Packages) for now. A publish always uses the release native library. The `turnnet-kotlin` jar carries only the native library of the machine that published it, so desktop apps on Windows or macOS publish there. | **Required** |
 | PKG-002 | **Version `0.1.0-SNAPSHOT` until the wire and hash freeze** (Phase 4 Q-5), then `0.1.0`. Set once in `platform/gradle.properties` (`turnnetVersion`). | **Required** |
 | PKG-003 | **`turnnet-android` ships R8 rules** (`consumer-rules.pro`) that keep JNA and the UniFFI bindings, so games can shrink their release builds. The packaging is proven by `platform/consumer-check/` (its own Gradle build, on the published coordinates only): a desktop JVM app plays a short game, and an Android app builds as a release with R8 and has the right native libraries. With a device attached, the release APK also plays the game. It runs as one more step of the existing `kotlin-android` CI job (no new job, no emulator in CI). | **Required** |
+
+Decided by the owner for browser players (2026-12-31; `Web_Implementation_Plan.md`):
+
+| ID | Decision | Status |
+|---|---|---|
+| PLAT-002 | **Browser players can join Internet games** (amends SCOPE-003). `INTERNET` profile only; always through a relay; a browser player joins but never creates a session and never becomes host, so every game needs an app player who can host. Same-room and LAN play stay app-only. WebRTC stays excluded. | **Required** (the owner's go after the M33 trial, 2026-12-31) |
+| PLAN-WEB-001 | The owner approved the web plan as written: proposals **P-1 to P-8**, milestones **M33 to M39**, and its new dependencies (Q-2: `n0-future`, `wasm-bindgen`, `wasm-bindgen-futures`, `js-sys`, `getrandom` with its browser feature; for development only `typescript`, `@playwright/test`, `vite`). After M33 also **Q-3**: one new CI job builds the browser version and runs its Chrome tests. Q-1, Q-4 and Q-5 are open and are answered before the milestone that needs them. | **Required** |
+| RELAY-WEB-001 | **Iroh's free public relays for development and hand testing**; automated tests use a local relay. The owner's own relay is bought before the public launch (M39). It must also be reachable on **UDP port 7842**: Iroh measures relays there, and picks a farther relay that answers over a nearer one that does not (found in M34). | **Required** |
+| ROAD-006 | **Browser players before iOS** (amends ROAD-005; web plan Q-6). The web plan's M34 to M38 come next, then iOS. As in the approved web plan, the wire freeze (M32) must be done before the web launch (M39); this entry does not otherwise place M29 to M32. | **Required** |
