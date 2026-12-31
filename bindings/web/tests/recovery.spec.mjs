@@ -147,8 +147,10 @@ for (const [what, problem, opts, spoil] of [
 }
 
 test('leaving forgets the seat; a reload then joins as someone new', async ({ game, page }) => {
-  const { invite } = await game.host({ players: 3, moves: 1000 });
-  game.join(invite, { moves: 1000 });
+  // Slow enough that the game still runs when the page is back.
+  const o = { moves: 1000, 'move-delay': 100 };
+  const { invite } = await game.host({ players: 3, ...o });
+  game.join(invite, o);
   const tab = game.tab(invite, { moves: 1000, leaveAt: 6 });
   await page.goto(tab.url);
   const first = await tab.saw((m) => m.what === 'joined');

@@ -78,7 +78,7 @@ class Peer {
 
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.wasm': 'application/wasm' };
 
-/** Serves the test page and the built SDK (at `/sdk/`), and collects what tabs report. */
+/** Serves the test page, the built SDK (at `/sdk/`) and the hand-test page (at `/hand/`), and collects what tabs report. */
 async function startServer() {
   const reports = new Map();
   const srv = http.createServer((q, r) => {
@@ -89,8 +89,10 @@ async function startServer() {
       q.on('end', () => { r.end(); reports.get(u.searchParams.get('id'))?.push({ t: Date.now(), ...JSON.parse(body) }); });
       return;
     }
-    const page = path.normalize(u.pathname === '/' ? '/index.html' : u.pathname);
-    const file = page.startsWith('/sdk/') ? path.join(web, 'js/dist', page.slice(5)) : path.join(web, 'test-page', page);
+    const hand = u.pathname.startsWith('/hand/');
+    const name = path.normalize(hand ? u.pathname.slice(5) : u.pathname);
+    const page = name === '/' ? '/index.html' : name;
+    const file = page.startsWith('/sdk/') ? path.join(web, 'js/dist', page.slice(5)) : path.join(web, hand ? 'hand-test' : 'test-page', page);
     if (!fs.existsSync(file)) { r.statusCode = 404; r.end(); return; }
     r.setHeader('content-type', TYPES[path.extname(file)] ?? 'text/plain');
     r.end(fs.readFileSync(file));

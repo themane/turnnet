@@ -9,9 +9,18 @@ if [ "$want" != "$have" ]; then
   echo "  cargo install wasm-bindgen-cli --version $want --locked" >&2
   exit 1
 fi
-CARGO_TARGET_DIR=target/web cargo build --profile web -p turnnet-web --target wasm32-unknown-unknown
+# The file goes to every player: keep this machine's folder names out of it.
+CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$HOME=~" CARGO_TARGET_DIR=target/web cargo build --profile web -p turnnet-web --target wasm32-unknown-unknown
 js=bindings/web/js
 wasm-bindgen --target web --remove-name-section --remove-producers-section --out-dir $js/src/wasm target/web/wasm32-unknown-unknown/web/turnnet_web.wasm
+# WebSockets open through js/src/socket.ts, which says why.
+glue=$js/src/wasm/turnnet_web.js
+if ! grep -q 'new WebSocket(' $glue; then
+  echo "found no 'new WebSocket(' in $glue" >&2
+  exit 1
+fi
+{ echo 'import { openSocket } from "../socket.js";'; sed 's/new WebSocket(/openSocket(/' $glue; } > $glue.new
+mv $glue.new $glue
 tsc=bindings/web/node_modules/.bin/tsc
 $tsc -p $js
 # What the types say against one sample of everything Rust sends.

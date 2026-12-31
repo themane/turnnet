@@ -1,7 +1,7 @@
 ---
 document: turnnet_v2_web_implementation_plan
-version: 0.7
-status: approved 2026-12-31 (PLAT-002, PLAN-WEB-001); M33 and M34 done and merged; M35 and M36 built and tested on the branch web-sdk, not merged
+version: 0.8
+status: approved 2026-12-31 (PLAT-002, PLAN-WEB-001); M33 and M34 done and merged; M35 and M36 built and tested on the branch web-sdk, not merged; M37 automated part done, hand tests open
 date: 2026-12-31
 working_name: TurnNet
 derived_from:
@@ -151,7 +151,7 @@ Answered 2026-12-31:
 - **Q-7 (a):** TurnNet never makes a player who cannot host a backup (PRIV-009).
 - **Q-8 (a):** the policy is told who can host: one new list in `CommitContext`, in Rust and Kotlin (PRIV-010).
 - **A browser player left alone** keeps the 83 s wait for the host (C-7 unchanged); M36's target for that case is 90 s.
-- **Q-5, own answer:** Chrome and Firefox; other browsers only if they are needed later (PLAT-003).
+- **Q-5, own answer:** Chrome and Firefox; other browsers only if they are needed later (PLAT-003). Both run in the browser job on GitHub (extends Q-3).
 
 | ID | Question | Options | Recommendation | Needed by |
 |---|---|---|---|---|
@@ -516,6 +516,38 @@ Iroh's free relays already have HTTPS addresses. A later move to a domain change
 
 **Exit:** a table of every device and browser with pass, fail or **not tested**. Rows that need your devices are run by you from the checklist, and are not marked done before.
 
+#### M37 as built so far: results and deviations
+
+**Not finished:** the hand tests in [Web_Hand_Test_Checklist.md](Web_Hand_Test_Checklist.md) are open.
+
+**Built**
+
+- **Firefox runs the same automated tests as Chrome**, except the two for hidden and frozen tabs.
+- **A page for phones** (`bindings/web/hand-test`): opens from a link, shows the game and how long each return took, and sends nothing anywhere but to the game. One command hosts a game over Iroh's public relays and prints the links.
+- **The offline fix** below (`js/src/socket.ts`). No change to the API, the wire format, Rust, desktop or Android.
+
+**Findings**
+
+1. **Coming back after 2 min offline took 40 s in Firefox.** After every failed attempt Firefox makes a page wait 1.5 times longer before it may connect to that server again, and Iroh keeps trying while the player is offline. The SDK now refuses those attempts itself while the browser says it is offline, except one every 90 s in case the browser is wrong. The next move comes about 1 s after the network returns, after 5, 30, 120 and 300 s offline, in both browsers.
+2. **A relay that is down while the player is online is slower.** After 60 s without a relay, play went on after 25 s in Chrome and 51 s in Firefox. The browser cannot tell that case from a slow network, so the fix above does not help. A relay that only restarts costs a few seconds.
+3. **One test was at fault, not Firefox:** in "leaving forgets the seat" the other players had finished the game before Firefox had reloaded. They now play slower.
+
+**Measured** (Chrome, one move a second, counter game): a browser player sends and receives 59 KB a minute at 2 players, 61 at 4 and 95 at 8. Memory: 2 MB WebAssembly, 3 MB JavaScript. Over Iroh's public relay in Asia both browsers were in the game about 2 s after opening the link.
+
+**Results of the automated part**
+
+| Checks | Result |
+|---|---|
+| Browser tests | Chrome 78 passed, Firefox 76 passed, two full runs in a row each. The first Firefox run, before the fix, failed 2 of 72 (findings 1 and 3) |
+| Rust | 439 passed, 0 failed, 9 ignored; with `unredacted-debug` 436 passed, 0 failed, 9 ignored; formatting and lints clean |
+| The public page | both browsers joined, played and came back to their seat after a reload, over Iroh's public relay |
+
+**Test page:** <https://themane.github.io/turnnet/>, on the branch `gh-pages`, updated by `bindings/web/hand-test/publish.sh`. The branch holds the page and the built SDK, nothing else.
+
+**Deviations:** the build now removes this machine's folder names from the WebAssembly file, which every player downloads. The browser job on GitHub (Q-3) also installs Firefox and runs its tests (approved by the owner, 2026-12-31); it has not run there yet.
+
+**Not tested:** anything on a phone; a hidden or locked page in Firefox (Playwright's Firefox always counts as visible); a sleeping computer; the Android app as host with browser players; battery; other browsers (PLAT-003). Kotlin and Android tests were not run again, because nothing they use has changed since M36.
+
 ### M38 — Package, docs, acceptance
 
 **Build:** an npm package file (`.tgz`) that a game installs locally, as PKG-001 does for Kotlin; nothing is published to a public registry without your approval. A web chapter in the Game Integration Guide, which tells games that share links to create invite-only sessions (`RequireCapability`): an open session, the default, also admits someone with an expired or revoked invite; `Session_API.md`, `protocol.md` and READMEs updated.
@@ -581,4 +613,4 @@ Work happens on one branch with one commit per milestone. M34 was merged by itse
 
 ## 8. Next
 
-1. M37, real networks, Android phones and Firefox. The test page goes on GitHub Pages (approved); Playwright's Firefox must be installed.
+1. M37: the hand tests in [Web_Hand_Test_Checklist.md](Web_Hand_Test_Checklist.md), then fixes for what they find.

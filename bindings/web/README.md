@@ -2,7 +2,7 @@
 
 Browser players **join** Internet games; they never host (Decisions PLAT-002). Plan and results: [Web_Implementation_Plan.md](../../docs/Web_Implementation_Plan.md).
 
-**Status (M36):** the TypeScript SDK works and is tested in Chrome, page reload, host loss and network loss included. Firefox and Android phones come in M37 (Chrome and Firefox are the target browsers, PLAT-003), the npm package in M38.
+**Status (M37 under way):** the TypeScript SDK works and is tested automatically in Chrome and Firefox (the target browsers, PLAT-003), page reload, host loss and network loss included. Phones are being tested by hand, the npm package in M38.
 
 | Path | What |
 |---|---|
@@ -11,7 +11,8 @@ Browser players **join** Internet games; they never host (Decisions PLAT-002). P
 | `src/` | the Rust crate under it, compiled for the browser |
 | `build.sh` | builds everything into `js/dist/` (not in git) |
 | `test-page/` | a page that joins by link and plays the games of `turnnet-peer` |
-| `tests/` | Chrome tests: tabs next to desktop players, through a relay on this machine |
+| `tests/` | Chrome and Firefox tests: tabs next to desktop players, through a relay on this machine |
+| `hand-test/` | the page for tests on phones, and the command that hosts a game for it ([checklist](../../docs/Web_Hand_Test_Checklist.md)) |
 
 ## Using it
 
@@ -50,7 +51,7 @@ await turnnet.shutdown();
 
 ## Build and test
 
-Tools: plan §1.1 (`wasm32-unknown-unknown`, `clang`, `llvm`, `wasm-bindgen-cli`, Node 26), and Google Chrome.
+Tools: plan §1.1 (`wasm32-unknown-unknown`, `clang`, `llvm`, `wasm-bindgen-cli`, Node 26), Google Chrome, and Playwright's Firefox (`npx playwright install firefox`).
 
 Once, for the relay the tests use:
 
@@ -68,7 +69,9 @@ npm ci --prefix bindings/web && cargo build --release -p turnnet-peer && binding
 cd bindings/web && npx playwright test
 ```
 
-The run takes about four minutes. It includes one minute of a game at 8 players in which tabs reload, lose the network and the host dies. For the plan's 30 minutes:
+This runs both browsers; `--project=chrome` or `--project=firefox` runs one, in about four minutes. Firefox cannot hide a tab in a test, so the hidden-tab tests run in Chrome only.
+
+A run includes one minute of a game at 8 players in which tabs reload, lose the network and the host dies. For the plan's 30 minutes:
 
 ```bash
 cd bindings/web && TN_MIXED_MIN=30 npx playwright test mixed

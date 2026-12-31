@@ -10,6 +10,12 @@ export default defineConfig({
   workers: process.env.CI ? 2 : 6,
   timeout: 60_000,
   reporter: 'list',
-  // The Chrome that is installed; no browser is downloaded.
-  use: { channel: 'chrome', trace: 'off' },
+  use: { trace: 'off' },
+  projects: [
+    // The Chrome that is installed; no browser is downloaded.
+    { name: 'chrome', use: { channel: 'chrome' } },
+    // Playwright's own build: `npx playwright install firefox`.
+    // It cannot hide or freeze a tab, so hidden.spec.mjs drives Chrome only.
+    { name: 'firefox', use: { browserName: 'firefox' }, testIgnore: 'hidden.spec.mjs' },
+  ],
 });

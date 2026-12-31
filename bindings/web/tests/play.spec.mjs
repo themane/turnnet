@@ -81,3 +81,13 @@ test('a closed tab does not disturb the others', async ({ game, page }) => {
   const [, counter] = await host.line(/^DONE counter=(\d+)/);
   expect(Number(counter)).toBe(20);
 });
+
+test('a browser that wrongly says it is offline can still play', async ({ game, page }) => {
+  await page.addInitScript(() => Object.defineProperty(Navigator.prototype, 'onLine', { get: () => false }));
+  const { host, invite } = await game.host({ players: 2 });
+  const tab = game.tab(invite);
+  await page.goto(tab.url);
+  const d = await tab.done();
+  const [, hash] = await host.line(/^DONE counter=20 .*hash=([0-9a-f]+)/);
+  expect(d.hash).toBe(hash);
+});

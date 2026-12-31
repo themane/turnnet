@@ -74,8 +74,8 @@ jobs:
       - name: SDK packaging (consumer check)
         run: platform/consumer-check/check.sh
 
-  # Web plan Q-3 (M34): the browser build and its tests in real Chrome, next
-  # to desktop players, through a relay on the runner.
+  # Web plan Q-3 (M34): the browser build and its tests in real Chrome
+  # and, since M37, Firefox (PLAT-003), next to desktop players, through a relay on the runner.
   web:
     runs-on: ubuntu-latest
     steps:
@@ -115,4 +115,11 @@ jobs:
       - run: bindings/web/build.sh
       - name: Chrome tests
         working-directory: bindings/web
-        run: npx playwright test
+        run: npx playwright test --project=chrome
+      # The runner has Chrome; Firefox is Playwright's own build.
+      - name: Install Firefox
+        working-directory: bindings/web
+        run: npx playwright install --with-deps firefox
+      - name: Firefox tests
+        working-directory: bindings/web
+        run: npx playwright test --project=firefox
