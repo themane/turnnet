@@ -1,16 +1,17 @@
 //! One session, from the page's side.
 
-use tokio::sync::Mutex;
+use js_sys::{Array, Uint8Array};
+use tokio::sync::{Mutex, watch};
 use turnnet_core::game::{ActionOutcome, GameAdapter};
-use turnnet_core::ids::{CommitIndex, PeerId, StateVersion};
-use turnnet_core::membership::MemberStatus;
-use turnnet_core::session::{Command, PeerConnectivity, SessionEvent};
+use turnnet_core::ids::{ActionId, CommitIndex, PeerId, StateVersion};
+use turnnet_core::session::{Command, Lifecycle, SessionEvent};
 use turnnet_core::state::StateRepresentation;
-use turnnet_iroh::SessionHandle;
 use turnnet_iroh::handle::{SessionControl, SessionDiagnostics, SessionEvents};
+use turnnet_iroh::{SessionHandle, Snapshot};
 use wasm_bindgen::prelude::*;
 
-use crate::error::closed;
+use crate::error::{closed, refuse};
+use crate::{json, names};
 
 /// Only the host asks a game for its rules, and a page never hosts (P-2).
 #[derive(Debug)]
@@ -28,6 +29,8 @@ impl GameAdapter for MemberGame {
 #[derive(Debug)]
 pub struct Session {
     control: SessionControl,
+    now: watch::Receiver<Snapshot>,
+    changes: Mutex<watch::Receiver<Snapshot>>,
     events: Mutex<SessionEvents>,
     diagnostics: Mutex<SessionDiagnostics>,
 }
@@ -36,6 +39,8 @@ impl Session {
     pub(crate) fn new(h: SessionHandle) -> Self {
         let (control, events, diagnostics) = h.into_parts();
         Self {
+            now: control.watch_snapshot(),
+            changes: Mutex::new(control.watch_snapshot()),
             control,
             events: Mutex::new(events),
             diagnostics: Mutex::new(diagnostics),
@@ -47,77 +52,108 @@ impl Session {
     }
 }
 
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
-
 #[wasm_bindgen]
 impl Session {
-    /// The session now, as JSON, without the game state. Members who left
-    /// are not listed; the rest are in join order.
-    pub fn snapshot(&self) -> String {
-        let s = self.control.snapshot();
-        let peers: Vec<String> = s
-            .peers
-            .iter()
-            .filter(|p| p.status == MemberStatus::Active)
-            .map(|p| {
-                format!(
-                    r#"{{"id":"{}","me":{},"host":{},"connected":{}}}"#,
-                    hex(p.peer_id.as_bytes()),
-                    Some(p.peer_id) == s.my_peer_id,
-                    Some(p.peer_id) == s.host,
-                    p.connectivity == Some(PeerConnectivity::Connected),
-                )
-            })
-            .collect();
-        let paths: Vec<String> = s
-            .paths
-            .iter()
-            .map(|p| format!(r#""{:?}""#, p.path))
-            .collect();
-        let info = s.info.as_ref();
-        format!(
-            r#"{{"state":"{:?}","commit":{},"hash":"{}","maxPlayers":{},"paths":[{}],"peers":[{}]}}"#,
-            s.state,
-            info.map_or(0, |i| i.commit_index.get()),
-            info.map_or_else(String::new, |i| hex(i.commit_hash.as_bytes())),
-            info.map_or(0, |i| i.max_players),
-            paths.join(","),
-            peers.join(",")
-        )
+    /// The session now: `[json]`, and the game state behind it when it is
+    /// not the one the page already holds (`known`):
+    /// `[json, id, kind, publicState, privateState?]`. Recovery material
+    /// never reaches the page.
+    pub fn snapshot(&self, known: Option<String>) -> Array {
+        let s = self.now.borrow();
+        let out = Array::of1(&json::snapshot(&s).into());
+        if let Some(r) = &s.head_state {
+            let id = json::hex(r.representation_hash.as_bytes());
+            if known.as_ref() != Some(&id) {
+                out.push(&id.into());
+                out.push(&names::representation_kind(r.kind).into());
+                out.push(&Uint8Array::from(&r.public_state[..]));
+                if let Some(p) = &r.private_state {
+                    out.push(&Uint8Array::from(&p[..]));
+                }
+            }
+        }
+        out
     }
 
-    /// The game state this player may see; `undefined` before the join.
-    #[wasm_bindgen(js_name = headState)]
-    pub fn head_state(&self) -> Option<Vec<u8>> {
-        self.control.snapshot().head_state.map(|r| r.public_state)
+    /// Waits for the snapshot to change; `false` once the session has stopped.
+    #[wasm_bindgen(js_name = snapshotChanged)]
+    pub async fn snapshot_changed(&self) -> bool {
+        self.changes.lock().await.changed().await.is_ok()
     }
 
-    /// The next event; `undefined` once the session has stopped.
+    /// The next event as JSON; `undefined` once the session has stopped.
     #[wasm_bindgen(js_name = nextEvent)]
     pub async fn next_event(&self) -> Option<String> {
-        let e = self.events.lock().await.next().await?;
-        Some(format!("{e:?}"))
+        let mut events = self.events.lock().await;
+        loop {
+            if let Some(e) = json::event(&events.next().await?) {
+                return Some(e);
+            }
+        }
     }
 
-    /// The next diagnostic; `undefined` once the session has stopped.
+    /// The next diagnostic as JSON; `undefined` once the session has stopped.
     #[wasm_bindgen(js_name = nextDiagnostic)]
     pub async fn next_diagnostic(&self) -> Option<String> {
-        let d = self.diagnostics.lock().await.next().await?;
-        Some(format!("{d:?}"))
+        let mut diagnostics = self.diagnostics.lock().await;
+        loop {
+            if let Some(d) = json::diagnostic(&diagnostics.next().await?) {
+                return Some(d);
+            }
+        }
     }
 
     #[wasm_bindgen(js_name = submitAction)]
-    pub fn submit_action(&self, payload: Vec<u8>) -> Result<(), JsValue> {
-        self.send(Command::SubmitAction {
-            payload,
-            action_id: None,
-        })
+    pub fn submit_action(
+        &self,
+        payload: Vec<u8>,
+        action_id: Option<String>,
+    ) -> Result<(), JsValue> {
+        let action_id = match action_id {
+            None => None,
+            Some(s) => Some(
+                parse_id(&s)
+                    .ok_or_else(|| refuse("InvalidId", "an action id is 32 hex characters"))?,
+            ),
+        };
+        self.send(Command::SubmitAction { payload, action_id })
+    }
+
+    /// What brings this player back after a reload; `undefined` before the
+    /// join and once the session has stopped. Holds the reconnect secret.
+    #[wasm_bindgen(js_name = exportSeat)]
+    pub async fn export_seat(&self) -> Option<Vec<u8>> {
+        self.control.export_recovery_blob().await.ok().flatten()
+    }
+
+    /// Stops the session here, without a word to the others.
+    pub async fn stop(&self) {
+        self.control.abort().await;
     }
 
     /// Leaves the game for good; the session then ends here.
     pub fn leave(&self) -> Result<(), JsValue> {
         self.send(Command::Leave)
     }
+
+    /// Whether the page is in view. Coming back into view redials at once.
+    #[wasm_bindgen(js_name = setVisible)]
+    pub fn set_visible(&self, visible: bool) -> Result<(), JsValue> {
+        self.send(Command::SetLifecycle(if visible {
+            Lifecycle::Foreground
+        } else {
+            Lifecycle::Background
+        }))
+    }
+}
+
+fn parse_id(s: &str) -> Option<ActionId> {
+    if s.len() != 32 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut id = [0; 16];
+    for (i, b) in id.iter_mut().enumerate() {
+        *b = u8::from_str_radix(s.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some(ActionId::from_bytes(id))
 }

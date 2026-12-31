@@ -85,6 +85,16 @@ A restore needs someone reachable at a known route. When every device changed ad
 
 The new session has a new session id and new peer ids. The resume blob holds hidden information but no reconnect secret; store it like the recovery blob.
 
+## 5.2 In a browser (M36)
+
+The web SDK does all of this itself; `bindings/web/README.md` shows the calls.
+
+- **The seat is the recovery blob,** in the tab's session storage. It is saved after `SessionJoined`, `StateCommitted`, `ActionSubmitted`, `ActionRejected`, `HostChanged`, `PeerRouteChanged` and `ConnectionRestored`. It survives a reload and is gone when the tab closes (REC-014).
+- **`TurnNet.restore`** brings the player back after a reload. It refuses a damaged seat and a host's.
+- **One tab per seat:** a browser lock. A duplicated tab gets `SeatInUse`.
+- **Forgotten** on `Left`, `Removed` and `Ended`. **Kept** on `ReconnectFailed`, `NoSurvivors` and `NoEligibleHost`: the player may try `restore` again.
+- **Back online or in view:** if the relay is still not connected after 1 s, the SDK goes on over a new endpoint, restored from the seat, behind the same `Session` object. Moves made during the change wait and are then sent. Without this a tab that was offline for 30 s took 41 s to return, since Iroh does not hurry its next attempt.
+
 ## 6. Backgrounding
 
 Apps report `Lifecycle::Background` and `Foreground`. In the background the device stops being `host_capable` (it is not elected). A backgrounded host keeps its role until the others elect someone else; it follows on return. `SessionInterrupted` is raised if the device has no links left in the background (REL-007, D12).
@@ -101,5 +111,7 @@ All in `sim/tests/`, at 2, 4 and 8 players (several at 3, 5 or 7) over several s
 - `chaos.rs`: random restarts from saved blobs mixed with other faults;
 - `everyone_moves.rs`: every address changes at once, the game closes (LAN-009);
 - `resume.rs`: a dropped game resumed in a new session, under loss and duplication, with hidden cards, after an election, and bad blobs refused (RES-001). Over real Iroh: `iroh/tests/session.rs` `resume_2/4/8`.
+
+In Chrome (`bindings/web/tests/`): `recovery.spec.mjs` (reloads, duplicated tab, damaged and too large seats), `faults.spec.mjs` (host death, offline, relay loss), `hidden.spec.mjs` and `mixed.spec.mjs` (all of it at once at 8 players).
 
 Not tested in Phase 1: real transports, devices, real mobile backgrounding, route changes of a running process.

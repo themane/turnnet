@@ -1,6 +1,6 @@
 //! `SessionCore` state and the `handle` entry point.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::convert;
 use super::dedupe::Dedupe;
@@ -126,6 +126,13 @@ pub struct SessionCore {
     pub(super) connects: BTreeMap<ConnectId, ConnectRequest>,
     pub(super) next_connect: u64,
     pub(super) peers: BTreeMap<PeerId, PeerState>,
+    /// Members that have said, at any time, that they can host. A phone in
+    /// the background says it cannot right now and stays in here; a browser
+    /// player never gets in (PRIV-009).
+    pub(super) can_host: BTreeSet<PeerId>,
+    /// Host only: the commit it built last, and `host_capable_peers` then. A
+    /// state sent again must be built as the commit was.
+    pub(super) built_with: Option<(Hash32, Vec<PeerId>)>,
     pub(super) routes: BTreeMap<PeerId, RouteDescriptor>,
     pub(super) discovery: Option<super::client::DiscoveryState>,
     pub(super) join: Option<super::client::JoinAttempt>,
@@ -200,7 +207,11 @@ pub struct PeerView {
 }
 
 /// The policy's view of the commit `meta`, whose roster is `roster`.
-pub(super) fn context_for(meta: &CommitMeta, roster: &Roster) -> CommitContext {
+fn context_for(
+    meta: &CommitMeta,
+    roster: &Roster,
+    host_capable_peers: Vec<PeerId>,
+) -> CommitContext {
     CommitContext {
         session_id: meta.session_id,
         term: meta.term,
@@ -208,6 +219,7 @@ pub(super) fn context_for(meta: &CommitMeta, roster: &Roster) -> CommitContext {
         state_version: meta.state_version,
         membership_epoch: meta.membership_epoch,
         active_peers: roster.active().map(|m| m.peer_id).collect(),
+        host_capable_peers,
     }
 }
 
@@ -215,6 +227,7 @@ pub(super) fn context_for(meta: &CommitMeta, roster: &Roster) -> CommitContext {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_meta(
     policy: &dyn crate::visibility::StateReplicationPolicy,
+    host_capable_peers: Vec<PeerId>,
     session_id: SessionId,
     host: PeerId,
     prev: Option<&CommitMeta>,
@@ -254,9 +267,11 @@ pub(super) fn build_meta(
         state_version,
         membership_epoch,
         active_peers: roster.active().map(|m| m.peer_id).collect(),
+        host_capable_peers,
     };
+    // PRIV-009: whatever the policy says, only members who can host.
     let mut eligible: Vec<PeerId> = ctx
-        .active_peers
+        .host_capable_peers
         .iter()
         .copied()
         .filter(|p| policy.migration_capability_for(*p, &ctx))
@@ -311,6 +326,8 @@ impl SessionCore {
             connects: BTreeMap::new(),
             next_connect: 1,
             peers: BTreeMap::new(),
+            can_host: BTreeSet::new(),
+            built_with: None,
             routes: BTreeMap::new(),
             discovery: None,
             join: None,
@@ -330,7 +347,7 @@ impl SessionCore {
             lifecycle: super::types::Lifecycle::Foreground,
             interrupted_reported: false,
             dial_all: false,
-            dial_after_move: std::collections::BTreeSet::new(),
+            dial_after_move: BTreeSet::new(),
             route_gen: BTreeMap::new(),
             pending_accept: BTreeMap::new(),
         }
@@ -363,6 +380,7 @@ impl SessionCore {
         .map_err(|_| OptionsError::DisplayMetadata)?;
         let (meta, ctx) = build_meta(
             &*env.policy,
+            vec![peer_id],
             session_id,
             peer_id,
             None,
@@ -552,6 +570,35 @@ impl SessionCore {
             (Some(i), Some(s)) => s.host == i.peer_id && !self.abdicated,
             _ => false,
         }
+    }
+
+    /// The active members of `roster` who can host, in join order: `host`,
+    /// everyone who ever said so, and everyone `head` already lists as
+    /// eligible (another host heard it from them).
+    pub(super) fn host_capable_peers(
+        &self,
+        head: &CommitMeta,
+        roster: &Roster,
+        host: PeerId,
+    ) -> Vec<PeerId> {
+        roster
+            .active()
+            .map(|m| m.peer_id)
+            .filter(|p| {
+                *p == host
+                    || self.can_host.contains(p)
+                    || head.migration_eligible_peers.binary_search(p).is_ok()
+            })
+            .collect()
+    }
+
+    /// The policy's view of the commit `meta`, whose roster is `roster`.
+    pub(super) fn context_for(&self, meta: &CommitMeta, roster: &Roster) -> CommitContext {
+        let capable = match &self.built_with {
+            Some((hash, peers)) if *hash == meta.commit_hash => peers.clone(),
+            _ => self.host_capable_peers(meta, roster, meta.host_peer_id),
+        };
+        context_for(meta, roster, capable)
     }
 
     /// Configured `host_capable`, and in the foreground (D12).

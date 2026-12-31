@@ -516,7 +516,7 @@ impl SessionCore {
         if !rep.hash_is_valid() {
             return Err("representation hash mismatch");
         }
-        let ctx = super::core::context_for(meta, roster);
+        let ctx = self.context_for(meta, roster);
         match policy.reconstruct_authoritative_state(rep, &ctx) {
             Ok(auth) if hash::logical_state_hash(&auth).ct_eq(&meta.logical_state_hash) => Ok(()),
             Ok(_) => Err("logical state hash mismatch"),

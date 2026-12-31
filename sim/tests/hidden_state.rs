@@ -92,6 +92,15 @@ fn ctx_of(w: &SimWorld, n: NodeId) -> CommitContext {
             .active()
             .map(|m| m.peer_id)
             .collect(),
+        // Everyone in these games can host.
+        host_capable_peers: w
+            .node(n)
+            .core
+            .roster()
+            .unwrap()
+            .active()
+            .map(|m| m.peer_id)
+            .collect(),
     }
 }
 

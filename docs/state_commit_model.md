@@ -86,7 +86,7 @@ Only members that received enough to rebuild the authoritative state are `migrat
 
 | Item | Default | Hard cap |
 |---|---|---|
-| Action payload | 64 KiB | 64 KiB |
+| Action payload | 64 KiB | 64 KiB; from a member 65,024 bytes, so that it fits a control message with its envelope |
 | State payload | 1 MiB | 16 MiB |
 | Control message | 64 KiB | not configurable |
 | Players | 2–8 | 8 |

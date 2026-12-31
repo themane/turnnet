@@ -13,7 +13,7 @@ use crate::invite::{self, CapabilityError, InviteOptions};
 use crate::membership::Roster;
 use crate::protocol::{pb, pb::envelope::Body};
 use crate::routes::RouteDescriptor;
-use crate::visibility::CommitContext;
+use crate::visibility::{CommitContext, representation_for};
 
 /// A commit the host is about to make.
 pub(super) struct NewCommit {
@@ -165,6 +165,10 @@ impl SessionCore {
         // HM-020: the join's own `Capabilities` say whether it can host.
         if let (Some(c), Some(l)) = (req.capabilities.as_ref(), self.links.get_mut(&link)) {
             l.host_capable = Some(c.host_capable);
+            // Before the join commit, which may already list it as a backup.
+            if c.host_capable {
+                self.can_host.insert(candidate);
+            }
         }
         if self.commit_join(cx, link, candidate, route, req.display_metadata)
             && let (Some(id), Some(s)) = (invite, self.session.as_mut())
@@ -202,8 +206,10 @@ impl SessionCore {
         skip: Option<PeerId>,
     ) -> Option<(CommitMeta, CommitContext)> {
         let s = self.session.as_ref()?;
+        let capable = self.host_capable_peers(s.chain.head(), &c.roster, s.host);
         let built = build_meta(
             &*self.env.policy,
+            capable,
             s.id,
             s.host,
             Some(s.chain.head()),
@@ -237,7 +243,7 @@ impl SessionCore {
             }
         };
         let head_rep = reps.iter().find(|(p, _)| *p == host).map_or_else(
-            || self.env.policy.build_representation(host, &c.auth, &ctx),
+            || representation_for(&*self.env.policy, host, &c.auth, &ctx),
             |(_, r)| r.clone(),
         );
         let s = self.session.as_mut()?;
@@ -245,6 +251,7 @@ impl SessionCore {
         s.roster = c.roster;
         s.head_rep = head_rep;
         s.auth_state = Some(c.auth);
+        self.built_with = Some((meta.commit_hash, ctx.host_capable_peers.clone()));
 
         let membership = c.kind.is_membership();
         let targets: Vec<(PeerId, LinkId)> = self
@@ -259,7 +266,7 @@ impl SessionCore {
         for (peer, link) in targets {
             // A member that is leaving is no longer in `reps`.
             let rep = reps.iter().find(|(p, _)| *p == peer).map_or_else(
-                || self.env.policy.build_representation(peer, &auth, &ctx),
+                || representation_for(&*self.env.policy, peer, &auth, &ctx),
                 |(_, r)| r.clone(),
             );
             let commit = pb::StateCommit {
@@ -376,8 +383,8 @@ impl SessionCore {
         };
         let host = s.host;
         let auth = s.auth_state.clone().unwrap_or_default();
-        let ctx = super::core::context_for(s.chain.head(), &s.roster);
-        let rep = self.env.policy.build_representation(candidate, &auth, &ctx);
+        let ctx = self.context_for(s.chain.head(), &s.roster);
+        let rep = representation_for(&*self.env.policy, candidate, &auth, &ctx);
         let routes: Vec<pb::PeerRoute> = s
             .roster
             .active()

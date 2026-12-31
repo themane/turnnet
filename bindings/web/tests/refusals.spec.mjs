@@ -2,50 +2,48 @@
 // own clear answer (web plan P-6).
 import { expect, sleep, startRelay, test } from './support.mjs';
 
-/** Calls `Runtime.start` in a page; returns the error's code and text. */
-async function start(page, server, args) {
+/** Calls `TurnNet.start` in a page; returns the error's code and text. */
+async function start(page, server, options) {
   await page.goto(server.url + 'blank.html');
-  return page.evaluate(async (args) => {
-    const { default: init, Runtime } = await import('/pkg/turnnet_web.js');
-    await init();
+  return page.evaluate(async (options) => {
+    const { TurnNet, TurnNetError } = await import('/sdk/index.js');
+    if (options.relayRootCerts) options.relayRootCerts = [new Uint8Array(options.relayRootCerts)];
     try {
-      await (await Runtime.start(...args)).shutdown();
+      await (await TurnNet.start(options)).shutdown();
       return { code: 'started' };
     } catch (e) {
-      return { code: e.code, name: e.name, message: e.message };
+      return { code: e.code, typed: e instanceof TurnNetError, message: e.message };
     }
-  }, args);
+  }, options);
 }
 
-const R = 'http://127.0.0.1:1';
-for (const [what, args, code, text] of [
-  ['the Internet profile', [[R], 'INTERNET'], 'started'],
-  ['local network play', [[R], 'LOCAL_LAN'], 'NotInBrowser', 'local network'],
-  ['same-room play', [[R], 'SAME_ROOM_AUTO'], 'NotInBrowser', 'same-room'],
-  ['a bind address', [[R], undefined, '0.0.0.0:7000'], 'NotInBrowser', 'bind address'],
-  ['an unknown profile', [[R], 'MOON'], 'InvalidOptions', 'profile'],
-  ['no relay', [[]], 'BadRelayConfig', 'relays'],
-  ['a broken relay address', [['not a url']], 'BadRelayConfig', 'relay'],
+const relays = ['http://127.0.0.1:1'];
+for (const [what, options, code, text] of [
+  ['a relay', { relays }, 'started'],
+  ['the Internet profile', { relays, profile: 'INTERNET' }, 'started'],
+  ['local network play', { relays, profile: 'LOCAL_LAN' }, 'NotInBrowser', 'local network'],
+  ['same-room play', { relays, profile: 'SAME_ROOM_AUTO' }, 'NotInBrowser', 'same-room'],
+  ['a bind address', { relays, bind: '0.0.0.0:7000' }, 'NotInBrowser', 'bind address'],
+  ['a private relay certificate', { relays, relayRootCerts: [1, 2, 3] }, 'NotInBrowser', 'certificate'],
+  ['an unknown profile', { relays, profile: 'MOON' }, 'InvalidOptions', 'profile'],
+  ['no relay', { relays: [] }, 'BadRelayConfig', 'relays'],
+  ['a broken relay address', { relays: ['not a url'] }, 'BadRelayConfig', 'relay'],
+  ['the largest limits', { relays, maxStateBytes: 16 << 20, maxActionBytes: 65024 }, 'started'],
+  ['a state limit over 16 MiB', { relays, maxStateBytes: (16 << 20) + 1 }, 'InvalidOptions', 'maxStateBytes'],
+  ['a state limit of nothing', { relays, maxStateBytes: 0 }, 'InvalidOptions', 'maxStateBytes'],
+  ['a state limit that is no number', { relays, maxStateBytes: NaN }, 'InvalidOptions', 'maxStateBytes'],
+  ['an action limit over the largest message', { relays, maxActionBytes: 65025 }, 'InvalidOptions', 'maxActionBytes'],
+  ['half a byte', { relays, maxActionBytes: 1.5 }, 'InvalidOptions', 'maxActionBytes'],
 ]) {
   test(`start with ${what}: ${code}`, async ({ game, page }) => {
-    const r = await start(page, game.server, args);
-    expect(r.code).toBe(code);
+    const r = await start(page, game.server, options);
+    expect(r.code, r.message).toBe(code);
     if (text) {
-      expect(r.name).toBe('TurnNetError');
+      expect(r.typed).toBe(true);
       expect(r.message).toContain(text);
     }
   });
 }
-
-test('start with a private relay certificate: NotInBrowser', async ({ game, page }) => {
-  await page.goto(game.server.url + 'blank.html');
-  const code = await page.evaluate(async () => {
-    const { default: init, Runtime } = await import('/pkg/turnnet_web.js');
-    await init();
-    return Runtime.start(['http://127.0.0.1:1'], undefined, undefined, [new Uint8Array([1, 2, 3])]).then(() => 'started', (e) => e.code);
-  });
-  expect(code).toBe('NotInBrowser');
-});
 
 test('an expired invite is refused', async ({ game, page }) => {
   const { invite } = await game.host({ 'invite-only': true, 'invite-ttl': 300 });
@@ -85,7 +83,7 @@ test('a good invite is accepted in an invite-only game', async ({ game, page }) 
   const { invite } = await game.host({ 'invite-only': true });
   const tab = game.tab(invite);
   await page.goto(tab.url);
-  expect((await tab.done()).ended).toContain('Ended');
+  expect((await tab.done()).ended).toBe('Ended');
 });
 
 test('an unreachable relay is reported, never a hang', async ({ game, page }) => {

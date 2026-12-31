@@ -17,7 +17,7 @@ use prost::Message;
 use thiserror::Error;
 
 use super::convert;
-use super::core::{Cx, Identity, PeerState, Session, SessionCore, context_for};
+use super::core::{Cx, Identity, PeerState, Session, SessionCore};
 use super::types::{Millis, SessionState};
 use super::{Env, Output};
 use crate::commit::CommitChain;
@@ -257,14 +257,15 @@ impl SessionCore {
         };
         if host == me && alone {
             // Nobody else could have taken over: resume hosting.
-            let s = core.session.as_mut().expect("just set");
-            let ctx = context_for(s.chain.head(), &s.roster);
+            let s = core.session.as_ref().expect("just set");
+            let ctx = core.context_for(s.chain.head(), &s.roster);
             let auth = core
                 .env
                 .policy
                 .reconstruct_authoritative_state(&s.head_rep, &ctx)
                 .map_err(|_| RestoreError::CannotResumeHost)?;
             let base = super::election::Base::at(s.term, me, s.chain.head());
+            let s = core.session.as_mut().expect("just set");
             s.auth_state = Some(auth);
             s.term_base = Some(base);
             core.state = SessionState::Hosting;

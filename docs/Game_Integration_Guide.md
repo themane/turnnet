@@ -155,7 +155,7 @@ TurnNet is built for low bandwidth.
 
 | Limit | Default |
 |---|---|
-| Action payload | 64 KiB |
+| Action payload | 64 KiB; from a member at most 65,024 bytes |
 | State payload | 1 MiB (hard cap 16 MiB) |
 
 Prefer compact binary formats such as protobuf, bincode, FlatBuffers or MessagePack over JSON for large states. Every accepted action sends the **full** state to every player, so a 50 KB state in an 8-player game is roughly 400 KB per move.
@@ -557,7 +557,16 @@ impl StateReplicationPolicy for MyCardPolicy {
 }
 ```
 
-`CommitContext::active_peers` lists the members in join order, which is a simple, deterministic way to pick backups (for example "the first two").
+`CommitContext` has two lists in join order to pick backups from:
+
+- `host_capable_peers` (`hostCapablePeers` in Kotlin): the members who can host. **Pick from this one**, for example "the first two". A browser player can never host, and TurnNet leaves such players out of the backups whatever your policy says: they get no recovery material and are never eligible (PRIV-009). A policy that picks "the first two" from `active_peers` can therefore end up with the host as its only backup, and the game ends when the host drops.
+- `active_peers`: every member.
+
+`host_capable_peers` is complete while the host builds states. In `reconstruct_authoritative_state` it holds only what this device has heard, so decide there by what the representation contains.
+
+A host that dropped out stays a member, and keeps its place in both lists, until your game removes it with `RemovePeer`. Remove players who are gone for good, or they use up a backup's place.
+
+If your own tests build a `CommitContext` by hand in Rust, add the new field (M35).
 
 What TurnNet does with it:
 
@@ -700,7 +709,7 @@ Invites matter in sessions created with `JoinPolicy::RequireCapability`; an `Ope
 | `action_response_timeout` | 10 s | Automatic retry with the same `action_id` |
 | `join_timeout` / `max_join_retries` | 20 s / 3 | |
 | `stale_action_policy` | `Reject` | Or `Advisory` |
-| Max action payload | 64 KiB | |
+| Max action payload | 64 KiB | A member's action must also fit one control message with its envelope, so at most 65,024 bytes; a longer one gets `ActionRejected { PayloadTooLarge }` |
 | Max state payload | 1 MiB | Hard cap 16 MiB |
 | Max control message | 64 KiB | Library-owned; cannot be raised |
 | `state_transfer_timeout` | 30 s | *(M12)* A state larger than 64 KiB travels on its own stream; if it has not arrived this long after it was announced, the link is dropped and reconnect/sync recover |

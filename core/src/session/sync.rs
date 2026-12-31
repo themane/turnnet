@@ -8,7 +8,7 @@
 //! answer before adopting any of it. One request is outstanding at a time.
 
 use super::convert;
-use super::core::{Cx, PeerState, SessionCore, context_for};
+use super::core::{Cx, PeerState, SessionCore};
 use super::events::{Diagnostic, LeaveReason, SessionEndReason, SessionEvent};
 use super::types::LinkId;
 use crate::commit::CommitChain;
@@ -16,6 +16,7 @@ use crate::ids::{CommitIndex, JoinOrder, PeerId};
 use crate::membership::{MemberStatus, Roster};
 use crate::protocol::{pb, pb::envelope::Body};
 use crate::state::StateRepresentation;
+use crate::visibility::representation_for;
 
 fn leave_reason(status: MemberStatus) -> LeaveReason {
     match status {
@@ -168,6 +169,9 @@ impl SessionCore {
         if let Some(p) = self.peers.get_mut(&sender) {
             p.host_capable = hb.host_capable;
             p.migration_eligible = hb.migration_eligible;
+            if hb.host_capable {
+                self.can_host.insert(sender);
+            }
         }
         let Some(head) = hb.head else { return };
         if self.pending_discard.is_none() {
@@ -353,8 +357,8 @@ impl SessionCore {
         let (Some(auth), true) = (&s.auth_state, from <= s.chain.head_index()) else {
             return;
         };
-        let ctx = context_for(s.chain.head(), &s.roster);
-        let rep = self.env.policy.build_representation(peer, auth, &ctx);
+        let ctx = self.context_for(s.chain.head(), &s.roster);
+        let rep = representation_for(&*self.env.policy, peer, auth, &ctx);
         let resp = pb::StateSyncResponse {
             commits: s
                 .chain

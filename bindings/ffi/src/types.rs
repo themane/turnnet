@@ -365,6 +365,12 @@ pub struct CommitContext {
     pub membership_epoch: u64,
     /// Active members, ascending join order.
     pub active_peers: Vec<String>,
+    /// The active members who can host, ascending join order: never a browser
+    /// player. Pick backups for hidden information from this list. Reliable in
+    /// `buildRepresentation` and `migrationCapable`; in `reconstruct`, decide
+    /// by what the representation holds instead.
+    #[uniffi(default = [])]
+    pub host_capable_peers: Vec<String>,
 }
 
 impl From<&CoreCtx> for CommitContext {
@@ -376,6 +382,7 @@ impl From<&CoreCtx> for CommitContext {
             state_version: c.state_version.get(),
             membership_epoch: c.membership_epoch.get(),
             active_peers: c.active_peers.iter().map(peer_hex).collect(),
+            host_capable_peers: c.host_capable_peers.iter().map(peer_hex).collect(),
         }
     }
 }

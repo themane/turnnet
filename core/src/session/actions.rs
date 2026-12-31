@@ -16,6 +16,11 @@ use crate::game::ActionOutcome;
 use crate::ids::{ActionId, CommitIndex, PeerId, StateVersion, Term};
 use crate::protocol::{pb, pb::envelope::Body};
 
+/// What a member's action leaves free in its control message for the envelope
+/// (ids, counters). Without it an action near 64 KiB passed
+/// `max_action_payload`, was never sent and never got an answer (M35 finding).
+const ENVELOPE_ROOM: usize = 512;
+
 /// An action this device sent and has no result for yet.
 #[derive(Clone, Debug)]
 pub(super) struct PendingAction {
@@ -126,6 +131,18 @@ impl SessionCore {
         if self.is_host() {
             let me = s.host;
             return self.host_action(cx, Reply::Local, me, action_id, payload, expected);
+        }
+        let largest = self
+            .env
+            .config
+            .frame_limits()
+            .max_control_message_bytes()
+            .saturating_sub(ENVELOPE_ROOM);
+        if payload.len() > largest {
+            return cx.event(SessionEvent::ActionRejected {
+                action_id,
+                reason: ActionRejectReason::PayloadTooLarge,
+            });
         }
         self.pending_actions.push(PendingAction {
             action_id,

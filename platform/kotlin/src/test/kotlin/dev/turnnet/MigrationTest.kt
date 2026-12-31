@@ -227,6 +227,57 @@ class MigrationTest {
     @Test fun hiddenStateMigration4() = runBlocking { hiddenStateMigration(4) }
     @Test fun hiddenStateMigration8() = runBlocking { hiddenStateMigration(8) }
 
+    /** The deck goes to the first two members after the host who can host at all. */
+    class CapableHeirs : ReplicationPolicy(43u, RepresentationKind.PUBLIC_PRIVATE) {
+        private fun heir(peer: String, ctx: CommitContext): Boolean {
+            val i = ctx.hostCapablePeers.indexOf(peer)
+            return i in 1..2 || (i == 0 && ctx.hostCapablePeers.size == 1)
+        }
+        override fun buildRepresentation(peer: String, auth: ByteArray, ctx: CommitContext) =
+            PeerRepresentation(auth.copyOf(8), null, if (heir(peer, ctx)) auth.copyOf() else null)
+        override fun migrationCapable(peer: String, ctx: CommitContext) = heir(peer, ctx)
+        override fun reconstruct(rep: StateRepresentation, ctx: CommitContext): ByteArray? = rep.recoveryMaterial
+    }
+
+    /** PRIV-010: the second player can never host, as in a browser; the policy sees that and picks the next two. */
+    private suspend fun hiddenStateSkipsJoinOnly(n: Int) {
+        val deck = 0x5eC12e7L
+        val rts = List(n) { i -> TurnNetRuntime.start(lan(fastSettings().copy(hostCapable = i != 1))) }
+        val games = List(n) { CardGame() }
+        val host = rts[0].createSession(
+            CreateOptions(n.toUInt(), HiddenCards.state(0, deck), JoinPolicy.OPEN, APP, ByteArray(0)), games[0], CapableHeirs(),
+        )
+        val invite = host.invite()
+        val sessions = mutableListOf(host)
+        for (i in 1 until n) {
+            val s = rts[i].joinInvite(clientOptions(), invite, games[i], CapableHeirs())
+            s.expect("SessionJoined") { it as? SessionEvent.SessionJoined }
+            sessions += s
+        }
+        for (s in sessions) s.awaitSnapshot { meshComplete(it, n) }
+        sessions[1].submitAction(byteArrayOf(4))
+        for (s in sessions) s.awaitSnapshot { it.headState?.let { r -> HiddenCards.counter(r.publicState) } == 4L }
+        for ((i, s) in sessions.withIndex().drop(1)) {
+            val material = s.snapshot().headState!!.recoveryMaterial
+            if (i in 2..3) assertEquals(deck, HiddenCards.deck(material!!), "heir $i holds the deck")
+            else assertNull(material, "member $i must not see the deck")
+        }
+        val oldId = host.snapshot().myPeerId!!
+        host.abort(); host.close(); rts[0].shutdown()
+        val survivors = sessions.drop(1)
+        for (s in survivors) s.expect("HostChanged") { e -> (e as? SessionEvent.HostChanged)?.takeIf { it.host != oldId } }
+        val idx = survivors.indexOfFirst { it.snapshot().myPeerId == survivors[0].snapshot().host }
+        assertTrue(idx in 1..2, "the new host is an heir, got member ${idx + 1}")
+        survivors[0].submitAction(byteArrayOf(3))
+        for (s in survivors) s.awaitSnapshot { it.headState?.let { r -> HiddenCards.counter(r.publicState) } == 7L }
+        assertEquals(deck, games[idx + 1].lastDeck, "the new host rebuilt the hidden deck")
+        survivors.forEach { it.close() }
+        rts.drop(1).forEach { it.shutdown(); it.close() }
+    }
+
+    @Test fun hiddenStateSkipsJoinOnly4() = runBlocking { hiddenStateSkipsJoinOnly(4) }
+    @Test fun hiddenStateSkipsJoinOnly8() = runBlocking { hiddenStateSkipsJoinOnly(8) }
+
     /** A joiner with another policy is refused; a policy that throws fails the commit, not the process. */
     @Test
     fun policyMismatchAndPolicyFailure() = runBlocking {

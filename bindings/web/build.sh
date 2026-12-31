@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds the browser package into bindings/web/pkg.
+# Builds the browser SDK into bindings/web/js/dist. Needs `npm ci` first.
 set -eu
 cd "$(dirname "$0")/../.."
 want=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/version = "\(.*\)"/\1/p')
@@ -9,7 +9,25 @@ if [ "$want" != "$have" ]; then
   echo "  cargo install wasm-bindgen-cli --version $want --locked" >&2
   exit 1
 fi
-CARGO_TARGET_DIR=target/web cargo build --profile web -p turnnet-web --target wasm32-unknown-unknown
-wasm-bindgen --target web --remove-name-section --remove-producers-section --out-dir bindings/web/pkg target/web/wasm32-unknown-unknown/web/turnnet_web.wasm
-f=bindings/web/pkg/turnnet_web_bg.wasm
+# The file goes to every player: keep this machine's folder names out of it.
+CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$HOME=~" CARGO_TARGET_DIR=target/web cargo build --profile web -p turnnet-web --target wasm32-unknown-unknown
+js=bindings/web/js
+wasm-bindgen --target web --remove-name-section --remove-producers-section --out-dir $js/src/wasm target/web/wasm32-unknown-unknown/web/turnnet_web.wasm
+# WebSockets open through js/src/socket.ts, which says why.
+glue=$js/src/wasm/turnnet_web.js
+if ! grep -q 'new WebSocket(' $glue; then
+  echo "found no 'new WebSocket(' in $glue" >&2
+  exit 1
+fi
+{ echo 'import { openSocket } from "../socket.js";'; sed 's/new WebSocket(/openSocket(/' $glue; } > $glue.new
+mv $glue.new $glue
+tsc=bindings/web/node_modules/.bin/tsc
+$tsc -p $js
+# What the types say against one sample of everything Rust sends.
+$tsc -p $js/check
+mkdir -p $js/dist/wasm
+cp $js/src/wasm/turnnet_web.js $js/src/wasm/turnnet_web_bg.wasm $js/dist/wasm/
+# A game's code against the finished package.
+$tsc -p $js/check/consumer
+f=$js/dist/wasm/turnnet_web_bg.wasm
 echo "wasm: $(wc -c <$f) bytes, gzip $(gzip -9c $f | wc -c) bytes"
