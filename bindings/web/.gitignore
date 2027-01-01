@@ -3,3 +3,6 @@
 /node_modules/
 /pkg/
 /test-results/
+/js/LICENSE-*
+/turnnet-web-*.tgz
+/consumer-check/game/node_modules/

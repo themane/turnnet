@@ -113,13 +113,18 @@ jobs:
       - run: npm ci
         working-directory: bindings/web
       - run: bindings/web/build.sh
-      - name: Chrome tests
-        working-directory: bindings/web
-        run: npx playwright test --project=chrome
+      # PKG-004: a project outside the repository installs only the packed
+      # file, builds with Vite and plays, in both browsers.
       # The runner has Chrome; Firefox is Playwright's own build.
       - name: Install Firefox
         working-directory: bindings/web
         run: npx playwright install --with-deps firefox
+      - name: Package check
+        working-directory: bindings/web
+        run: npx playwright test -c consumer-check
+      - name: Chrome tests
+        working-directory: bindings/web
+        run: npx playwright test --project=chrome
       - name: Firefox tests
         working-directory: bindings/web
         run: npx playwright test --project=firefox

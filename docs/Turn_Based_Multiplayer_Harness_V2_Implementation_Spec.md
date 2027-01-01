@@ -1998,6 +1998,10 @@ If full mesh proves too costly, changing topology is an architecture decision an
 - sample connection/test application;
 - diagnostics console/screens.
 
+## 62.3 Web SDK
+
+`turnnet-web` (TypeScript over WebAssembly), for browser players who join `INTERNET` games (PLAT-002, SDK-WEB-001). It exposes the member's half of the API; there is no hosting, no `GameAdapter` and no policy callback. It is delivered as an npm package file (PKG-004). Reference: `Session_API.md` §12.
+
 # 63. Repository layout
 
 Recommended:

@@ -1,5 +1,6 @@
 #!/bin/sh
-# Builds the browser SDK into bindings/web/js/dist. Needs `npm ci` first.
+# Builds the browser SDK into bindings/web/js/dist and packs it as
+# bindings/web/turnnet-web-<version>.tgz, which games install. Needs `npm ci` first.
 set -eu
 cd "$(dirname "$0")/../.."
 want=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/version = "\(.*\)"/\1/p')
@@ -31,3 +32,5 @@ cp $js/src/wasm/turnnet_web.js $js/src/wasm/turnnet_web_bg.wasm $js/dist/wasm/
 $tsc -p $js/check/consumer
 f=$js/dist/wasm/turnnet_web_bg.wasm
 echo "wasm: $(wc -c <$f) bytes, gzip $(gzip -9c $f | wc -c) bytes"
+cp LICENSE-MIT LICENSE-APACHE $js/
+npm pack --silent --pack-destination bindings/web ./$js

@@ -53,6 +53,10 @@ information, recovery, invites, configuration, testing, and a checklist.
 > phone tests (the Android SDK and same room are built; their device tests are
 > pending), iOS.
 
+Players can also join an Internet game from a web page, without the app: the
+TypeScript SDK `turnnet-web` ([bindings/web](bindings/web/README.md), guide
+§17). It is tested in Chrome and Firefox; phones are pending.
+
 ## Building
 
 Requires stable Rust (edition 2024) and `protoc` (protobuf compiler).
@@ -62,7 +66,8 @@ cargo test --workspace
 ```
 
 The Kotlin SDK and Android library build with Gradle; see
-[platform/README.md](platform/README.md).
+[platform/README.md](platform/README.md). The web SDK has its own build; see
+[bindings/web/README.md](bindings/web/README.md).
 
 ## Documentation
 

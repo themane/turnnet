@@ -156,21 +156,21 @@ test('the relay restarts: everyone reconnects', async ({ game, context }) => {
 });
 
 test('the relay in use is lost: the game goes on over the other', async ({ game, context }) => {
-  test.setTimeout(150_000);
+  test.setTimeout(240_000);
   // Everyone starts on `a`: `b` is down until then. With both up each player
-  // picks one, and the one stopped here might be nobody's. Iroh takes about
-  // 40 s to change relays, on desktops as well: less than the 60 s after which
-  // the host removes a player.
+  // picks one, and the one stopped here might be nobody's. Iroh takes 30
+  // to 45 s to change relays, on desktops as well, and now and then just over
+  // 60 s in Firefox on a busy machine: so 90 s here, for the host as well.
   const a = await startRelay();
   let b = await startRelay();
   await b.stop();
   try {
     const moves = 40;
-    const t = await table(game, context, { desktops: 1, tabs: 2, moves, relay: [a.url, b.url], 'remove-after': 60 });
+    const t = await table(game, context, { desktops: 1, tabs: 2, moves, relay: [a.url, b.url], 'remove-after': 90 });
     b = await startRelay(Number(new URL(b.url).port));
     await a.stop();
     const at = Date.now();
-    const back = await Promise.all(t.tabs.map((x) => x.saw((m) => m.what === 'moved' && m.t > at + 1000, 60_000)));
+    const back = await Promise.all(t.tabs.map((x) => x.saw((m) => m.what === 'moved' && m.t > at + 1000, 90_000)));
     console.log(`one relay lost: next moves after ${back.map((m) => m.t - at)} ms`);
     await allSame(t.tabs, t.others, moves, 90_000);
     expect(t.host.lines.some((l) => l.text.startsWith('REMOVED_PEER'))).toBe(false);

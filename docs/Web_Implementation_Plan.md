@@ -1,8 +1,8 @@
 ---
 document: turnnet_v2_web_implementation_plan
-version: 0.8
-status: approved 2026-12-31 (PLAT-002, PLAN-WEB-001); M33 and M34 done and merged; M35 and M36 built and tested on the branch web-sdk, not merged; M37 automated part done, hand tests open
-date: 2026-12-31
+version: 0.9
+status: approved 2026-12-31 (PLAT-002, PLAN-WEB-001); M33 and M34 done and merged; M35 and M36 done and merged; M37 merged, its hand tests open; M38 built; M39 waits for the server and the wire freeze
+date: 2027-01-01
 working_name: TurnNet
 derived_from:
   - Turn_Based_Multiplayer_Harness_V2_Decisions.md
@@ -102,7 +102,7 @@ The published web SDK has no npm dependencies of its own.
 2. A new crate `bindings/web` and a TypeScript package on top of it.
 3. Joining by invite, playing, leaving, reconnecting, following a host change, and getting a seat back after a page reload.
 4. Automated tests with real Chrome tabs next to desktop players, and hand tests on Android phones (Chrome and Firefox, PLAT-003).
-5. Your own relay before the public launch, with optional access tokens (M39).
+5. Your own relay before the public launch (M39). Access tokens were left out on 2027-01-01 (Q-9).
 
 ### Out of scope
 
@@ -151,6 +151,8 @@ Answered 2026-12-31:
 - **Q-7 (a):** TurnNet never makes a player who cannot host a backup (PRIV-009).
 - **Q-8 (a):** the policy is told who can host: one new list in `CommitContext`, in Rust and Kotlin (PRIV-010).
 - **A browser player left alone** keeps the 83 s wait for the host (C-7 unchanged); M36's target for that case is 90 s.
+- **Q-9 (2027-01-01), relay access tokens:** not now (RELAY-WEB-002). Anyone can read a token in a web page, and Iroh's relay knows only fixed ones. The relay gets traffic limits per player instead; tokens can be added later.
+- **M39 (2027-01-01):** nothing is prepared before the server is bought; the web work stops after M38.
 - **Q-5, own answer:** Chrome and Firefox; other browsers only if they are needed later (PLAT-003). Both run in the browser job on GitHub (extends Q-3).
 
 | ID | Question | Options | Recommendation | Needed by |
@@ -174,7 +176,8 @@ bindings/web/             turnnet-web: Rust crate exposed to JavaScript
   js/                     TypeScript package: typed API, page events, seat storage
   test-page/              small counter-game page used by the tests
   tests/                  browser tests (Playwright, real Chrome)
-  consumer-check/         a separate project that uses only the packaged SDK
+  consumer-check/         the tests of the packed SDK
+    game/                 the guide's example: a separate project that uses only the packed SDK
 docs/Web_Implementation_Plan.md   this plan, with "as built" sections
 ```
 
@@ -468,7 +471,7 @@ The Chrome tests cover the table above. For hidden cards, each test searches the
 | Host killed, only tabs left | 3 or 7 tabs: a clear end after 32 to 34 s (limit 60 s). One tab: 83 s (limit 90 s) |
 | Offline for 5 s, 30 s, 2 min | next move after about 1 s each (limit 10 s). After 2 min the session had already ended (`ReconnectFailed` after 60 s), and the page came back by calling `restore`: a game has to do that itself |
 | Removed while away | told `Removed` |
-| Relay restarted; the relay everyone uses lost, with a second one there | next move after 2 to 6 s; about 40 s. No player removed (the host waits 60 s) |
+| Relay restarted; the relay everyone uses lost, with a second one there | next move after 2 to 6 s; 30 to 45 s, at times 60 s in Firefox (M38, finding 5). No player removed (the host waits 90 s in the second test) |
 | Tab hidden for 7 min; tab frozen for 7 min | next move after 12 ms; 86 ms (limit 10 s) |
 | Duplicated tab; seat damaged, a host's, or too large | refused or reported as planned; the first tab plays on |
 | 30 min mixed at 8 players (4 desktops, 4 tabs), three seeds | all pass: 999 reloads, 700 cuts of 1 to 25 s and 6 host deaths in total; all remaining players end with the same state and no card twice |
@@ -482,7 +485,7 @@ The Chrome tests cover the table above. For hidden cards, each test searches the
 4. **The normal suite plays the mixed game for one minute.** The 30 minutes run when asked: `TN_MIXED_MIN=30`.
 5. **The 30-minute runs and the 7-minute hidden and frozen runs came before the last small fix:** a session that ran out of time during the change of connection could have reported its end and then gone on. That moment lasts milliseconds and has no test of its own. The three full runs include the fix.
 
-**Known:** losing the relay in use stops a game for about 40 s, although a second one is there. Iroh takes that long to change relays on every platform: two desktop players alone took 49 s here, and Phase 4 measured 30 to 43 s. A game that removes players sooner than after 60 s may lose some.
+**Known:** losing the relay in use stops a game for 30 to 45 s, and at times 60 s in Firefox (M38, finding 5), although a second one is there. Iroh takes that long to change relays on every platform: two desktop players alone took 49 s here, and Phase 4 measured 30 to 43 s. A game that removes players sooner than after 90 s may lose some.
 
 The seat grows by about 300 bytes with every move, and session storage holds about 5 MB. With a small state that is well over 10,000 moves. A game whose seat no longer fits goes on, and `seatSaved` and `SeatNotSaved` tell it.
 
@@ -544,7 +547,7 @@ Iroh's free relays already have HTTPS addresses. A later move to a domain change
 
 **Test page:** <https://themane.github.io/turnnet/>, on the branch `gh-pages`, updated by `bindings/web/hand-test/publish.sh`. The branch holds the page and the built SDK, nothing else.
 
-**Deviations:** the build now removes this machine's folder names from the WebAssembly file, which every player downloads. The browser job on GitHub (Q-3) also installs Firefox and runs its tests (approved by the owner, 2026-12-31); it has not run there yet.
+**Deviations:** the build now removes this machine's folder names from the WebAssembly file, which every player downloads. The browser job on GitHub (Q-3) also installs Firefox and runs its tests (approved by the owner, 2026-12-31); it has passed there since (PR 21).
 
 **Not tested:** anything on a phone; a hidden or locked page in Firefox (Playwright's Firefox always counts as visible); a sleeping computer; the Android app as host with browser players; battery; other browsers (PLAT-003). Kotlin and Android tests were not run again, because nothing they use has changed since M36.
 
@@ -563,11 +566,55 @@ Iroh's free relays already have HTTPS addresses. A later move to a domain change
 
 **Exit:** all pass; "as built" sections complete; a plain summary of what was and was not tested. **You decide whether to buy the server.**
 
+#### M38 as built: results and deviations (2027-01-01)
+
+**Built**
+
+- **The package file** (PKG-004): `build.sh` now also packs `turnnet-web-0.1.0-SNAPSHOT.tgz` (1.1 MB): the SDK, its types, a README and the licences. It is not published anywhere.
+- **A game project of its own** (`bindings/web/consumer-check/game`), which knows only that file. The test copies it outside the repository, installs, builds it with Vite and plays it by clicking its buttons.
+- **The web chapter of the Integration Guide** (§17). Its code is that game, and a test compares the two. The Kotlin code for hosting and making the link is compiled and run as well.
+- **One version** for the web, Kotlin and Android SDKs, held by a test. The web package was `0.1.0-snapshot` and is now `0.1.0-SNAPSHOT` like the others.
+- `Session_API.md` §12, `protocol.md` §5.1, Implementation Spec §62.3, AI Context, Decisions and the READMEs.
+
+No change to the SDK's API, the Rust runtime or the wire format.
+
+**Found by the tests, all in the new example, test or guide code**
+
+1. The example page waited for a new player when one was removed for good, so the game stood still after a host loss. It now waits only before the first move.
+2. The guide's first Kotlin code did not compile.
+3. `npm ci` does not notice a new SDK file under the same version: it silently keeps the old one. The guide says to install the file again after every build.
+4. The host-loss test first failed in 3 of 6 runs, through two faults in the test's own players. Corrected, it passed 6 of 6.
+
+**Found by the long runs, in code this milestone did not change**
+
+5. **Changing relays can take 60 s in Firefox, not about 40 s.** "The relay in use is lost" failed once in a full run: a tab was not back within the test's 60 s. Repeated 48 times with Docker loading the machine and a longer limit, every tab came back, after about 30, 40 or 60 s; 13 of 96 needed 60.3 s. Without that load, 28 of 28 were back within 46 s. Nobody is stuck, but a game that removes players after 60 s can lose one. The owner raised the test's limit from 60 to 90 s (2027-01-01); its host now also waits 90 s before removing a player. The guide says so too.
+6. **HM-021 shows up more often than noted.** The offline soak flagged one round in each of three runs (3 of 29 rounds; the Decisions file says about 1 in 27). Each time one player was changing its address as the game ended, had the same final state as the others, and ended with `NoSurvivors`.
+
+**Results**
+
+| Checks | Result |
+|---|---|
+| Rust | 440 passed, 0 failed, 9 ignored; with `unredacted-debug` 437 passed, 0 failed, 9 ignored; formatting and lints clean, browser build included |
+| Kotlin/JVM; Android | 82 passed; the library, unit tests, sample app and release build with R8 |
+| No-network test (`iroh/offline-test.sh`) | 140 passed |
+| Package check | 30 passed in Chrome and Firefox together: games of 2, 4 and 8, reload, old and broken links, leaving, Vite's development server, a desktop Kotlin app hosting 1, 3 and 7 browser players, and that app closed mid-game |
+| Browser suites | Chrome 78 passed, Firefox 76 passed, with the 90 s limit. The full run before it, with 60 s, failed 1 Firefox test (finding 5) |
+| Docker `play`, `faults`, `discover`, `internet` | all passed |
+| Docker `offline` | **1 check failed** in the full run (finding 6), all others passed |
+
+**Deviations**
+
+- The games with an app host on the Kotlin SDK run on the dev machine only (`TN_KOTLIN=1`), not on GitHub: the browser job there has no Kotlin build. Its new step runs the rest of the package check (approved with Q-3).
+- That a build with another `wasm-bindgen` version stops was checked already; it now has a test.
+- Work on M39 was not started (owner's choice, §3).
+
+**Not tested:** anything on a phone (M37's checklist); the Android app itself as host for browser players (a desktop app on the same Kotlin SDK was); build tools other than Vite; Vite with a UI framework; browsers other than Chrome and Firefox; Android on an emulator or device.
+
 ### M39 — Your own relay and launch check
 
 **Needs:** the server and domain; the wire freeze (M32) done.
 
-**Build:** a written setup guide and configuration for `iroh-relay` 1.7 (HTTPS certificate, **UDP port 7842 open** so that devices can measure the relay (M34 finding), restart after a crash or reboot, traffic limits), and optional relay access tokens in the Rust, Kotlin and web SDKs. The token API is put to you before it is built.
+**Build:** a written setup guide and configuration for `iroh-relay` 1.7 (HTTPS certificate, **UDP port 7842 open** so that devices can measure the relay (M34 finding), restart after a crash or reboot, traffic limits per player). No access tokens (Q-9).
 
 **Tests**
 
@@ -575,7 +622,6 @@ Iroh's free relays already have HTTPS addresses. A later move to a domain change
 |---|---|
 | Your relay | the M33, M35 and M36 Chrome suites and the M37 mixed game, on your server |
 | Restart | the server reboots mid-game; players reconnect |
-| Tokens, if built | valid accepted; missing, wrong and expired refused, with a clear error |
 | Load | several 8-player relayed games at once for an hour; data and memory recorded, to size the server |
 | No leftovers | the release configuration contains no free public relay |
 
@@ -613,4 +659,6 @@ Work happens on one branch with one commit per milestone. M34 was merged by itse
 
 ## 8. Next
 
-1. M37: the hand tests in [Web_Hand_Test_Checklist.md](Web_Hand_Test_Checklist.md), then fixes for what they find.
+1. M37: the owner's hand tests in [Web_Hand_Test_Checklist.md](Web_Hand_Test_Checklist.md), then fixes for what they find.
+2. The wire freeze (M29 to M32, `Wire_Freeze_Plan.md`), which waits for the owner's answers and comes before M39.
+3. M39, once the server is bought.
