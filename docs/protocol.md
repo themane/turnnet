@@ -291,6 +291,8 @@ These hashes provide integrity, convergence and branch detection. They do not pr
 - In `LOCAL_LAN` the endpoint has relays disabled and no address lookup services (no DNS, no pkarr), so it never contacts the Internet (LAN-002). It starts without waiting for any online state (IROH-011).
 - The Iroh `EndpointId` is the link's transport identity, authenticated by Iroh's TLS. It is never a `peer_id` (IROH-004). A fresh key is made at each runtime start; it is never stored in the recovery blob.
 
+**Browser peers** (M34, PLAT-002) speak the same protocol over the same ALPN; there is no browser variant of any message. What differs is only what they can say: their Iroh routes hold a relay URL and no direct address, every link of theirs is relayed, and their `Capabilities` carry `host_capable = false` from the first `HELLO` or `JOIN_REQUEST` on. So they are never elected, never get a host transfer, and receive no recovery material (PRIV-009).
+
 ### 5.2 Iroh routes
 
 For `TRANSPORT_KIND_IROH`, a `RouteDescriptor` holds:

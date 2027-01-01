@@ -6,12 +6,15 @@
 //! and no game-rule callback (P-2, P-3).
 //!
 //! On every target but the browser this crate is empty, except for the tests
-//! that hold the SDK's types to `json.rs` and `names.rs`.
+//! that hold the SDK's types to `json.rs` and `names.rs`, and its version to
+//! the apps'.
 
 #[cfg(any(target_family = "wasm", test))]
 mod json;
 #[cfg(any(target_family = "wasm", test))]
 mod names;
+#[cfg(test)]
+mod versions;
 
 #[cfg(target_family = "wasm")]
 mod error;

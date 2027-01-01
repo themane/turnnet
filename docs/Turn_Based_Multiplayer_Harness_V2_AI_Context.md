@@ -1241,10 +1241,12 @@ References:
 
 **SDK packaging (PKG-001 to PKG-003, 2026-12-22):** game apps outside this repository get `dev.turnnet:turnnet-kotlin` and `dev.turnnet:turnnet-android` (`0.1.0-SNAPSHOT` until the wire freeze) from Maven local (`./gradlew publishToMavenLocal` in `platform/`). The AAR ships R8 rules for JNA and the bindings. `platform/consumer-check/check.sh` proves it on the published coordinates only; it also runs in CI.
 
+**Web SDK packaging (PKG-004, 2027-01-01, M38):** `bindings/web/build.sh` packs the TypeScript SDK as `turnnet-web-<version>.tgz`, with the Kotlin SDK's version (a test compares them). `bindings/web/consumer-check/` proves it: `game/` is the example of the Integration Guide §17 (a test compares the two), copied outside the repository, installed from the file, built with Vite and played in Chrome and Firefox; with `TN_KOTLIN=1` also against an app host on the published Kotlin SDK. The relay has no access tokens (RELAY-WEB-002).
+
 Open items:
 
 - the wire and hash freeze (Phase 4 Q-5): planned in `Wire_Freeze_Plan.md` (M29–M32), waiting for the owner's answers;
-- browser players (join-only, `INTERNET` only): approved in PLAT-002, planned in `Web_Implementation_Plan.md` (M33–M39); M33 (trial) and M34 (runtime in a browser, `bindings/web`) are done and merged, CI included; M35 (TypeScript SDK, `bindings/web/js`) and M36 (reload, host loss, network loss) are built and tested on the branch `web-sdk`; M37 (real networks, Android phones, Firefox) is under way: Firefox passes the automated tests, phones are tested by hand (`Web_Hand_Test_Checklist.md`); Chrome and Firefox are the target browsers, others untested (PLAT-003);
+- browser players (join-only, `INTERNET` only; PLAT-002), planned in `Web_Implementation_Plan.md` (M33–M39): M33 to M36 are done and merged; M37 is merged and stays open for the tests on phones, which the owner does by hand (`Web_Hand_Test_Checklist.md`); M38 (package, guide, acceptance) is built; M39 (own relay) waits for the owner's server and for the wire freeze (M32). Chrome and Firefox are the target browsers, others untested (PLAT-003);
 - every phone row of the plan (the M23 matrix, the M25 Nearby spike, same room on phones, Android 17's permission on a phone);
 - HM-021 (accepted limitation): a member that misses `SESSION_END` while re-linking ends as `NoSurvivors`, with the final state;
 - iOS, after the web plan (ROAD-005, ROAD-006);

@@ -1,8 +1,8 @@
 ---
 document: turnnet_game_integration_guide
-version: 0.2
+version: 0.3
 status: preview
-date: 2026-12-20
+date: 2027-01-01
 audience:
   - game developers integrating TurnNet
 ---
@@ -11,7 +11,7 @@ audience:
 
 How to build a 2–8 player turn-based multiplayer game on TurnNet.
 
-> **Status: preview.** Phase 1 of TurnNet (M1 to M8) is complete: identities, protocol, commit chain, the session core with create, discover, join, member mesh, heartbeats, actions and commits, catch-up sync, leave/remove and invites, hidden-information replication policies, host migration, graceful host transfer, split-brain fencing, reconnect and redial, route rebinding, the recovery blob and lifecycle reports, all tested in the deterministic simulator (including a 1 000-seed randomized fault soak). **Phase 2 (M9 to M13) is complete:** `turnnet-iroh` runs sessions over Iroh QUIC on a local network with no Internet and no relay, and drives the core for you (§5.7). **Phase 3 (M14 to M15) is complete:** players on the same Wi-Fi find a game without an invite, and the whole Local LAN profile is tested with no Internet. **Phase 4 (M16 to M19) is built and tested:** Internet play with your game's relays, through NAT routers, relays and IPv6, with path changes, host death and restarts, in Docker and once through n0's public relays (§5.7, "Playing over the Internet"). **Phases 5–6 for Android (M20 to M28) are built and tested on the desktop JVM and the Android emulator, not yet on phones:** the Kotlin SDK for Android and desktop JVM apps (§6), Android network and lifecycle helpers, and same-room play over Google Nearby with Wi-Fi Aware as fallback. iOS comes later. The session API in this guide follows [Session_API.md](Session_API.md). Names and signatures may change before release. Code marked *planned* will not compile yet.
+> **Status: preview.** Phase 1 of TurnNet (M1 to M8) is complete: identities, protocol, commit chain, the session core with create, discover, join, member mesh, heartbeats, actions and commits, catch-up sync, leave/remove and invites, hidden-information replication policies, host migration, graceful host transfer, split-brain fencing, reconnect and redial, route rebinding, the recovery blob and lifecycle reports, all tested in the deterministic simulator (including a 1 000-seed randomized fault soak). **Phase 2 (M9 to M13) is complete:** `turnnet-iroh` runs sessions over Iroh QUIC on a local network with no Internet and no relay, and drives the core for you (§5.7). **Phase 3 (M14 to M15) is complete:** players on the same Wi-Fi find a game without an invite, and the whole Local LAN profile is tested with no Internet. **Phase 4 (M16 to M19) is built and tested:** Internet play with your game's relays, through NAT routers, relays and IPv6, with path changes, host death and restarts, in Docker and once through n0's public relays (§5.7, "Playing over the Internet"). **Phases 5–6 for Android (M20 to M28) are built and tested on the desktop JVM and the Android emulator, not yet on phones:** the Kotlin SDK for Android and desktop JVM apps (§6), Android network and lifecycle helpers, and same-room play over Google Nearby with Wi-Fi Aware as fallback. **Browser players (M34 to M38)** join Internet games from a web page (§17). iOS comes later. The session API in this guide follows [Session_API.md](Session_API.md). Names and signatures may change before release. Code marked *planned* will not compile yet.
 >
 > Sections 1–4 and the checklist (§16) describe how the library works and how to design your game. They don't depend on API details and are safe to follow now.
 
@@ -34,7 +34,8 @@ How to build a 2–8 player turn-based multiplayer game on TurnNet.
 | Iroh `INTERNET` over NATs and IPv6, path changes, host migration, acceptance | ✅ M17–M19, in Docker; not yet on real routers, mobile networks or phones |
 | Android (Kotlin) SDK, phone tests on LAN and Internet | Phase 5, Android plan (M20–M23) |
 | Same-room (Google Nearby, Wi-Fi Aware) on Android | Phase 6, Android plan (M24–M28) |
-| iOS (Swift) SDK, same room on iOS | after the Android plan |
+| Browser players: join and play Internet games from a web page (`turnnet-web`, §17) | ✅ M34–M38, in Chrome and Firefox; phones pending |
+| iOS (Swift) SDK, same room on iOS | after the web plan |
 
 ---
 
@@ -693,6 +694,7 @@ Invites matter in sessions created with `JoinPolicy::RequireCapability`; an `Ope
 - Set an expiry and, optionally, a maximum number of uses. Revoke invites when the game starts.
 - An invite can be shown as a QR code, deep link, copyable text or file. Don't assume the joining player can scan a QR code shown on their own phone.
 - Invites are tied to the host that created them. After a host change, have the new host create a fresh one.
+- For browser players, put the invite in a link behind the `#`, and create the session invite-only (§17.2).
 - Internet invites contain network addresses, which can include IP addresses. Treat them as private.
 
 ---
@@ -846,3 +848,223 @@ for frame in decoder.feed(&bytes_from_stream)? {
 - [ ] The recovery blob is stored in secure storage and deleted when the session ends (§9.2).
 - [ ] Invites expire or are revoked and treated as private (§10).
 - [ ] Simulator tests cover 2, 4 and 8 players with host death and disconnects (§12).
+
+---
+
+## 17. Browser players
+
+People can join an **Internet** game from a web page, by a link, without installing the app (Decisions PLAT-002). The npm package `turnnet-web` does for a page what the Kotlin SDK does for an app. The code in this section is the example game in `bindings/web/consumer-check/game`; a test compares the two, builds the game and plays it in Chrome and Firefox.
+
+### 17.1 What to know first
+
+- **A browser player never hosts.** Every game needs an app player who can: they create the game and share the link. If the last app player who can host leaves for good, the game ends (`NoEligibleHost`, or `NoSurvivors` after about 83 s for a browser player left alone). Tell players so, and prefer games with two or more app players.
+- **Internet only, always through your relay.** There is no same-room or same-Wi-Fi play in a browser. The relay sees who talks and how much, never the moves. Expect 60 to 100 KB a minute per browser player at one move a second.
+- **No rules in the page.** Only the host runs `validate_and_apply`. The page sends actions and shows states, so it needs your state and action formats, not your rules.
+- **Chrome and Firefox**, on desktop and Android, are the browsers TurnNet is tested in (PLAT-003). Others may work. The phone tests are still open (`Web_Hand_Test_Checklist.md`).
+- **The same everywhere:** the relay list, the `appId`, the policy id and the state limit must equal those of your apps. A website changes at once and installed apps do not, so when your formats change, change the `appId` and keep the old page online for the old apps.
+
+### 17.2 In the app: an invite-only game and its link
+
+```kotlin
+/** The link for browser players. A browser keeps what follows the `#` to itself. */
+fun webLink(page: String, invite: ByteArray): String =
+    page + "#" + Base64.getUrlEncoder().withoutPadding().encodeToString(invite)
+
+suspend fun hostForBrowsers(runtime: TurnNetRuntime, players: Int, state: ByteArray, game: GameAdapter): Session {
+    val session = runtime.createSession(
+        CreateOptions(
+            maxPlayers = players.toUInt(),
+            initialGameState = state,
+            joinPolicy = JoinPolicy.REQUIRE_CAPABILITY, // nobody without the link
+            appId = "example.counter.1".toByteArray(),
+            displayMetadata = "Ana".toByteArray(),
+        ),
+        game,
+    )
+    // Arrives as SessionEvent.InviteCreated, once this device has reached a relay.
+    session.createInvite(InviteSettings(ttlMs = 3_600_000u, maxUses = null)) // for one hour
+    return session
+}
+```
+<!-- tested: platform/consumer-check/desktop/src/main/kotlin/dev/turnnet/consumer/WebHost.kt -->
+
+`runtime` is an ordinary Internet runtime: `TurnNetRuntime.start(TurnNet.internet(Relays.Custom(relays)))`. In Rust, set `join_policy: JoinPolicy::RequireCapability`, send `Command::CreateInvite`, and write `invite.encode()` as base64url without padding after the `#`.
+
+- **Create the game invite-only (`REQUIRE_CAPABILITY`) whenever you share links.** An `OPEN` game, the default in Rust, also admits a player whose invite has expired or was revoked: there the invite only says where the game is.
+- **A link is a password.** It admits whoever holds it. Give it an end time, revoke it once everybody is in, and keep it out of logs. Behind the `#` it never reaches your web server.
+- **After a host change, share a new link.** The new host creates a new invite (§10). Players already in the game need no new link; for them play pauses and goes on.
+
+### 17.3 Install the package
+
+`bindings/web/build.sh` writes `bindings/web/turnnet-web-0.1.0-SNAPSHOT.tgz`. It is not on the public npm registry. Copy it into your project and install the file:
+
+```bash
+npm install ./turnnet-web-0.1.0-SNAPSHOT.tgz
+```
+
+After every new build, copy the file and run the same command again. `npm ci` alone does not notice a changed file under the same version: it silently keeps the old SDK from its cache, and on a machine without that cache it stops with `EINTEGRITY`. `await TurnNet.version()` gives the TurnNet version, the same number as `TurnNet.version()` in the Kotlin SDK of the same build.
+
+The SDK loads one WebAssembly file (2.8 MB, 1.1 MB compressed: let your web server compress `.wasm`). With Vite:
+
+```js
+import { defineConfig } from "vite";
+
+export default defineConfig({
+  base: "./", // The page may live in a folder of the site.
+  // For `vite dev`: keeps the SDK's WebAssembly file next to its code.
+  optimizeDeps: { exclude: ["turnnet-web"] },
+});
+```
+<!-- tested: bindings/web/consumer-check/game/vite.config.js -->
+
+Other tools that understand `new URL("file.wasm", import.meta.url)` should work, but only Vite is tested. A page can also import `dist/index.js` directly, without any tool.
+
+**Serve the page over HTTPS.** Without it (`localhost` excepted) the browser gives no lock, no seat is saved, and a reload loses the player's place. If your site sets a content security policy, it needs `'wasm-unsafe-eval'` in `script-src`, and in `connect-src` `'self'` and each relay twice: `https://relay.example wss://relay.example`.
+
+### 17.4 A complete page
+
+The page has a status line, the count, the players and three buttons (`index.html` in the example). Its settings:
+
+```ts
+/** Your own relays, the same list as in your apps. */
+export const relays = ["https://relay.example"];
+/** The same `appId` as in your apps. */
+export const appId = new TextEncoder().encode("example.counter.1");
+```
+<!-- tested: bindings/web/consumer-check/game/src/config.ts -->
+
+```ts
+import { TurnNet, TurnNetError, decodeInvite, inviteFromText } from "turnnet-web";
+import type { JoinRejectReason, SessionEvent, Snapshot } from "turnnet-web";
+import { appId, relays } from "./config";
+
+const el = (id: string) => document.getElementById(id) as HTMLButtonElement;
+const say = (text: string) => void (el("status").textContent = text);
+
+/** The game's own state format: here the number of moves, in 8 bytes. */
+function movesIn(s: Snapshot): number {
+  const bytes = s.gameState?.publicState;
+  return bytes ? Number(new DataView(bytes.buffer, bytes.byteOffset).getBigUint64(0)) : 0;
+}
+
+/** Everything on screen comes from the snapshot, never from a click. */
+function render(s: Snapshot): void {
+  if (!s.info || s.state === "Ended") return;
+  const players = s.peers.filter((p) => p.status === "Active");
+  // Only before the first move: later the game goes on without those who left.
+  const missing = movesIn(s) === 0 ? s.info.maxPlayers - players.length : 0;
+  // Whose turn it is is the game's rule, not TurnNet's.
+  const turn = players[movesIn(s) % players.length];
+  el("count").textContent = String(movesIn(s));
+  el("players").replaceChildren(...players.map((p) => {
+    const li = document.createElement("li");
+    li.textContent = `Player ${p.joinOrder + 1}${p.isMe ? " (you)" : ""}${p.connectivity === "Unreachable" ? ", reconnecting" : ""}`;
+    return li;
+  }));
+  el("move").disabled = s.state !== "ConnectedClient" || missing > 0 || !turn?.isMe;
+  el("leave").disabled = false;
+  if (s.state === "Reconnecting") say("Reconnecting");
+  else if (s.state === "HostSuspected" || s.state === "Migrating") say("Waiting for the host");
+  else if (missing > 0) say(`Waiting for ${missing} more`);
+  else say(turn?.isMe ? "Your turn" : "Another player's turn");
+}
+
+/** Why the player is not in the game, in words that help. */
+function refusal(reason: JoinRejectReason): string {
+  switch (reason) {
+    case "CapabilityRequired":
+    case "CapabilityInvalid":
+    case "CapabilityExpired":
+      return "This link no longer works. Ask for a new one.";
+    case "SessionFull":
+    case "NotJoinable":
+      return "This game takes no more players.";
+    case "AppMismatch":
+    case "PolicyMismatch":
+    case "ProtocolMismatch":
+      return "This page and the app have different versions. Update the app and reload this page.";
+    default:
+      return "The game cannot be reached.";
+  }
+}
+
+function over(text: string, again = false): void {
+  say(text);
+  el("move").disabled = el("leave").disabled = true;
+  el("again").hidden = !again;
+}
+
+function onEvent(e: SessionEvent): void {
+  switch (e.type) {
+    case "JoinRejected":
+      return over(refusal(e.reason), e.reason === "Unreachable" || e.reason === "Timeout");
+    case "SessionEnded":
+      if (e.reason === "Ended") return over("The game is over.");
+      if (e.reason === "Left") return over("You left the game.");
+      if (e.reason === "Removed") return over("You were removed from the game.");
+      // Contact was lost, and the seat is kept: a reload tries again.
+      return over("The connection was lost.", true);
+  }
+}
+
+async function start(): Promise<void> {
+  const invite = inviteFromText(location.hash.slice(1));
+  const { sessionId } = await decodeInvite(invite);
+  // A link to another game than the one this tab was in: give that seat up.
+  if (sessionStorage.getItem("game") !== sessionId) TurnNet.forgetSeat(appId);
+  sessionStorage.setItem("game", sessionId);
+
+  const turnnet = await TurnNet.start({ relays });
+  // After a reload the player goes on in the same seat.
+  const session = (await turnnet.restore({ appId })) ?? (await turnnet.joinInvite({ appId, invite }));
+  session.onEvent((e) => {
+    onEvent(e);
+    // A refused move changes no state, so no new snapshot comes.
+    if (e.type === "ActionRejected") render(session.snapshot);
+  });
+  session.onSnapshot(render);
+  render(session.snapshot);
+  el("move").onclick = () => {
+    el("move").disabled = true; // The next snapshot decides again.
+    session.submitAction(new Uint8Array([1]));
+  };
+  el("leave").onclick = () => session.leave();
+}
+
+el("again").onclick = () => location.reload();
+addEventListener("hashchange", () => location.reload()); // Another link in the same tab.
+say("Connecting");
+console.info(`TurnNet ${await TurnNet.version()}`);
+start().catch((e: unknown) => {
+  const code = e instanceof TurnNetError ? e.code : undefined;
+  if (code === "InvalidInvite") over("This link is not complete.");
+  else if (code === "SeatInUse") over("You are playing this game in another tab.");
+  else over(`Something went wrong: ${code ?? e}`, true);
+});
+```
+<!-- tested: bindings/web/consumer-check/game/src/main.ts -->
+
+### 17.5 What the SDK does by itself, and what it leaves to you
+
+- **Results are events.** `submitAction` and `leave` return at once. Each action gets exactly one `ActionCommitted` or `ActionRejected`. Two clicks on the same state do not count twice: the second is refused as `StaleContext`. To send the very same move again, pass your own `actionId` (32 hex characters); it counts once.
+- **Reload.** The player's seat is kept in the tab's session storage until the tab closes, and `restore` brings the player back into it. The session starts as `Reconnecting`, with the last state this tab had; `ConnectionRestored` or `SessionEnded` follows. A move that was under way is sent again and counts once, so look at the state before you repeat it.
+  - `restore` gives `null` when there is no seat. It throws `SeatInUse` when another tab, such as a duplicate, plays with it, and `RestoreFailed` when it is damaged.
+  - The seat is forgotten when the player leaves, is removed or the game ends. After `ReconnectFailed`, `NoSurvivors` or `NoEligibleHost` it is kept: offer "try again".
+  - `restore` does not look at the link, so give up the old seat when the link is for another game, as the example does.
+  - `session.seatSaved` tells whether a reload is safe. The diagnostic `SeatNotSaved` says why not: `TooLarge` (the storage holds about 5 MB, and the seat grows with every move), `NoStorage` or `NoLock` (no HTTPS).
+- **Closing the tab is not leaving.** The others see the player drop out, and your app decides when to remove them (§2.3). Offer a "leave" button.
+- **Hidden tabs and lost networks.** The SDK reconnects by itself when the page comes back into view or online. Phones may stop a hidden page completely; the player is back about a second after returning. If the relay itself was unreachable for a minute while the browser was online, coming back can take up to about 50 s. If you run two relays and the one in use fails, the game goes on over the other after 30 to 45 s, at times after 60 s in Firefox: wait at least 90 s before you remove a browser player.
+- **Offline.** `turnnet.relayReady` is `false` while no relay is connected. An unreachable relay is reported as `JoinRejected(Unreachable)` only after about 35 s, so show "connecting" meanwhile.
+- **Hidden cards (§7).** Pass `policy: { id, kind: "PublicPrivate" }` to `joinInvite` and `restore`, with your apps' policy id. The page gets `publicState` and its own `privateState`, and never anybody's recovery material. In the apps, pick backups from `hostCapablePeers`.
+- **States over 1 MiB.** Pass `maxStateBytes` to `TurnNet.start`, equal to the apps' limit, up to 16 MiB. Such states are too large for the saved seat.
+- **Load no script you do not trust on the game's page.** Any script there can read the seat: the player's own cards, and the secret that proves who they are (REC-014).
+- **Errors** are `TurnNetError` with a stable `code`. What only an app can do gives `NotInBrowser`. The full list of calls, events and codes is in [Session_API.md](Session_API.md) §12 and in the package's types.
+
+### 17.6 Checklist for the web page
+
+- [ ] The app creates the game with `REQUIRE_CAPABILITY`, and links end or are revoked.
+- [ ] The page is served over HTTPS and loads only scripts you trust.
+- [ ] The relay list, `appId`, policy and state limit equal the apps'.
+- [ ] A reload in the middle of the game brings the player back.
+- [ ] "Link no longer works", "game full", "other version", "open in another tab" and "connection lost, try again" each have a text.
+- [ ] Players know that the game needs an app player.

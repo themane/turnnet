@@ -2,52 +2,22 @@
 
 Browser players **join** Internet games; they never host (Decisions PLAT-002). Plan and results: [Web_Implementation_Plan.md](../../docs/Web_Implementation_Plan.md).
 
-**Status (M37 under way):** the TypeScript SDK works and is tested automatically in Chrome and Firefox (the target browsers, PLAT-003), page reload, host loss and network loss included. Phones are being tested by hand, the npm package in M38.
+**Status:** the TypeScript SDK works, is packed as an npm file (M38), and is tested automatically in Chrome and Firefox (the target browsers, PLAT-003), page reload, host loss and network loss included. Still open: tests on phones by hand (M37), and your own relay (M39).
 
 | Path | What |
 |---|---|
 | `js/` | the TypeScript SDK, `turnnet-web`: what a game uses |
 | `js/check/` | checks that its types describe exactly what the Rust side sends, and a game's code compiled against the finished package |
 | `src/` | the Rust crate under it, compiled for the browser |
-| `build.sh` | builds everything into `js/dist/` (not in git) |
+| `build.sh` | builds everything into `js/dist/` and packs it as `turnnet-web-<version>.tgz` (neither is in git) |
 | `test-page/` | a page that joins by link and plays the games of `turnnet-peer` |
 | `tests/` | Chrome and Firefox tests: tabs next to desktop players, through a relay on this machine |
+| `consumer-check/` | a game project of its own (`game/`, shown in the guide) that knows only the packed file, and its tests |
 | `hand-test/` | the page for tests on phones, and the command that hosts a game for it ([checklist](../../docs/Web_Hand_Test_Checklist.md)) |
 
 ## Using it
 
-```ts
-import { TurnNet, TurnNetError, inviteFromText } from "turnnet-web";
-
-const turnnet = await TurnNet.start({ relays: ["https://relay.example"] });
-const game = { appId: new TextEncoder().encode("example.game.1") };
-// After a reload the player goes on in the same seat.
-const session = (await turnnet.restore(game))
-  ?? (await turnnet.joinInvite({ ...game, invite: inviteFromText(location.hash.slice(1)) }));
-
-session.onSnapshot((s) => render(s.gameState, s.peers));
-session.onEvent((e) => {
-  if (e.type === "JoinRejected") show(`Could not join: ${e.reason}`);
-  if (e.type === "ActionRejected") undo(e.actionId, e.reason);
-  if (e.type === "SessionEnded") show(e.reason);
-});
-
-session.submitAction(move);   // Uint8Array
-session.leave();              // for good; closing the page is not leaving
-await turnnet.shutdown();
-```
-
-- **Results come as events.** `submitAction` and `leave` return at once. Each action gets exactly one `ActionCommitted` or `ActionRejected`. A second click on the same state is refused as `StaleContext`; with an `actionId` of your own, sending the same move twice counts once.
-- **Reload:** the player's seat is saved in the tab's session storage and is gone when the tab closes. `restore` gives `null` when there is none. The session starts `Reconnecting`, then `ConnectionRestored` or `SessionEnded` follows. A move that was under way is sent again and counts once, so look at the state before repeating it.
-  - `restore` throws `SeatInUse` when another tab, such as a duplicate, plays with the seat, and `RestoreFailed` when the seat is damaged.
-  - The seat is forgotten when the player leaves, is removed or the game ends. After `ReconnectFailed`, `NoSurvivors` or `NoEligibleHost` it is kept: offer "try again", which calls `restore`. To drop it, call `TurnNet.forgetSeat(appId)`, for example when the player opens a link to a different game: `restore` does not look at the invite.
-  - `session.seatSaved` tells whether a reload is safe; the diagnostic `SeatNotSaved` says why not (`TooLarge`, `NoStorage`, `NoLock`). The storage holds about 5 MB, and the seat grows with every move. `NoLock` means the page is not served over HTTPS.
-  - **Load no scripts you do not trust on the game's page.** They can read the seat: the player's own cards and the secret that proves who they are.
-- **Hidden cards:** pass `policy: { id, kind: "PublicPrivate" }`, the same id as in your apps. The page gets `publicState` and its own `privateState`, never anybody's recovery material. In the apps, pick backups from `hostCapablePeers` (Integration Guide §7).
-- **States over 1 MiB:** set `maxStateBytes` (up to 16 MiB) to the same value as in the apps.
-- **The page:** the SDK reconnects by itself when the page comes back into view or goes online, over a new connection if the old one is stuck. Show "connecting" while `relayReady` is `false`.
-- **Errors:** calls throw `TurnNetError` with a stable `code`. What only an app can do gives `NotInBrowser`.
-- An invite admits whoever holds it. Keep it after the `#` of a link and out of logs.
+[Game Integration Guide, §17](../../docs/Game_Integration_Guide.md#17-browser-players): the link, installing the package, a complete page, and what the SDK does by itself. All calls, events and codes: [Session_API.md](../../docs/Session_API.md), §12.
 
 ## Build and test
 
@@ -70,6 +40,18 @@ cd bindings/web && npx playwright test
 ```
 
 This runs both browsers; `--project=chrome` or `--project=firefox` runs one, in about four minutes. Firefox cannot hide a tab in a test, so the hidden-tab tests run in Chrome only.
+
+The packed SDK in a project of its own, outside the repository, installed with npm and built with Vite (about 25 seconds):
+
+```bash
+cd bindings/web && npx playwright test -c consumer-check
+```
+
+With a JDK (`JAVA_HOME`), `TN_KOTLIN=1` adds games hosted by an app on the published Kotlin SDK. It publishes `turnnet-kotlin` to Maven local first:
+
+```bash
+cd bindings/web && TN_KOTLIN=1 npx playwright test -c consumer-check
+```
 
 A run includes one minute of a game at 8 players in which tabs reload, lose the network and the host dies. For the plan's 30 minutes:
 

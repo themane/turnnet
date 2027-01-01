@@ -1,8 +1,8 @@
 ---
 document: turnnet_session_api_reference
-version: 0.4
+version: 0.5
 status: draft
-date: 2026-12-20
+date: 2027-01-01
 audience:
   - turnnet-core implementers
   - driver / transport authors
@@ -24,6 +24,7 @@ Reference for the sans-IO `SessionCore`. The tutorial view is the [Game Integrat
 | Election, host transfer, `HostChanged`, conflict fencing, `End` | **M6, built** |
 | Reconnect and redial, route rebinding, `restore`, `export_recovery_blob`, `SetLifecycle`, grace periods | **M7, built** |
 | `PlayProfile::SameRoom` (wire code 3), `PlayProfile::code`/`from_code` | **M24, built** |
+| Web SDK for browser players (§12) | **M34–M38, built** |
 
 ---
 
@@ -323,3 +324,29 @@ All additive (Phase 5–6 plan P-10):
 - `Profile::SameRoom(PlatformLinks)` (M24): a runtime whose links a platform adapter supplies through `platform::PlatformTransport` / `PlatformSink`, with `TurnNetRuntime::platform_identity()` and `DialError::BadPlatformRoute`. Wire details: [protocol.md](protocol.md) §6. `platform::fake::FakeRoom` is a faulty in-memory transport for tests.
 
 Kotlin reaches all of it through `turnnet-ffi` and the facade in `platform/kotlin` ([Game_Integration_Guide.md](Game_Integration_Guide.md) §6).
+
+## 12. The web SDK (`turnnet-web`, M34–M38)
+
+For browser players (PLAT-002): the member's half of this API, in TypeScript. Tutorial and a complete page: Guide §17. The package's own types (`dist/*.d.ts`) are the full reference and are checked against what Rust sends.
+
+| Call | What |
+|---|---|
+| `TurnNet.start({ relays, maxStateBytes?, maxActionBytes? })` | Starts TurnNet in the page. `relays`: 1 to 8 URLs, or `"IrohPublic"` for development. |
+| `TurnNet.version()` | The TurnNet version of the build. |
+| `TurnNet.forgetSeat(appId)` | Drops the seat this tab saved for a game. |
+| `turnnet.joinInvite({ appId, invite, policy?, displayMetadata? })` | Joins; `SessionJoined` or `JoinRejected` follows. |
+| `turnnet.restore({ appId, policy? })` | Back into the saved seat (REC-014); `null` when there is none. |
+| `turnnet.relayReady`, `turnnet.shutdown()` | Whether a relay is connected; stops without leaving. |
+| `session.snapshot`, `onSnapshot`, `onEvent`, `onDiagnostic` | The session now, and what changes. The first handler also gets earlier events. Each `on…` returns a function that unsubscribes. |
+| `session.submitAction(payload, actionId?)`, `session.leave()` | As the commands of §3.1. |
+| `session.seatSaved`, `session.stopped` | Whether a reload is safe; settles when the session is over. |
+| `inviteToText`, `inviteFromText`, `decodeInvite` | Invites as link text (protocol.md §3.6), and what they say without their secret. |
+
+**Differences from the apps' API**
+
+- No `createSession`, `createInvite`, `removePeer`, `end`, `setJoinable`, discovery, `GameAdapter` or policy callbacks: a page never hosts. Asking for another profile, a bind address or private relay certificates throws `NotInBrowser`.
+- Events have the names and fields of §5, as objects with a `type`. `InviteCreated` and the discovery events do not exist. Numbers are plain numbers, ids lowercase hex.
+- The state comes as `snapshot.gameState` (`publicState`, `privateState`), without recovery material.
+- Saving the seat, the page's lifecycle and network changes are handled by the SDK.
+
+**Error codes** (`TurnNetError.code`): `BadRelayConfig`, `BadBindAddress`, `BindFailed`, `NotInBrowser`, `Busy`, `ShutDown`, `InvalidOptions`, `CreateFailed`, `RestoreFailed`, `ProfileMismatch`, `InvalidInvite`, `InvalidId`, `SessionClosed`, `SeatInUse`.

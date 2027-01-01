@@ -2,8 +2,8 @@
 import { expect, test } from './support.mjs';
 
 /** The tab played to the end and holds exactly the host's game. */
-async function sameGame(tab, host, moves) {
-  const d = await tab.done();
+async function sameGame(tab, host, moves, ms) {
+  const d = await tab.done(ms);
   expect(d.error).toBeUndefined();
   expect(d.ended).toBe('Ended');
   expect(d.host, 'a page never hosts').toBe(false);
@@ -48,10 +48,13 @@ test('seven tabs and one desktop host', async ({ game, context }) => {
 
 for (const [name, pad, opts] of [['1 MiB', 1 << 20, {}], ['16 MiB', 16 << 20, { maxState: 16 << 20 }]]) {
   test(`a ${name} state arrives intact`, async ({ game, page }) => {
+    // Sends 128 MiB at 16 MiB: 20 s in Firefox on a fast computer, and more
+    // than 30 s on GitHub's.
+    test.setTimeout(120_000);
     const { host, invite } = await game.host({ pad, moves: 8 });
     const tab = game.tab(invite, { moves: 8, ...opts });
     await page.goto(tab.url);
-    expect((await sameGame(tab, host, 8)).bytes).toBe(pad);
+    expect((await sameGame(tab, host, 8, 90_000)).bytes).toBe(pad);
   });
 }
 
