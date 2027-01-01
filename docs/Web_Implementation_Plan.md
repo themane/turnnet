@@ -589,6 +589,7 @@ No change to the SDK's API, the Rust runtime or the wire format.
 
 5. **Changing relays can take 60 s in Firefox, not about 40 s.** "The relay in use is lost" failed once in a full run: a tab was not back within the test's 60 s. Repeated 48 times with Docker loading the machine and a longer limit, every tab came back, after about 30, 40 or 60 s; 13 of 96 needed 60.3 s. Without that load, 28 of 28 were back within 46 s. Nobody is stuck, but a game that removes players after 60 s can lose one. The owner raised the test's limit from 60 to 90 s (2027-01-01); its host now also waits 90 s before removing a player. The guide says so too.
 6. **HM-021 shows up more often than noted.** The offline soak flagged one round in each of three runs (3 of 29 rounds; the Decisions file says about 1 in 27). Each time one player was changing its address as the game ended, had the same final state as the others, and ended with `NoSurvivors`.
+7. **A 16 MiB state is slow in Firefox on a weak computer.** GitHub's browser job failed twice on "a 16 MiB state arrives intact" (`main` after PR 21, then PR 22): the games were still moving, at move 6 and 7 of 8, when the test's 30 s ran out. Every move sends the whole state. With two processor cores and two games at once it takes 43 to 46 s here, about 20 s without that limit, and the state arrives intact each time. The test now waits 90 s. Nothing in the SDK changed.
 
 **Results**
 
